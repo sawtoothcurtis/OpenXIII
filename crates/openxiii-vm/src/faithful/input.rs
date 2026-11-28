@@ -1,6 +1,12 @@
 //! Original PC gamepad input uses movement keys and has no menu direction repeat.
 use crate::{pad::PadState, value::ObjId, Vm};
 
+/// Whether the typed console takes the cheat commands: only when the level has bAllowCheat
+/// (UWindowsViewport::Exec's refusal, as in the original), whatever the game.
+pub(crate) fn console_cheats_allowed(level_allows: bool, _game_on_this_machine: bool) -> bool {
+    level_allows
+}
+
 pub(crate) fn movement_keys(x: i32, y: i32) -> [bool; 4] {
     const THRESHOLD: i32 = 11469;
     [y < -THRESHOLD, y > THRESHOLD, x < -THRESHOLD, x > THRESHOLD]

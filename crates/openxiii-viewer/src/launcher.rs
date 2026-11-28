@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// Mark of the playable version (window title, corner of the main menu).
-pub const MARK: &str = "OpenXIII 0.1";
+pub const MARK: &str = "OpenXIII 0.1.1";
 
 /// Folder of OpenXIII's settings and saves.
 pub fn folder_data() -> PathBuf {
@@ -39,7 +39,9 @@ fn file_settings() -> PathBuf {
 fn valid_game(root: &Path) -> bool {
     use openxiii_package::child_any_case;
     let system = openxiii_package::system_dir(root);
-    child_any_case(&system, "Engine.u").is_file() && child_any_case(&system, "XIII.ini").is_file() && child_any_case(&child_any_case(root, "Maps"), "MapMenu.unr").is_file()
+    // MapMenu.unr in Maps, or where the game's XIII.ini sends the maps (XIII+: Maps\BaseSP).
+    let menu = child_any_case(&child_any_case(root, "Maps"), "MapMenu.unr").is_file() || openxiii_package::library::map_path(root, "MapMenu.unr").is_file();
+    child_any_case(&system, "Engine.u").is_file() && child_any_case(&system, "XIII.ini").is_file() && menu
 }
 
 fn game_kept() -> Option<PathBuf> {

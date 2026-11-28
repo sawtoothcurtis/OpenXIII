@@ -104,7 +104,8 @@ impl Vm {
         if let Some(text) = self.mod_console(pc, command) {
             return (true, text);
         }
-        let allow_cheat = self.level.is_some_and(|l| self.propr(l, "bAllowCheat").as_bool());
+        let level_allows = self.level.is_some_and(|l| self.propr(l, "bAllowCheat").as_bool());
+        let allow_cheat = crate::improved::input::console_cheats_allowed(level_allows, self.game_on_this_machine());
         if !self.command_from_pc && !allow_cheat && BLOCKED.iter().any(|w| parse_command(command, w).is_some()) {
             return (false, String::new());
         }
@@ -129,6 +130,12 @@ impl Vm {
             Some(text) => (true, text),
             None => (false, out),
         }
+    }
+
+    /// A game on this machine only (NetMode standalone, no lockstep session): the controller has
+    /// its CheatManager there (PlayerController.PostBeginPlay makes it in standalone).
+    fn game_on_this_machine(&self) -> bool {
+        self.lockstep.is_none() && self.level.is_some_and(|l| self.propr(l, "NetMode").as_byte() == 0)
     }
 
     /// UPlayer::Exec of a controller without a viewport (a client's connection), command coming from

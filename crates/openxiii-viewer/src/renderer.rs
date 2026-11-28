@@ -470,6 +470,9 @@ fn empty_batch(queue: &wgpu::Queue) -> Option<wgpu::CommandBuffer> {
 
 /// Device opened by `open_adapter` able to create pipelines from several threads.
 static CREATION_PARALLEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device is OpenGL's: its single context is current on the thread that opened it, so no
+/// other thread may create pipelines or present (set in open_adapter).
+static OPENGL_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Target {
     /// Views already rendered (only those of a new Update call are rendered).
@@ -2302,6 +2305,23 @@ fn bitmap_mips(library: &mut Library, path: &str) -> Option<Vec<(u32, u32, Vec<u
     let texture = openxiii_assets::texture::Texture::read(&loaded.package, &loaded.data, index).ok()?;
     let mips = texture.d3d_mips();
     (!mips.is_empty()).then_some(mips)
+}
+
+/// Why texture `path` gave no picture, for the log (the failure path of `bitmap_mips`): the
+/// package or the object is missing, or the texture's data cannot be decoded.
+fn texture_failure(library: &mut Library, path: &str) -> String {
+    let Some((loaded, index)) = library.resolve(path) else { return library.explain_missing(path) };
+    let file = loaded.path.display().to_string();
+    match openxiii_assets::texture::Texture::read(&loaded.package, &loaded.data, index) {
+        Err(e) => format!("{file}: {e}"),
+        Ok(t) => {
+            let first = t.mips.first().map_or("none".to_string(), |m| format!("{}x{}", m.width, m.height));
+            match t.decode(0) {
+                Err(e) => format!("{file}: format {:?}, {} mip levels, first {first}: {e}", t.format, t.mips.len()),
+                Ok(_) => format!("{file}: format {:?}, {} mip levels, first {first}: no usable mip chain", t.format, t.mips.len()),
+            }
+        }
+    }
 }
 
 /// Side of D3DDrv's shadow targets.
@@ -5035,7 +5055,20 @@ impl Renderer {
                     None => bitmap_mips(library, path).map(|m| upload(&self.device, &self.queue, &m)),
                 },
             };
-            if view.is_none() {
+            let game_object = !path.starts_with('#') || path.starts_with("#ono:");
+            if view.is_none() && game_object {
+                let object = path.strip_prefix("#ono:").and_then(|r| r.split(':').next()).map_or(path.to_string(), |n| format!("XIIIMenuStart.{n}"));
+                let why = texture_failure(library, &object);
+                eprintln!("unreadable texture: {path}: {why}");
+                // The menus' pictures and mouse cursor all come from this package: without it
+                // the menus show their texts only.
+                if object.to_ascii_lowercase().starts_with("xiiimenustart.") {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("warning: the menus' pictures and mouse cursor (package XIIIMenuStart) cannot be shown: {why}");
+                    }
+                }
+            } else if view.is_none() {
                 eprintln!("unreadable texture: {path}");
             }
             #[cfg(feature = "mods")]
@@ -5214,10 +5247,16 @@ impl Renderer {
         };
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
         let chunk = keys.len().div_ceil(threads).max(1);
-        let made: Vec<(Option<wgpu::RenderPipeline>, Option<wgpu::RenderPipeline>)> = std::thread::scope(|s| {
-            let jobs: Vec<_> = keys.chunks(chunk).map(|part| s.spawn(move || part.iter().map(make).collect::<Vec<_>>())).collect();
-            jobs.into_iter().flat_map(|j| j.join().expect("pipeline worker")).collect()
-        });
+        // OpenGL: one context, current on this thread only (another thread's creation fails to
+        // take it and stops the game): made here, in the same order.
+        let made: Vec<(Option<wgpu::RenderPipeline>, Option<wgpu::RenderPipeline>)> = if OPENGL_DEVICE.load(std::sync::atomic::Ordering::Relaxed) {
+            keys.iter().map(make).collect()
+        } else {
+            std::thread::scope(|s| {
+                let jobs: Vec<_> = keys.chunks(chunk).map(|part| s.spawn(move || part.iter().map(make).collect::<Vec<_>>())).collect();
+                jobs.into_iter().flat_map(|j| j.join().expect("pipeline worker")).collect()
+            })
+        };
         let made_count = keys.len();
         let mut alpha = Vec::new();
         for (k, (one, msaa)) in keys.into_iter().zip(made) {
@@ -8492,6 +8531,11 @@ impl Renderer {
         if self.hold_frames.lock().map_or(true, |f| f.is_empty()) {
             return None;
         }
+        // OpenGL: its context cannot be used from the holding thread; the load shows its last
+        // frame without the held turn.
+        if OPENGL_DEVICE.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         if !self.surface.as_ref().is_some_and(|(_, c)| c.usage.contains(wgpu::TextureUsages::COPY_DST)) {
             return None;
         }
@@ -8939,6 +8983,7 @@ async fn open_adapter(
         }
         // Only Direct3D 11/12 and Vulkan create pipelines from several threads (OpenGL: main thread context).
         CREATION_PARALLEL.store(a.get_info().backend != wgpu::Backend::Gl, std::sync::atomic::Ordering::Relaxed);
+        OPENGL_DEVICE.store(a.get_info().backend == wgpu::Backend::Gl, std::sync::atomic::Ordering::Relaxed);
         r.map(|(d, q)| (a, d, q))
     };
     // Adapters of an API, the dedicated one first.
@@ -8958,8 +9003,8 @@ async fn open_adapter(
     let render = openxiii_package::env::var("OXIII_RENDERER").unwrap_or_default();
     let mut without_d3d11 = render == "gl";
     if d3d11 && !without_d3d11 {
-        if window_value && render != "dx11" && test_d3d11_skip() {
-            diag("Direct3D 11 skipped: the last attempt stopped during initialization (OXIII_RENDERER=dx11 to try again)");
+        if let Some(why) = (window_value && render != "dx11").then(test_d3d11_skip).flatten() {
+            diag(&format!("Direct3D 11 skipped: {why}"));
         } else if let Some(a) = maps_list(&|b| b == wgpu::Backend::Dx12) {
             if window_value {
                 test_d3d11(&a, true, false);
@@ -8997,8 +9042,11 @@ async fn open_adapter(
 /// Direct3D 11 is skipped in a window: an earlier attempt's process ended before its window's
 /// start was finished (d3d11_marker.rs: attempt files carrying their process id, those of running
 /// games ignored).
-fn test_d3d11_skip() -> bool {
-    cfg!(all(windows, feature = "dx11")) && crate::d3d11_marker::folder().is_some_and(|d| crate::d3d11_marker::should_skip_in(&d, &crate::d3d11_marker::process_alive))
+fn test_d3d11_skip() -> Option<String> {
+    if !cfg!(all(windows, feature = "dx11")) {
+        return None;
+    }
+    crate::d3d11_marker::folder().and_then(|d| crate::d3d11_marker::skip_reason_in(&d, &crate::d3d11_marker::process_alive))
 }
 
 /// Start (`in_progress`) or end of this process' Direct3D 11 attempt on adapter `a`; at the end,

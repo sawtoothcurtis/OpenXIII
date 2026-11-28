@@ -7,8 +7,8 @@ You need your own copy of the PC version (Steam or GOG): OpenXIII contains none 
 
 Not affiliated with or endorsed by Ubisoft.
 
-**Download:** [Windows](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-v0.1.0-windows.zip) ·
-[Android](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-v0.1.0-android.apk)
+**Download:** [Windows](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-windows.zip) ·
+[Android](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-android.apk)
 
 ## Features
 
@@ -23,13 +23,13 @@ Not affiliated with or endorsed by Ubisoft.
 
 **Windows**
 
-1. [Download the Windows zip](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-v0.1.0-windows.zip) and unzip it anywhere.
-2. Run `XIII.exe` and pick your original game's `.exe` or folder.
+1. [Download the Windows zip](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-windows.zip) and unzip it anywhere.
+2. Run `XIII.exe` and select your original game's folder (`XIII` or its `System` folder).
 
 **Android** (64-bit)
 
 1. Copy your original game's folder to the phone.
-2. [Download the APK](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-v0.1.0-android.apk) on the phone and install it.
+2. [Download the APK](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-android.apk) on the phone and install it.
 3. Open OpenXIII and pick that folder.
 
 Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or the app's storage (Android). The game checks for

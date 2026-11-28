@@ -7,11 +7,13 @@
 //! written before opening the adapter, deleted once the window's start is finished (surface,
 //! renderer, pipeline precompilation) or when Direct3D 11 is refused.
 //!
-//! At each start, a file whose process no longer runs is a failure: Direct3D 11 is skipped, as
-//! long as that file stays (OXIII_RENDERER=dx11 tries again; a finished start then removes the
-//! files of ended processes). The files of running processes (another game starting at the same
-//! time) are left alone. The single `d3d11-test.txt` of earlier versions, without a process, is
-//! deleted without being counted.
+//! At each start, a file whose process no longer runs is a failure: it is counted in
+//! `d3d11-failures.txt` and removed, and Direct3D 11 is skipped for that start. The next start
+//! tries Direct3D 11 again (the process may have been closed or killed for another reason); after
+//! FAILURES_TO_GIVE_UP failures in a row it is skipped at every start, until a finished start
+//! (OXIII_RENDERER=dx11 tries again) resets the count. The files of running processes (another
+//! game starting at the same time) are left alone. The single `d3d11-test.txt` of earlier
+//! versions, without a process, is deleted without being counted.
 
 use std::path::{Path, PathBuf};
 
@@ -70,15 +72,47 @@ fn own_file(dir: &Path) -> PathBuf {
     dir.join(format!("{PREFIX}{}.txt", std::process::id()))
 }
 
-/// At start, before an attempt in a window: true when Direct3D 11 is to be skipped (an attempt's
-/// process ended during it). The earlier versions' single file and unreadable names are removed.
-pub fn should_skip_in(dir: &Path, alive: &dyn Fn(u32) -> bool) -> bool {
+/// File counting the failed Direct3D 11 starts in a row.
+const FAILURES: &str = "d3d11-failures.txt";
+
+/// Failed starts in a row after which Direct3D 11 is skipped at every start.
+pub const FAILURES_TO_GIVE_UP: u32 = 2;
+
+fn failures_in(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join(FAILURES)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
+/// At start, before an attempt in a window: why Direct3D 11 is to be skipped, if it is. An
+/// attempt's process that ended during it counts one failure (its file goes) and skips this start;
+/// FAILURES_TO_GIVE_UP failures in a row skip every start. The earlier versions' single file and
+/// unreadable names are removed.
+pub fn skip_reason_in(dir: &Path, alive: &dyn Fn(u32) -> bool) -> Option<String> {
     let _ = std::fs::remove_file(dir.join(LEGACY));
-    let d = decide(&markers_in(dir), alive, std::process::id());
+    let markers = markers_in(dir);
+    let me = std::process::id();
+    let d = decide(&markers, alive, me);
     for f in &d.unreadable {
         let _ = std::fs::remove_file(f);
     }
-    d.skip
+    let mut failures = failures_in(dir);
+    if d.skip {
+        failures += 1;
+        let _ = std::fs::write(dir.join(FAILURES), failures.to_string());
+        for (f, pid) in &markers {
+            if pid.is_some_and(|p| p != me && !alive(p)) {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        return Some(format!(
+            "the last attempt stopped during initialization (failure {failures} in a row; tried again at the next start unless it fails {FAILURES_TO_GIVE_UP} times in a row)"
+        ));
+    }
+    (failures >= FAILURES_TO_GIVE_UP).then(|| format!("{failures} attempts in a row stopped during initialization (OXIII_RENDERER=dx11 to try again)"))
+}
+
+/// `skip_reason_in` as a yes or no.
+pub fn should_skip_in(dir: &Path, alive: &dyn Fn(u32) -> bool) -> bool {
+    skip_reason_in(dir, alive).is_some()
 }
 
 /// Start of this process' attempt on adapter `name`.
@@ -92,6 +126,7 @@ pub fn begin_in(dir: &Path, name: &str) {
 pub fn end_in(dir: &Path, finished: bool, alive: &dyn Fn(u32) -> bool) {
     let _ = std::fs::remove_file(own_file(dir));
     if finished {
+        let _ = std::fs::remove_file(dir.join(FAILURES));
         for (f, pid) in markers_in(dir) {
             if pid.is_some_and(|p| !alive(p)) {
                 let _ = std::fs::remove_file(f);
@@ -196,18 +231,24 @@ mod tests {
         std::fs::write(dir.join("d3d11-test-4000000002.txt"), "gpu").unwrap();
         assert!(!should_skip_in(&dir, &|p| p == 4000000002));
         assert!(dir.join("d3d11-test-4000000002.txt").exists());
-        // It ends without finishing its start: skipped, and again at the next start.
+        // It ends without finishing its start: skipped this time only, the next start tries again.
         assert!(should_skip_in(&dir, &dead));
+        assert!(!dir.join("d3d11-test-4000000002.txt").exists());
+        assert!(!should_skip_in(&dir, &dead));
+        // That retry stops during its start too: second failure in a row, skipped from then on.
+        std::fs::write(dir.join("d3d11-test-4000000004.txt"), "gpu").unwrap();
+        assert!(skip_reason_in(&dir, &dead).unwrap().contains("failure 2 in a row"));
+        assert!(skip_reason_in(&dir, &dead).unwrap().contains("2 attempts in a row"));
         assert!(should_skip_in(&dir, &dead));
         // A refused attempt of this process removes only its own file: still skipped.
         begin_in(&dir, "gpu");
         end_in(&dir, false, &dead);
         assert!(!own_file(&dir).exists());
         assert!(should_skip_in(&dir, &dead));
-        // A finished start (forced Direct3D 11) removes the ended processes' files.
+        // A finished start (forced Direct3D 11) resets the count.
         begin_in(&dir, "gpu");
         end_in(&dir, true, &dead);
-        assert!(!own_file(&dir).exists() && !dir.join("d3d11-test-4000000002.txt").exists());
+        assert!(!own_file(&dir).exists() && !dir.join(FAILURES).exists());
         assert!(!should_skip_in(&dir, &dead));
         // Negative control: with every process taken as running, an attempt file never skips.
         std::fs::write(dir.join("d3d11-test-4000000003.txt"), "gpu").unwrap();
@@ -240,6 +281,7 @@ mod tests {
             assert!(should_skip_in(&dir, &process_alive), "an ended attempt without a clean exit still counts");
         }
         // This process' clean exit leaves the other process' file alone.
+        std::fs::write(dir.join(format!("{PREFIX}{pid}.txt")), "gpu").unwrap();
         clean_exit_in(&dir);
         assert!(dir.join(format!("{PREFIX}{pid}.txt")).exists());
         let _ = std::fs::remove_dir_all(&dir);

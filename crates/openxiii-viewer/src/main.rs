@@ -6,7 +6,9 @@
 //! Shift to go faster, Escape to quit.
 
 // Windowed program (like XIII.exe): launched by a tool, it does not open a console;
-// launched from a console, it writes its log there (AttachConsole of the parent).
+// launched from a console, it writes its log there (AttachConsole of the parent); started
+// without a console nor a redirected output (double-click), it writes it to openxiii-log.txt in
+// its data folder (log_to_file_without_console).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[macro_use]
@@ -2664,6 +2666,127 @@ impl App {
 #[link(name = "kernel32")]
 extern "system" {
     fn AttachConsole(process: u32) -> i32;
+    fn GetStdHandle(which: u32) -> std::os::windows::io::RawHandle;
+    fn SetStdHandle(which: u32, handle: std::os::windows::io::RawHandle) -> i32;
+    fn CreatePipe(read: *mut std::os::windows::io::RawHandle, write: *mut std::os::windows::io::RawHandle, attributes: *const std::ffi::c_void, size: u32) -> i32;
+}
+
+/// Log of this run, in the data folder (launcher::folder_data), when the game has no console
+/// and no redirected output; the previous run's log is kept as LOG_FILE_OLD.
+#[cfg(windows)]
+const LOG_FILE: &str = "openxiii-log.txt";
+#[cfg(windows)]
+const LOG_FILE_OLD: &str = "openxiii-log-old.txt";
+
+/// Size the log file of a run stops at.
+#[cfg(windows)]
+const LOG_CAP: u64 = 5 * 1024 * 1024;
+
+/// Copies `from` into `to` until `cap` bytes, then a closing line, then reads the rest away (the
+/// game never waits on a full pipe).
+#[cfg(windows)]
+fn copy_capped(mut from: impl std::io::Read, mut to: impl std::io::Write, cap: u64) {
+    let mut written = 0u64;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if written >= cap {
+            continue;
+        }
+        let keep = n.min((cap - written) as usize);
+        if to.write_all(&buf[..keep]).is_err() {
+            written = cap;
+            continue;
+        }
+        written += keep as u64;
+        if written >= cap {
+            let _ = to.write_all(format!("\r\n[log stopped at {} MB]\r\n", cap / (1024 * 1024)).as_bytes());
+        }
+        let _ = to.flush();
+    }
+}
+
+/// Creates `folder/LOG_FILE` for this run, the previous one renamed to LOG_FILE_OLD (replacing
+/// the one before it).
+#[cfg(windows)]
+fn open_run_log(folder: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(folder)?;
+    let file = folder.join(LOG_FILE);
+    if file.is_file() {
+        let _ = std::fs::rename(&file, folder.join(LOG_FILE_OLD));
+    }
+    std::fs::File::create(file)
+}
+
+/// Game started without a console nor a redirected error output (double-click from Explorer, a
+/// shortcut): its error and standard outputs go to LOG_FILE in the data folder, so that a
+/// player can send it. A console (AttachConsole) or a redirection keeps its outputs as they are.
+/// Rust's stdout and stderr read the standard handles at every write: the lines written from
+/// here on, panics included, land in the file.
+#[cfg(windows)]
+fn log_to_file_without_console() {
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let missing = |h: std::os::windows::io::RawHandle| h.is_null() || h as isize == -1;
+    if !missing(unsafe { GetStdHandle(STD_ERROR_HANDLE) }) {
+        return;
+    }
+    let Ok(file) = open_run_log(&launcher::folder_data()) else { return };
+    // The outputs go into a pipe; a thread copies it to the file up to LOG_CAP (a long session
+    // never fills the disk). The pipe's write end stays open until the process ends.
+    // A plain synchronous anonymous pipe: its read end is read as a file by the copying thread.
+    let (mut read_end, mut handle) = (std::ptr::null_mut(), std::ptr::null_mut());
+    if unsafe { CreatePipe(&mut read_end, &mut handle, std::ptr::null(), 64 * 1024) } == 0 {
+        return;
+    }
+    // SAFETY: CreatePipe has just made `read_end`, owned from here on by this File.
+    let reader = unsafe { <std::fs::File as std::os::windows::io::FromRawHandle>::from_raw_handle(read_end) };
+    if std::thread::Builder::new().name("log file".into()).spawn(move || copy_capped(reader, file, LOG_CAP)).is_err() {
+        return;
+    }
+    unsafe {
+        SetStdHandle(STD_ERROR_HANDLE, handle);
+        if missing(GetStdHandle(STD_OUTPUT_HANDLE)) {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod run_log_tests {
+    /// Everything up to the cap, the closing line once, nothing after; below the cap, all of it.
+    #[test]
+    fn log_stops_at_its_cap() {
+        let input: Vec<u8> = (0..30_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut out = Vec::new();
+        super::copy_capped(&input[..], &mut out, 20_000);
+        assert_eq!(&out[..20_000], &input[..20_000]);
+        let tail = String::from_utf8(out[20_000..].to_vec()).unwrap();
+        assert_eq!(tail, "\r\n[log stopped at 0 MB]\r\n");
+        let mut all = Vec::new();
+        super::copy_capped(&input[..], &mut all, 1_000_000);
+        assert_eq!(all, input);
+    }
+
+    /// The run's log is created empty; the previous one is kept as the old log, which replaces
+    /// the one before it.
+    #[test]
+    fn previous_log_is_kept_once() {
+        let folder = std::env::temp_dir().join(format!("oxiii-run-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let read = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+        for text in ["first", "second", "third"] {
+            use std::io::Write;
+            write!(super::open_run_log(&folder).unwrap(), "{text}").unwrap();
+        }
+        assert_eq!(read(super::LOG_FILE).as_deref(), Some("third"));
+        assert_eq!(read(super::LOG_FILE_OLD).as_deref(), Some("second"));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
 
 #[allow(dead_code)]
@@ -2795,6 +2918,49 @@ fn mod_key_free(name: &str, g: &mut game::Game) -> bool {
     false
 }
 
+/// Windows: DLLs next to the program that Windows loads in place of the system's (the graphics
+/// libraries the program links to: ReShade and other hooking tools are installed this way), and
+/// ASI plugins, in the log: a crash or a change of picture can then be traced to them.
+#[cfg(windows)]
+fn log_hooking_files() {
+    const LOADED_FROM_HERE: [&str; 4] = ["dxgi.dll", "d3d11.dll", "opengl32.dll", "d3dcompiler_47.dll"];
+    const IGNORED_HERE: [&str; 7] = ["dinput8.dll", "dsound.dll", "winmm.dll", "version.dll", "d3d8.dll", "d3d9.dll", "xinput1_3.dll"];
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return };
+    for name in LOADED_FROM_HERE {
+        if openxiii_package::child_any_case(&dir, name).is_file() {
+            eprintln!("warning: {name} next to OpenXIII is loaded in place of the system's (a graphics hook such as ReShade); remove it if the game misbehaves");
+        }
+    }
+    for name in IGNORED_HERE {
+        if openxiii_package::child_any_case(&dir, name).is_file() {
+            eprintln!("note: {name} next to OpenXIII is not used (a hooking tool made for the original XIII.exe)");
+        }
+    }
+    let plugins = openxiii_package::child_any_case(&dir, "plugins");
+    for d in [dir.clone(), plugins, openxiii_package::child_any_case(&dir, "scripts")] {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("asi")) {
+                eprintln!("note: ASI plugin {} found: plugins made for the original XIII.exe do not apply to OpenXIII", e.path().display());
+            }
+        }
+    }
+}
+
+/// The original game folder in the log: its language (XIII.ini), the size of its XIII.exe (tells
+/// the release apart) and the folders searched for packages, in order (a mod may change them).
+fn log_game_folder(game: &Path) {
+    let system = openxiii_package::system_dir(game);
+    let ini = std::fs::read(openxiii_package::child_any_case(&system, "XIII.ini")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let language = ini.lines().find_map(|l| l.trim().strip_prefix("Language=")).unwrap_or("?").trim().to_string();
+    let exe = std::fs::metadata(openxiii_package::child_any_case(&system, "XIII.exe")).map_or("missing".to_string(), |m| format!("{} bytes", m.len()));
+    eprintln!("game folder: {} (language {language}, XIII.exe {exe})", game.display());
+    let searched: Vec<String> = openxiii_package::library::search_paths(game)
+        .iter()
+        .map(|(dir, ext)| format!("{}\\*.{ext}{}", dir.strip_prefix(game).unwrap_or(dir).display(), if dir.is_dir() { "" } else { " (missing)" }))
+        .collect();
+    eprintln!("package folders searched: {}", searched.join(", "));
+}
+
 fn main() {
     start_app(|| EventLoop::new().expect("event loop"));
 }
@@ -2809,6 +2975,9 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
     unsafe {
         AttachConsole(u32::MAX);
     }
+    // Neither a console nor a redirection: the log goes to openxiii-log.txt in the data folder.
+    #[cfg(windows)]
+    log_to_file_without_console();
     // The window keeps the focus through long frames and loads (foreground.rs).
     foreground::keep_focus_through_stalls();
     // Android: no command line (the Java launcher keeps the game folder in OpenXIII.ini).
@@ -2835,6 +3004,9 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
             std::process::exit(2);
         }
     };
+    log_game_folder(&options.game);
+    #[cfg(windows)]
+    log_hooking_files();
     // Improved build: the Co-op page's network co-op is played in lockstep (lockstep_play.rs).
     configure_lockstep_play();
     let startup = game::StartupOptions {

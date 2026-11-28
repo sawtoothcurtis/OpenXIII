@@ -192,6 +192,9 @@ mod mod_change_test;
 #[cfg(all(test, feature = "mods"))]
 #[path = "../tests/unit/mods/mod_behaviour_test.rs"]
 mod mod_behaviour_test;
+#[cfg(test)]
+#[path = "../tests/unit/gameplay/console_cheats_test.rs"]
+mod console_cheats_test;
 #[cfg(all(test, feature = "mods"))]
 #[path = "../tests/unit/mods/mod_sounds_test.rs"]
 mod mod_sounds_test;

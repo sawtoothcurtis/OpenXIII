@@ -1,6 +1,13 @@
 //! Improved controller navigation and analog movement.
 use crate::{pad::PadState, value::ObjId, Vm};
 
+/// Whether the typed console takes the cheat commands (god, fly, ghost, walk, allammo…): also in
+/// a game played alone or in split screen on one machine, as if the level had bAllowCheat;
+/// network games keep the original's refusal.
+pub(crate) fn console_cheats_allowed(level_allows: bool, game_on_this_machine: bool) -> bool {
+    level_allows || game_on_this_machine
+}
+
 pub(crate) fn movement_keys(_: i32, _: i32) -> [bool; 4] {
     // The native input receives these axes through analog_player_movement.
     [false; 4]
