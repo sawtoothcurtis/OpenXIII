@@ -142,6 +142,12 @@ public final class TouchControls extends FrameLayout {
         row.addView(button("Hide", v -> hideSelected()));
         row.addView(button("Reset", v -> confirmReset()));
         panel.addView(row);
+        // The game's console (the PC's console key): the panel closes, the phone's keyboard opens
+        // with the console (TextKeyboard).
+        panel.addView(button("Open console", v -> {
+            setEditing(false);
+            NativeInput.openConsole();
+        }));
 
         sizeLabel = label();
         panel.addView(sizeLabel);

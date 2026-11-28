@@ -52,6 +52,8 @@ mod sprites;
 mod pad_keys;
 #[cfg(target_os = "android")]
 mod touch_controls;
+#[cfg(any(target_os = "android", test))]
+mod console_recall;
 mod aim_assist;
 mod cheats;
 #[cfg(target_os = "android")]

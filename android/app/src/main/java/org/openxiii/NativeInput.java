@@ -23,6 +23,21 @@ public final class NativeInput {
     /** Text of the menu text field that has the focus ("" without one). */
     public static native String textFieldText();
 
+    /** Opens the game's console, as the PC's console key does (nothing if it is open). */
+    public static native void openConsole();
+
+    /** Empties the console's line and closes the console. */
+    public static native void closeConsole();
+
+    /** True while the game's console types a line. */
+    public static native boolean consoleTyping();
+
+    /** The console's line ("" when it is closed). */
+    public static native String consoleText();
+
+    /** The last distinct lines typed in the console, most recent first, separated by '\n'. */
+    public static native String consoleHistory();
+
     /** Mouse button: 0 left (fire), 1 right, 2 middle. */
     public static native void mouseButton(int button, boolean down);
 

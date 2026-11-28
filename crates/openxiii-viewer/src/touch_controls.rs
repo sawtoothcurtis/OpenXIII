@@ -31,6 +31,10 @@ enum Input {
     Ammo(bool),
     /// Character typed on the phone's keyboard (NativeInput.character): WM_CHAR, as typed on PC.
     Char(u32),
+    /// The Edit panel's "Open console": the console key pressed, as on PC.
+    OpenConsole,
+    /// Android Back over the open console: the line dropped and the console closed.
+    CloseConsole,
 }
 
 static FILE: Mutex<Vec<Input>> = Mutex::new(Vec::new());
@@ -191,6 +195,44 @@ pub extern "system" fn Java_org_openxiii_NativeInput_textField(_env: *mut c_void
 #[no_mangle]
 pub extern "system" fn Java_org_openxiii_NativeInput_textFieldText(env: *mut c_void, _cls: *mut c_void) -> *mut c_void {
     let text = TEXT_FIELD.lock().ok().and_then(|f| f.as_ref().map(|t| t.1.clone())).unwrap_or_default();
+    java_string(env, &text)
+}
+
+/// The game's console while it types a line (its Typing state): the line and the recent lines
+/// for the recall buttons (console_recall.rs); None while it is closed.
+static CONSOLE: Mutex<Option<(String, Vec<String>)>> = Mutex::new(None);
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_openConsole(_env: *mut c_void, _cls: *mut c_void) {
+    push_value(Input::OpenConsole);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_closeConsole(_env: *mut c_void, _cls: *mut c_void) {
+    push_value(Input::CloseConsole);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_consoleTyping(_env: *mut c_void, _cls: *mut c_void) -> u8 {
+    u8::from(CONSOLE.lock().is_ok_and(|c| c.is_some()))
+}
+
+/// The console's line (empty when closed), as a Java String.
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_consoleText(env: *mut c_void, _cls: *mut c_void) -> *mut c_void {
+    let text = CONSOLE.lock().ok().and_then(|c| c.as_ref().map(|c| c.0.clone())).unwrap_or_default();
+    java_string(env, &text)
+}
+
+/// The recent console lines, most recent first, one per line of the Java String.
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_consoleHistory(env: *mut c_void, _cls: *mut c_void) -> *mut c_void {
+    let lines = CONSOLE.lock().ok().and_then(|c| c.as_ref().map(|c| c.1.join("\n"))).unwrap_or_default();
+    java_string(env, &lines)
+}
+
+/// A Java String made from `text` (JNI NewStringUTF).
+fn java_string(env: *mut c_void, text: &str) -> *mut c_void {
     // Modified UTF-8 (JNI): the same as UTF-8 for these characters, without NUL.
     let c = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
     // JNIEnv is a pointer to the JNI function table; NewStringUTF is its entry 167.
@@ -200,6 +242,29 @@ pub extern "system" fn Java_org_openxiii_NativeInput_textFieldText(env: *mut c_v
         let new_string: NewStringUtf = std::mem::transmute(*table.add(167));
         new_string(env, c.as_ptr())
     }
+}
+
+/// The game's console (InteractionMaster.Console, the one the keys reach).
+fn game_console(vm: &openxiii_vm::Vm) -> Option<openxiii_vm::value::ObjId> {
+    let master = vm.interaction_master?;
+    vm.propr(master, "Console").as_object().filter(|&c| vm.objects.get(c).is_some_and(|o| o.is_some()))
+}
+
+/// The console's line and its recent lines while it types one (Engine.Console's bTyping).
+fn console_state(vm: &openxiii_vm::Vm) -> Option<(String, Vec<String>)> {
+    use openxiii_vm::value::Value;
+    let console = game_console(vm).filter(|&c| vm.propr(c, "bTyping").as_bool())?;
+    let typed = match vm.propr(console, "TypedStr") {
+        Value::Str(s) => s.clone(),
+        _ => String::new(),
+    };
+    let history: Vec<String> = match vm.propr(console, "History") {
+        Value::Array(items) => items.iter().map(|v| if let Value::Str(s) = v { s.clone() } else { String::new() }).collect(),
+        _ => Vec::new(),
+    };
+    let top = vm.propr(console, "HistoryTop").as_int();
+    let bot = vm.propr(console, "HistoryBot").as_int();
+    Some((typed, super::console_recall::recent(&history, top, bot, super::console_recall::RECALLED)))
 }
 
 /// Where the game image is shown in the full-screen touch view (left, top, width, height, in
@@ -392,6 +457,10 @@ impl super::App {
         if let Ok(mut f) = TEXT_FIELD.lock() {
             *f = field;
         }
+        let console = self.game.as_ref().and_then(|g| console_state(&g.vm));
+        if let Ok(mut c) = CONSOLE.lock() {
+            *c = console;
+        }
         self.apply_cheats();
         let inputs = FILE.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
         // Aim assist of the device in use (the VM's aim_device.rs), as on PC: a finger or a touch
@@ -458,6 +527,8 @@ impl super::App {
                         g.vm.win_message(0x102, ch, 1);
                     }
                 }
+                Input::OpenConsole => self.open_console(),
+                Input::CloseConsole => self.close_console(),
                 Input::Speed(m) => {
                     self.cheats.speed_value = Some(m);
                     println!("touch: movement speed ×{m}");
@@ -543,6 +614,35 @@ impl super::App {
         self.pad_wsad(pad, menu.is_some() || !capture, self.touch_controls.sticks[0]);
         // Look stick (and the gamepad's right stick): the game's joystick path, as on the consoles.
         self.look_stick_frame(true, menu.is_some() || !capture, self.touch_controls.sticks[1]);
+    }
+
+    /// The Edit panel's "Open console": the console's key (Console.ConsoleKey, F2 by default)
+    /// pressed and released, so the game opens its console as the PC's key does.
+    fn open_console(&mut self) {
+        let Some(key) = self.game.as_ref().and_then(|g| {
+            let c = game_console(&g.vm)?;
+            (!g.vm.propr(c, "bTyping").as_bool()).then(|| match g.vm.propr(c, "ConsoleKey").as_byte() {
+                0 => 0x71,
+                k => k,
+            })
+        }) else {
+            return;
+        };
+        println!("touch: console opened (key {key:#04x})");
+        self.key_windows(key, true);
+        self.key_windows(key, false);
+    }
+
+    /// Android Back over the console: Escape, which closes it once its line is empty (the
+    /// Typing state only empties a non-empty line), so the line is emptied first: one Back
+    /// always closes the console and never reaches the game's menu.
+    fn close_console(&mut self) {
+        let Some(g) = &mut self.game else { return };
+        let Some(c) = game_console(&g.vm).filter(|&c| g.vm.propr(c, "bTyping").as_bool()) else { return };
+        g.vm.set_prop(c, "TypedStr", openxiii_vm::value::Value::Str(String::new()));
+        println!("touch: console closed");
+        self.key_windows(0x1B, true);
+        self.key_windows(0x1B, false);
     }
 
     /// Where the game image is on the screen (VIEW) and its size (the window's), with which the

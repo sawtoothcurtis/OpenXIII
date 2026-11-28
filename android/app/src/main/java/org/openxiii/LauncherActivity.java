@@ -97,7 +97,7 @@ public class LauncherActivity extends Activity {
         box.addView(access);
         box.addView(button("Select the original game's XIII.exe", v -> pickExe()));
         box.addView(button("Or choose the game folder", v -> pickFolder()));
-        play = button("Play", v -> launch());
+        play = button("Play", v -> launchAfterNotice());
         box.addView(play);
         updates = button("", v -> {
             UpdateNotice.setEnabled(prefs, !UpdateNotice.enabled(prefs));
@@ -212,7 +212,7 @@ public class LauncherActivity extends Activity {
         }
         prefs.edit().putString("gameDir", root.getPath()).apply();
         refresh();
-        if (hasAccess()) launch();
+        if (hasAccess()) launchAfterNotice();
     }
 
     /** File-system folder of a folder chosen in Android's picker. */
@@ -380,6 +380,16 @@ public class LauncherActivity extends Activity {
         }
         to.mkdirs();
         for (String n : names) copyAssets(from + "/" + n, new File(to, n));
+    }
+
+    /** From the launcher's own screen: the new version notice first, as on the straight path. */
+    private void launchAfterNotice() {
+        // One tap starts one launch while the notice looks for the latest version.
+        play.setEnabled(false);
+        UpdateNotice.atLaunch(this, prefs, () -> {
+            launch();
+            if (!isFinishing()) refresh();
+        });
     }
 
     private void launch() {

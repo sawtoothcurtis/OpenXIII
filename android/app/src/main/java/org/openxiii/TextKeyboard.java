@@ -1,6 +1,9 @@
 package org.openxiii;
 
 import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -15,6 +18,10 @@ import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 /**
  * The phone's keyboard for the menus' text fields (profile name, multiplayer names and
@@ -22,7 +29,9 @@ import android.view.inputmethod.InputMethodManager;
  * PC keyboard can type in it. The text typed is sent to the game as the PC's typed characters
  * (WM_CHAR, XIIIEditCtrl.InternalOnKeyType) and Backspace and Enter keys
  * (XIIIEditCtrl.InternalOnKeyEvent): the game keeps its own rules (allowed characters, length).
- * Only the menus: nothing while playing.
+ * Only the menus: nothing while playing, except the game's console opened from the Edit panel
+ * (TouchControls), which is typed into the same way; its line and the recent lines, to recall
+ * one with a tap, are shown above the keyboard (the game draws the line under it).
  */
 final class TextKeyboard extends View {
     private final InputMethodManager imm;
@@ -31,8 +40,16 @@ final class TextKeyboard extends View {
     private final SpannableStringBuilder editable = new SpannableStringBuilder();
     /** Text the game has, as far as we sent it. */
     private String sent = "";
-    /** NativeInput.textField() of the field the keyboard is for (0: none). */
+    /** NativeInput.textField() of the field the keyboard is for (0: none, CONSOLE: the console). */
     private int field;
+    /** field of the game's console (textField() is never negative). */
+    private static final int CONSOLE = -2;
+    /** Console's line and recall buttons, at the top of the screen while the console types. */
+    private final HorizontalScrollView bar;
+    private final LinearLayout barRow;
+    private final TextView barLine;
+    /** NativeInput.consoleHistory() the recall buttons were made from. */
+    private String barHistory = "";
     /** Keyboard closed by the player (Back) or by Enter: opened again by a tap. */
     private boolean dismissed;
 
@@ -41,16 +58,104 @@ final class TextKeyboard extends View {
         imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
         setFocusable(true);
         setFocusableInTouchMode(true);
+        float density = context.getResources().getDisplayMetrics().density;
+        barRow = new LinearLayout(context);
+        barRow.setOrientation(LinearLayout.HORIZONTAL);
+        int pad = Math.round(6 * density);
+        barRow.setPadding(pad, pad, pad, pad);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xF0202020);
+        bg.setCornerRadius(10 * density);
+        barRow.setBackground(bg);
+        barLine = new TextView(context);
+        barLine.setTextColor(Color.WHITE);
+        barLine.setTypeface(Typeface.MONOSPACE);
+        barLine.setTextSize(15);
+        barLine.setPadding(pad, 0, 2 * pad, 0);
+        barLine.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        barRow.addView(barLine, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
+        bar = new HorizontalScrollView(context);
+        bar.addView(barRow);
+        bar.setVisibility(GONE);
+    }
+
+    /** The console's bar, laid by the activity over the top of the screen. */
+    View bar() {
+        return bar;
+    }
+
+    /** The game's field with the focus now: the open console first, then a menu text field. */
+    private static int gameField() {
+        try {
+            if (NativeInput.consoleTyping()) return CONSOLE;
+            return NativeInput.textField();
+        } catch (UnsatisfiedLinkError e) {
+            return 0;
+        }
+    }
+
+    /** The text the game has in the field `f`. */
+    private static String gameText(int f) {
+        return f == CONSOLE ? NativeInput.consoleText() : NativeInput.textFieldText();
+    }
+
+    /** True while the keyboard is for the game's console. */
+    boolean consoleOpen() {
+        return field == CONSOLE;
+    }
+
+    /** Android Back over the console: its line dropped, the console and the keyboard closed. */
+    void closeConsole() {
+        NativeInput.closeConsole();
+        dismissed = true;
+        hide();
+    }
+
+    /** A recall button: its line replaces the console's, ready to be sent with Enter or edited. */
+    private void recall(String line) {
+        if (field != CONSOLE) return;
+        // Keyboard closed by the player: back first (show() takes the game's line as it is).
+        if (dismissed || !imeVisible()) {
+            dismissed = false;
+            show();
+        }
+        editable.clear();
+        editable.append(line);
+        Selection.setSelection(editable, editable.length());
+        sync();
+        barLine.setText("> " + line + "_");
+        imm.restartInput(this);
+    }
+
+    /** The bar shows the game's line and a button per recent line. */
+    private void updateBar() {
+        barLine.setText("> " + NativeInput.consoleText() + "_");
+        String history = NativeInput.consoleHistory();
+        if (history.equals(barHistory)) return;
+        barHistory = history;
+        barRow.removeViews(1, barRow.getChildCount() - 1);
+        if (history.isEmpty()) return;
+        float density = getResources().getDisplayMetrics().density;
+        for (String line : history.split("\n")) {
+            Button b = new Button(getContext());
+            b.setText(line);
+            b.setAllCaps(false);
+            b.setTextSize(13);
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setPadding(Math.round(10 * density), 0, Math.round(10 * density), 0);
+            // The keyboard keeps the focus (a focused button would take the typing away).
+            b.setFocusable(false);
+            b.setOnClickListener(v -> recall(line));
+            barRow.addView(b);
+        }
     }
 
     /** Called regularly (UI thread): opens or closes the keyboard as the game's focus changes. */
     void poll() {
-        int f;
-        try {
-            f = NativeInput.textField();
-        } catch (UnsatisfiedLinkError e) {
-            f = 0;
-        }
+        int f = gameField();
+        if (f == CONSOLE) updateBar();
         if (f == field) return;
         field = f;
         dismissed = false;
@@ -67,7 +172,7 @@ final class TextKeyboard extends View {
         final int f = field;
         handler.postDelayed(() -> {
             // Closed by Back, Enter or the keyboard's own button (which tells the app nothing).
-            if (field == f && (dismissed || !imeVisible()) && NativeInput.textField() == f) {
+            if (field == f && (dismissed || !imeVisible()) && gameField() == f) {
                 dismissed = false;
                 show();
             }
@@ -82,7 +187,11 @@ final class TextKeyboard extends View {
     }
 
     private void show() {
-        reset(NativeInput.textFieldText());
+        reset(gameText(field));
+        if (field == CONSOLE) {
+            updateBar();
+            bar.setVisibility(VISIBLE);
+        }
         requestFocus();
         imm.restartInput(this);
         imm.showSoftInput(this, 0);
@@ -90,6 +199,7 @@ final class TextKeyboard extends View {
 
     private void hide() {
         handler.removeCallbacks(check);
+        if (field != CONSOLE) bar.setVisibility(GONE);
         imm.hideSoftInputFromWindow(getWindowToken(), 0);
         clearFocus();
     }
@@ -131,8 +241,8 @@ final class TextKeyboard extends View {
     private final Runnable check = new Runnable() {
         @Override
         public void run() {
-            if (field == 0 || NativeInput.textField() != field) return;
-            String game = NativeInput.textFieldText();
+            if (field == 0 || gameField() != field) return;
+            String game = gameText(field);
             if (!game.equals(sent)) {
                 reset(game);
                 if (monitoring) imm.updateExtractedText(TextKeyboard.this, extractToken, extracted());
@@ -178,6 +288,11 @@ final class TextKeyboard extends View {
 
     @Override
     public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        // Back over the console closes it with the keyboard, and never reaches the game's menu.
+        if (keyCode == KeyEvent.KEYCODE_BACK && field == CONSOLE) {
+            if (event.getAction() == KeyEvent.ACTION_UP) closeConsole();
+            return true;
+        }
         // Back while the keyboard is open: Android closes it; the game stays in its menu.
         if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) dismissed = true;
         return super.onKeyPreIme(keyCode, event);
@@ -189,9 +304,18 @@ final class TextKeyboard extends View {
         monitoring = false;
         batch = 0;
         reportPending = false;
-        out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                | ((field & 1) != 0 ? InputType.TYPE_TEXT_VARIATION_PASSWORD : 0);
-        out.imeOptions = EditorInfo.IME_ACTION_DONE;
+        if (field == CONSOLE) {
+            // Commands: no corrections nor capitals; the keyboard leaves the top of the screen
+            // (the game and the console's bar) visible instead of its full-screen text box.
+            out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            out.imeOptions = EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        } else {
+            out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    | ((field & 1) != 0 ? InputType.TYPE_TEXT_VARIATION_PASSWORD : 0);
+            out.imeOptions = EditorInfo.IME_ACTION_DONE;
+        }
         out.initialSelStart = editable.length();
         out.initialSelEnd = editable.length();
         return new Connection();

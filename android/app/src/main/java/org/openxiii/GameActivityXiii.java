@@ -84,6 +84,12 @@ public class GameActivityXiii extends GameActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         keyboard = new TextKeyboard(this);
         addContentView(keyboard, new ViewGroup.LayoutParams(1, 1));
+        // Console's bar: centred, below the top row of touch controls, above the keyboard.
+        FrameLayout.LayoutParams barPlace = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        barPlace.topMargin = Math.round(84 * getResources().getDisplayMetrics().density);
+        addContentView(keyboard.bar(), barPlace);
         handler.post(watchCapture);
         gamepads = new Gamepads(this);
         // With a gamepad, only the Edit button of the touch controls stays on the screen.
@@ -233,6 +239,11 @@ public class GameActivityXiii extends GameActivity {
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (gamepads != null && gamepads.onKey(event)) return true;
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            // The console left open with its keyboard hidden: Back closes it, not the game's menu.
+            if (keyboard != null && keyboard.consoleOpen()) {
+                if (event.getAction() == KeyEvent.ACTION_UP) keyboard.closeConsole();
+                return true;
+            }
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 NativeInput.key(0x1B, true);
             } else if (event.getAction() == KeyEvent.ACTION_UP) {

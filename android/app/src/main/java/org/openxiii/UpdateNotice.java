@@ -20,6 +20,8 @@ import java.net.URL;
 final class UpdateNotice {
     static final String REPOSITORY = "https://github.com/sawtoothcurtis/OpenXIII";
     private static final String PREF_AUTO = "updateAuto";
+    /** The check already ran in this app start (straight to the game or the launcher's Play). */
+    private static boolean checked;
 
     private UpdateNotice() {}
 
@@ -31,12 +33,16 @@ final class UpdateNotice {
         prefs.edit().putBoolean(PREF_AUTO, on).apply();
     }
 
-    /** Says when a newer version exists, then calls {@code then} on the main thread (unless the page is opened). */
+    /**
+     * Says when a newer version exists, then calls {@code then} on the main thread (unless the page is
+     * opened). At most once per app start: later calls only call {@code then}.
+     */
     static void atLaunch(Activity activity, SharedPreferences prefs, Runnable then) {
-        if (!enabled(prefs)) {
+        if (!enabled(prefs) || checked) {
             then.run();
             return;
         }
+        checked = true;
         Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
             String found = null;
