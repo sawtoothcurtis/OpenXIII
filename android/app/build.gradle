@@ -30,12 +30,17 @@ def missingSigning = [
 ].findAll { key, name -> !releaseSigning[key] }.values()
 def releaseSigningReady = missingSigning.isEmpty()
 
+// OXIII_CLASSIC=1: the Classic app (the original game, without enhancements or mods), a separate
+// app installed next to the Enhanced one, with its own name and data (build-apk.ps1 sets it).
+def classic = System.getenv('OXIII_CLASSIC') == '1'
+
 android {
     namespace 'org.openxiii'
     compileSdk 35
 
     defaultConfig {
-        applicationId 'org.openxiii'
+        applicationId classic ? 'org.openxiii.classic' : 'org.openxiii'
+        resValue 'string', 'app_name', classic ? 'XIII Classic' : 'XIII'
         minSdk 26
         targetSdk 35
         versionCode 3
@@ -69,6 +74,11 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // The launcher shortcut names its own app.
+    sourceSets {
+        main.res.srcDirs += classic ? 'src/classic/res' : 'src/enhanced/res'
     }
 
     packagingOptions {
