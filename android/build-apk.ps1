@@ -2,7 +2,8 @@
 # Usage, from the repository root: powershell -ExecutionPolicy Bypass -File android\build-apk.ps1
 #   OXIII_ABI=x86_64   test APK for the PC emulator (OpenXIII-0.1-x86_64-test.apk).
 #   OXIII_CHEATS=1     test version with the cheats (feature cheats; off by default).
-#   OXIII_IMPROVED=1   improved build with mods (as the PC's improved build).
+#   OXIII_IMPROVED=1   improved build with mods (as the PC's improved build): the XIII app (org.openxiii).
+#                      Without it, the Classic app (org.openxiii.classic, "XIII Classic"), installed next to it.
 # Tools (JDK 17, Gradle, Android SDK and NDK): OXIII_TOOLS, default: the OpenXIII-android-tools
 # folder next to the repository.
 # Release signing (see android/app/build.gradle): OXIII_KEYSTORE, OXIII_KEYSTORE_PASSWORD,
@@ -116,7 +117,8 @@ if ((& $readelf -d (Join-Path $jni 'libopenxiii.so')) -match 'libc\+\+_shared') 
     Copy-Item (Join-Path $ndk "toolchains\llvm\prebuilt\windows-x86_64\sysroot\usr\lib\$triple\libc++_shared.so") $jni -Force
 }
 
-# 2. APK
+# 2. APK (the Classic app unless improved: android/app/build.gradle)
+$env:OXIII_CLASSIC = if ((EnvOr 'OXIII_IMPROVED') -eq '1') { '0' } else { '1' }
 Set-Content -Path (Join-Path $PSScriptRoot 'local.properties') -Value ("sdk.dir=" + ($env:ANDROID_HOME -replace '\\', '/')) -Encoding ASCII
 $gradle = (Get-ChildItem (Join-Path $tools 'gradle') -Directory | Select-Object -First 1).FullName
 Push-Location $PSScriptRoot
