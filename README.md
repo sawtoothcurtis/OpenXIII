@@ -7,7 +7,8 @@ You need your own copy of the PC version (Steam or GOG): OpenXIII contains none 
 
 Not affiliated with or endorsed by Ubisoft.
 
-**Download:** [Windows](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-windows.zip) ·
+**Download:** [Windows (Enhanced)](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-windows.zip) ·
+[Windows (Classic)](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-windows.zip) ·
 [Android](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-android.apk)
 
 ## Features
@@ -23,7 +24,9 @@ Not affiliated with or endorsed by Ubisoft.
 
 **Windows**
 
-1. [Download the Windows zip](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-windows.zip) and unzip it anywhere.
+1. Download a Windows zip and unzip it anywhere:
+   - [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-windows.zip): Enhanced graphics settings, the co-op mod and mod support;
+   - [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-windows.zip): the original game only, without enhancements or mods.
 2. Run `XIII.exe` and select your original game's folder (`XIII` or its `System` folder).
 
 **Android** (64-bit)
@@ -43,8 +46,8 @@ With Rust (https://rustup.rs), on Windows:
 cargo build --release -p openxiii-viewer --features improved,dx11
 ```
 
-This gives `target\release\oxiii-view.exe` (the released `XIII.exe`). Without `--features`, you get the original
-game only, without Enhanced graphics or mods.
+This gives `target\release\oxiii-view.exe` (the Enhanced `XIII.exe`). With `--features dx11` only, you get the
+Classic `XIII.exe`: the original game only, without Enhanced graphics or mods.
 
 Android: run `android/build-apk.ps1` (see the comments at its top).
 
