@@ -9,7 +9,8 @@ Not affiliated with or endorsed by Ubisoft.
 
 **Download:** [Windows (Enhanced)](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-windows.zip) ·
 [Windows (Classic)](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-windows.zip) ·
-[Android](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-android.apk)
+[Android (Enhanced)](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-android.apk) ·
+[Android (Classic)](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-android.apk)
 
 ## Features
 
@@ -32,7 +33,8 @@ Not affiliated with or endorsed by Ubisoft.
 **Android** (64-bit)
 
 1. Copy your original game's folder to the phone.
-2. [Download the APK](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-android.apk) on the phone and install it.
+2. Download an APK on the phone and install it: [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-android.apk) (the XIII app)
+   or [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-android.apk) (the XIII Classic app). Both can be installed side by side.
 3. Open OpenXIII and pick that folder.
 
 Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or the app's storage (Android). The game checks for
@@ -49,7 +51,8 @@ cargo build --release -p openxiii-viewer --features improved,dx11
 This gives `target\release\oxiii-view.exe` (the Enhanced `XIII.exe`). With `--features dx11` only, you get the
 Classic `XIII.exe`: the original game only, without Enhanced graphics or mods.
 
-Android: run `android/build-apk.ps1` (see the comments at its top).
+Android: run `android/build-apk.ps1` (see the comments at its top); `OXIII_IMPROVED=1` gives the Enhanced app,
+without it the Classic app.
 
 Tests: `cargo test`, with `OXIII_GAME` set to the game's folder.
 
