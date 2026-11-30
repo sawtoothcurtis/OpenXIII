@@ -47,6 +47,17 @@ pub fn child_any_case(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         .map_or(exact, |e| e.path())
 }
 
+/// `base` joined with a relative path of the game's ini files ("../Video", "..\Maps"), each part
+/// found without regard to case, as Windows opens it.
+pub fn path_any_case(base: &std::path::Path, relative: &str) -> std::path::PathBuf {
+    relative.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").fold(base.to_path_buf(), |dir, part| if part == ".." { dir.join("..") } else { child_any_case(&dir, part) })
+}
+
+/// The game's sound banks folder (`Sounds/PC`), each part found without regard to case.
+pub fn sounds_dir(game: &std::path::Path) -> std::path::PathBuf {
+    child_any_case(&child_any_case(game, "Sounds"), "PC")
+}
+
 #[cfg(test)]
 mod any_case_tests {
     use super::*;
@@ -66,6 +77,13 @@ mod any_case_tests {
         assert!(child_any_case(&system, "Engine.u").is_file(), "Engine.u as engine.u");
         assert!(child_any_case(&child_any_case(&base, "Maps"), "MapMenu.unr").is_file(), "Maps/MapMenu.unr as maps/mapmenu.unr");
         assert!(child_any_case(&system, "engine.u").is_file(), "exact name");
+        std::fs::create_dir_all(base.join("video")).unwrap();
+        std::fs::write(base.join("video").join("Cine00.bik"), b"").unwrap();
+        assert!(child_any_case(&path_any_case(&system, "..\\Video"), "cine00.bik").is_file(), "..\\Video\\cine00.bik as video/Cine00.bik");
+        assert!(path_any_case(&system, "../Video/./").is_dir(), "../Video/ as video");
+        std::fs::create_dir_all(base.join("sounds").join("pc")).unwrap();
+        std::fs::write(base.join("sounds").join("pc").join("Plage01.hxc"), b"").unwrap();
+        assert!(child_any_case(&sounds_dir(&base), "plage01.hxc").is_file(), "Sounds/PC/plage01.hxc as sounds/pc/Plage01.hxc");
         // Negative control: an entry that is not there is not invented.
         let missing = child_any_case(&system, "XIII.ini");
         assert_eq!(missing, system.join("XIII.ini"));

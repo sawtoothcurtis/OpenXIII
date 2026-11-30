@@ -664,7 +664,7 @@ pub(crate) mod tests {
     pub(crate) fn texts(lang: &str) -> Texts {
         use openxiii_vm::gamepad_config::PlayerPad;
         let mut config = openxiii_package::env::var("OXIII_GAME").ok().map(|g| {
-            let mut c = openxiii_vm::config::ConfigCache::with_user_dir(std::path::Path::new(&g).join("System"), None);
+            let mut c = openxiii_vm::config::ConfigCache::with_user_dir(openxiii_package::system_dir(std::path::Path::new(&g)), None);
             c.language = lang.to_string();
             c
         });

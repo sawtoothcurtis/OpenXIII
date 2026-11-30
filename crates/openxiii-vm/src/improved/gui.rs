@@ -13,6 +13,19 @@ pub(crate) fn offer_pause_video(vm: &mut Vm, page: ObjId, multiplayer: bool) {
     }
 }
 
+/// Menu cursor step of one mouse movement (UGUIController key event, IK_MouseX / IK_MouseY).
+/// The original floors it with FISTP(delta - 0.5), which rounds ties to even: +1 becomes 0 and
+/// -1 becomes -2, so with a mouse that reports many one-count moves (high polling rate, Wine)
+/// the cursor barely goes right or up and runs left and down. Enhanced graphics take the
+/// movement as it is (a whole count); Original keeps the original's step.
+pub(crate) fn menu_mouse_step(vm: &Vm, delta: f32) -> f32 {
+    if vm.engine.client.session_graphics.enhanced() {
+        crate::gui::fistp_dword(delta)
+    } else {
+        crate::gui::fistp_dword(delta - 0.5)
+    }
+}
+
 pub(crate) fn character_screen_open(vm: &Vm) -> bool {
     vm.character_screen_on()
 }

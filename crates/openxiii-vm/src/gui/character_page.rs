@@ -1080,7 +1080,7 @@ impl Vm {
             }
         }
         let (file, frame) = (crate::menu_boxes::COOP_VIDEO, crate::menu_boxes::COOP_FRAME);
-        let video = self.engine.video.dir.join(format!("{file}.bik"));
+        let video = openxiii_package::child_any_case(&self.engine.video.dir, &format!("{file}.bik"));
         crate::still_frames::request(&video, frame);
         let f = crate::still_frames::get(&video, frame)?;
         let img = crate::menu_boxes::Image { w: f.w, h: f.h, rgba: f.rgba.clone() };

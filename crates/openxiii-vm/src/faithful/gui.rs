@@ -2,6 +2,11 @@
 
 use crate::{gui::MenuFrame, ObjId, Vm};
 
+/// Menu cursor step of one mouse movement: the original's FISTP(delta - 0.5).
+pub(crate) fn menu_mouse_step(_: &Vm, delta: f32) -> f32 {
+    crate::gui::fistp_dword(delta - 0.5)
+}
+
 pub(crate) fn character_screen_open(_: &Vm) -> bool {
     false
 }

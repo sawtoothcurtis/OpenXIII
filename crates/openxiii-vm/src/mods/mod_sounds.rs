@@ -187,7 +187,7 @@ impl Vm {
     /// Sounds/PC folder of the game, from where the library finds the XIIISound package.
     pub(crate) fn mod_bank_dir(&self) -> Option<PathBuf> {
         let file = self.library.as_ref()?.file_of("XIIISound")?;
-        Some(file.parent()?.join("PC"))
+        Some(openxiii_package::child_any_case(file.parent()?, "PC"))
     }
 
     /// Resource of the game already loaded in the audio engine.
@@ -622,7 +622,7 @@ impl Vm {
     /// the output folder, with their text.
     pub fn content_references(&mut self) -> Result<Vec<(PathBuf, String)>, String> {
         let game = self.system_dir.as_ref().and_then(|d| d.parent()).map(Path::to_path_buf).ok_or("no game folder")?;
-        let index = bank_index(&game.join("Sounds").join("PC"));
+        let index = bank_index(&openxiii_package::sounds_dir(&game));
         let mut out = Vec::new();
         let files = |dir: &str, ext: &str| -> Vec<String> {
             let mut v: Vec<String> = std::fs::read_dir(game.join(dir))

@@ -176,6 +176,10 @@ pub struct WeatherDraw {
     pub cells: Vec<V>,
     /// The first `active` points: position in the cube, D3DCOLOR.
     pub flakes: Vec<(V, u32)>,
+    /// The camera is inside one of the nearby and visible exclusion boxes (sheltered from the
+    /// shower). Read only by the screen drops of the improved build (the Xbox version's
+    /// DrawRndCubeSpr keeps it for its Apply2DEffect).
+    pub sheltered: bool,
 }
 
 /// Grey (v, v, v) with zero alpha (FColor((v << 16) | (v << 8) | v)).
@@ -603,7 +607,8 @@ impl Vm {
             cx += CUBE;
         }
         let flakes = w.flakes.iter().take(w.active.max(0) as usize).map(|f| (f.pos, f.color)).collect();
-        Some(WeatherDraw { texture: w.material.clone().unwrap_or_default(), mask: w.mask, size: w.size, size_max: w.size_max.min(MAX_POINT_SIZE), cells, flakes })
+        let sheltered = active.iter().any(|e| (0..3).all(|k| e.min[k] <= o[k] && o[k] < e.max[k]));
+        Some(WeatherDraw { texture: w.material.clone().unwrap_or_default(), mask: w.mask, size: w.size, size_max: w.size_max.min(MAX_POINT_SIZE), cells, flakes, sheltered })
     }
 
     /// LevelInfo natives for the weather (ALevelInfo::exec…RndCubeSpr).

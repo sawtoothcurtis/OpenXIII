@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// Mark of the playable version (window title, corner of the main menu).
-pub const MARK: &str = "OpenXIII 0.1.1";
+pub const MARK: &str = "OpenXIII 0.1.2";
 
 /// Folder of OpenXIII's settings and saves.
 pub fn folder_data() -> PathBuf {
@@ -84,6 +84,10 @@ pub fn message(title: &str, text_value: &str) {
 #[cfg(not(windows))]
 pub fn message(title: &str, text_value: &str) {
     eprintln!("{title}: {text_value}");
+    // Linux, opened from the file manager: no terminal shows the log, the desktop's own dialog
+    // tells the player (zenity on GNOME, kdialog on KDE).
+    #[cfg(target_os = "linux")]
+    linux_dialog::error(title, text_value);
 }
 
 #[cfg(windows)]
@@ -150,14 +154,104 @@ pub fn folder_game() -> Option<PathBuf> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn folder_game() -> Option<PathBuf> {
-    let kept = game_kept();
-    #[cfg(target_os = "linux")]
-    if kept.is_none() {
-        message(MARK, "OpenXIII needs the files of the original game XIII (2003), which you must own.\nRun it once with the original game's folder: ./OpenXIII /path/to/XIII");
+    game_kept()
+}
+
+/// Linux: the kept folder, otherwise asked with the desktop's folder picker, as on Windows (None if
+/// the player gives up). Without a picker, the way to give it on the command line.
+#[cfg(target_os = "linux")]
+pub fn folder_game() -> Option<PathBuf> {
+    if let Some(dir) = game_kept() {
+        return Some(dir);
     }
-    kept
+    const HOME_TEXT: &str = "OpenXIII needs the files of the original game XIII (2003), which you must own.\n\n\
+             Please select the original game's folder: the XIII folder, or its System folder.\n\n\
+             The original game is only read, never modified.";
+    if !linux_dialog::available() {
+        eprintln!("{MARK}: {HOME_TEXT}\nRun it once with the original game's folder: ./OpenXIII /path/to/XIII");
+        return None;
+    }
+    if !linux_dialog::question(MARK, HOME_TEXT) {
+        return None;
+    }
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    loop {
+        let folder = linux_dialog::pick_folder("Select the original game's folder (XIII or XIII/System)")?;
+        if me.as_deref().and_then(Path::parent).is_some_and(|d| folder.canonicalize().ok().as_deref() == Some(d)) {
+            message(MARK, "This is OpenXIII's own folder. Choose the XIII folder of the original game, or its System folder.");
+            continue;
+        }
+        match game_of_folder(&folder) {
+            Some(dir) => {
+                keep_game(&dir);
+                return Some(dir);
+            }
+            None => message(MARK, "This folder does not contain the original XIII game. Choose the XIII folder or its System folder."),
+        }
+    }
+}
+
+/// The desktop's dialogs, through zenity (GNOME, most desktops) or kdialog (KDE), when a screen
+/// is there.
+#[cfg(target_os = "linux")]
+mod linux_dialog {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    fn screen() -> bool {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+
+    fn has(program: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+    }
+
+    fn tool() -> Option<&'static str> {
+        if !screen() {
+            return None;
+        }
+        ["zenity", "kdialog"].into_iter().find(|t| has(t))
+    }
+
+    pub fn available() -> bool {
+        tool().is_some()
+    }
+
+    fn run(args: &[&str]) -> Option<std::process::Output> {
+        let (program, rest) = args.split_first()?;
+        Command::new(program).args(rest).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
+    }
+
+    pub fn error(title: &str, text: &str) {
+        match tool() {
+            Some("zenity") => drop(run(&["zenity", "--error", "--no-markup", "--title", title, "--text", text])),
+            Some(_) => drop(run(&["kdialog", "--title", title, "--error", text])),
+            None => {}
+        }
+    }
+
+    /// OK / Cancel; true for OK.
+    pub fn question(title: &str, text: &str) -> bool {
+        let out = match tool() {
+            Some("zenity") => run(&["zenity", "--question", "--no-markup", "--title", title, "--text", text, "--ok-label", "Select the game's folder", "--cancel-label", "Quit"]),
+            Some(_) => run(&["kdialog", "--title", title, "--yesno", text]),
+            None => None,
+        };
+        out.is_some_and(|o| o.status.success())
+    }
+
+    pub fn pick_folder(title: &str) -> Option<PathBuf> {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let out = match tool() {
+            Some("zenity") => run(&["zenity", "--file-selection", "--directory", "--title", title, "--filename", &format!("{home}/")]),
+            Some(_) => run(&["kdialog", "--title", title, "--getexistingdirectory", &home]),
+            None => None,
+        }?;
+        let text = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\n', '\r']).to_string();
+        (out.status.success() && !text.is_empty()).then(|| PathBuf::from(text))
+    }
 }
 
 #[cfg(test)]

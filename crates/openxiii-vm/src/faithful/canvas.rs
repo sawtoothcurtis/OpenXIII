@@ -21,6 +21,10 @@ impl Vm {
     pub(crate) fn reset_loading_origin(&mut self, _canvas: ObjId) {}
     #[inline]
     pub(crate) fn coop_view_separator(&mut self, _pc: ObjId, _hud: ObjId, _canvas: ObjId) {}
+    #[inline]
+    pub(crate) fn versus_view_separator(&mut self, _hud: ObjId, _canvas: ObjId) -> bool {
+        false
+    }
 
     #[inline]
     pub(crate) fn hud_scale_begin(&mut self, _canvas: ObjId) {}
@@ -42,4 +46,9 @@ mod tests {
             assert_eq!(vm.viewport, size);
         }
     }
+}
+
+/// The loading animation in the window's own pixels, as the PC version.
+pub(crate) fn loading_xbox_frame() -> bool {
+    false
 }

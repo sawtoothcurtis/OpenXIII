@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenXIII model browser</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; font: 13px system-ui, sans-serif; background: #1d1f22; color: #ddd; }
+  #side { width: 300px; display: flex; flex-direction: column; border-right: 1px solid #333; }
+  #side select, #side input { margin: 6px 6px 0; padding: 4px; background: #2a2d31; color: #ddd; border: 1px solid #444; }
+  #models { flex: 1; overflow: auto; margin: 6px 0 0; padding: 0; list-style: none; }
+  #models li { padding: 3px 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #models li:hover { background: #2f3338; }
+  #models li.on { background: #3d5a80; color: #fff; }
+  #models li small { color: #888; }
+  #main { flex: 1; display: flex; flex-direction: column; }
+  #bar { padding: 6px; border-bottom: 1px solid #333; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  #bar select, #bar button { padding: 3px 6px; background: #2a2d31; color: #ddd; border: 1px solid #555; }
+  #bar button { cursor: pointer; }
+  #bar button:hover { background: #3d5a80; }
+  #view { flex: 1; position: relative; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  #info { position: absolute; left: 8px; bottom: 8px; color: #aaa; pointer-events: none; }
+  #status { color: #9c9; }
+  .note { color: #888; padding: 6px; font-size: 12px; }
+  #animbar { padding: 6px; border-bottom: 1px solid #333; display: none; gap: 10px; align-items: center; }
+  #animbar select, #animbar button { padding: 3px 6px; background: #2a2d31; color: #ddd; border: 1px solid #555; cursor: pointer; }
+  #animbar input[type=range] { flex: 1; }
+  #animlist { position: absolute; right: 8px; top: 8px; bottom: 8px; width: 260px; overflow: auto; background: #24272bee; border: 1px solid #444; padding: 6px; display: none; }
+  #animlist label { display: block; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="side">
+  <select id="category"></select>
+  <select id="file"></select>
+  <input id="filter" placeholder="Filter the names">
+  <input id="openpath" placeholder="Open a file or folder (paste its path, Enter)" title="A modded map, another copy of the game...">
+  <ul id="models"></ul>
+  <div class="note">Left drag: turn. Right drag: move. Wheel: zoom.<br>The models belong to Ubisoft: personal projects and mods only.</div>
+</div>
+<div id="main">
+  <div id="bar">
+    <label><input type="checkbox" id="textures" checked> Textures</label>
+    <label><input type="checkbox" id="wire"> Wireframe</label>
+    <span>|</span>
+    <select id="format"><option value="obj">OBJ</option><option value="glb">GLB</option><option value="gltf">glTF</option><option value="fbx">FBX</option><option value="bvh">BVH (skeleton + motion)</option><option value="psk">PSK + PSA (Unreal, ActorX)</option><option value="ase">ASE (XIIIEd static mesh import)</option></select>
+    <select id="units" title="Size of the exported models"><option value="metres">Real size (metres)</option><option value="unreal">Game units (for XIIIEd)</option></select>
+    <select id="content" title="For characters"><option value="full">Model + skeleton + animations</option><option value="skeleton">Skeleton + animations only</option><option value="mesh">Model only</option></select>
+    <select id="mode"><option value="textured">Textured</option><option value="separate">Model + textures separate</option></select>
+    <select id="images"><option value="png">PNG</option><option value="tga">TGA</option><option value="dds">DDS</option></select>
+    <button id="one">Export this model</button>
+    <button id="all">Export the whole file</button>
+    <span id="status"></span>
+  </div>
+  <div id="animbar">
+    <select id="anim"></select>
+    <button id="play">Pause</button>
+    <input type="range" id="time" min="0" max="0" value="0">
+    <span id="frame"></span>
+    <button id="pick">Animations to export</button>
+  </div>
+  <div id="view"><canvas id="c"></canvas><div id="info"></div>
+    <div id="animlist"><button id="allanims">All</button> <button id="noanims">None</button><div id="animchecks"></div></div>
+  </div>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let files = [], models = [], current = null;
+
+// ---- Server ----
+async function getJson(path) { const r = await fetch(path); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+
+$("openpath").onkeydown = async e => {
+  if (e.key !== "Enter" || !$("openpath").value.trim()) return;
+  const r = await fetch("open?path=" + encodeURIComponent($("openpath").value.trim()));
+  if (!r.ok) { $("status").textContent = await r.text(); return; }
+  const first = (await r.json()).first;
+  $("openpath").value = "";
+  await start();
+  $("category").value = "Opened files";
+  fillFiles();
+  $("file").value = first;
+  loadModels();
+};
+async function start() {
+  const d = await getJson("files");
+  files = d.files;
+  const cats = [...new Set(files.map(f => f.category))];
+  $("category").innerHTML = cats.map(c => `<option>${c}</option>`).join("");
+  $("category").onchange = fillFiles;
+  $("file").onchange = loadModels;
+  $("filter").oninput = fillModels;
+  fillFiles();
+}
+function fillFiles() {
+  const c = $("category").value;
+  $("file").innerHTML = files.filter(f => f.category === c).map(f => `<option value="${f.file}">${f.name}</option>`).join("");
+  loadModels();
+}
+async function loadModels() {
+  models = [];
+  fillModels();
+  if ($("file").value === "") return;
+  models = await getJson("models?file=" + $("file").value);
+  fillModels();
+}
+function fillModels() {
+  const f = $("filter").value.toLowerCase();
+  const ul = $("models");
+  ul.innerHTML = "";
+  for (const m of models) {
+    if (f && !m.name.toLowerCase().includes(f)) continue;
+    const li = document.createElement("li");
+    li.innerHTML = `${m.name} <small>${m.class === "SkeletalMesh" ? "character" : ""}</small>`;
+    li.title = m.name;
+    li.onclick = () => { for (const o of ul.children) o.classList.remove("on"); li.classList.add("on"); show(m); };
+    ul.appendChild(li);
+  }
+  if (!models.length) ul.innerHTML = `<li class="note">No model in this file.</li>`;
+}
+async function exportNow(one) {
+  if (one && !current) { $("status").textContent = "Choose a model first."; return; }
+  $("status").textContent = "Exporting...";
+  let q = `export?file=${$("file").value}&format=${$("format").value}&mode=${$("mode").value}&images=${$("images").value}`;
+  if (one) q += "&export=" + current.export;
+  q += "&content=" + $("content").value + "&units=" + $("units").value;
+  if (one && anims.length) {
+    const ticked = [...document.querySelectorAll("#animchecks input")].filter(c => c.checked).map(c => c.value);
+    q += "&anims=" + encodeURIComponent(ticked.join(","));
+  }
+  try {
+    const r = await getJson(q);
+    $("status").textContent = `${r.models} model(s), ${r.animations} animation(s), ${r.textures} texture(s) in ${r.folder}`;
+  } catch (e) { $("status").textContent = "Error: " + e.message; }
+}
+$("one").onclick = () => exportNow(true);
+$("all").onclick = () => exportNow(false);
+$("format").onchange = () => { $("images").disabled = $("mode").value === "textured" && $("format").value !== "obj" && $("format").value !== "fbx"; };
+$("mode").onchange = $("format").onchange;
+
+// ---- Viewer (WebGL 2) ----
+const canvas = $("c");
+const gl = canvas.getContext("webgl2", { antialias: true });
+const vs = `#version 300 es
+in vec3 p; in vec3 n; in vec2 t; uniform mat4 mvp; out vec3 vn; out vec2 vt;
+void main() { vn = n; vt = t; gl_Position = mvp * vec4(p, 1.0); }`;
+const fs = `#version 300 es
+precision mediump float; in vec3 vn; in vec2 vt; uniform sampler2D tex; uniform int mode; uniform float cut; out vec4 o;
+void main() {
+  if (mode == 2) { o = vec4(0.9, 0.9, 0.9, 1.0); return; }
+  vec4 c = mode == 1 ? texture(tex, vt) : vec4(0.7, 0.7, 0.72, 1.0);
+  if (c.a < cut) discard;
+  float l = 0.45 + 0.55 * abs(dot(normalize(vn), normalize(vec3(0.4, 0.8, 0.5))));
+  o = vec4(c.rgb * l, 1.0);
+}`;
+function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(prog);
+const loc = { p: gl.getAttribLocation(prog, "p"), n: gl.getAttribLocation(prog, "n"), t: gl.getAttribLocation(prog, "t"),
+  mvp: gl.getUniformLocation(prog, "mvp"), mode: gl.getUniformLocation(prog, "mode"), cut: gl.getUniformLocation(prog, "cut") };
+
+let scene = null; // { vao, parts: [{ ebo, count, lines, lineCount, tex, mask }], center, radius }
+let yaw = 0.6, pitch = 0.35, dist = 3, pan = [0, 0, 0];
+
+async function show(m) {
+  current = m;
+  $("info").textContent = "Loading...";
+  const r = await fetch(`model.glb?file=${$("file").value}&export=${m.export}`);
+  if (!r.ok) { $("info").textContent = "Cannot read this model: " + await r.text(); return; }
+  if (current !== m) return;
+  scene = await parseGlb(await r.arrayBuffer());
+  pan = [0, 0, 0]; dist = scene.radius * 2.6; yaw = 0.6; pitch = 0.35;
+  $("info").textContent = `${m.name}: ${scene.vertices} vertices, ${scene.triangles} triangles, ${scene.parts.length} material(s)`;
+  draw();
+  loadAnimations(m);
+}
+
+// ---- Animations (characters) ----
+let anims = [], clip = null, playing = true, startTime = 0, lastFrame = -1;
+async function loadAnimations(m) {
+  anims = []; clip = null;
+  $("animbar").style.display = "none"; $("animlist").style.display = "none";
+  if (m.class !== "SkeletalMesh") return;
+  anims = await getJson(`animations?file=${$("file").value}&export=${m.export}`);
+  if (current !== m || !anims.length) return;
+  $("animbar").style.display = "flex";
+  $("anim").innerHTML = `<option value="">(reference pose)</option>` + anims.map((a, i) => `<option value="${i}">${a.name} (${a.frames} frames)</option>`).join("");
+  // Ticked at first: the character's own animations (the other sets are "Set.Name").
+  $("animchecks").innerHTML = anims.map(a => `<label><input type="checkbox" value="${a.name}"${a.name.includes(".") ? "" : " checked"}> ${a.name}</label>`).join("");
+  $("pick").textContent = `Animations to export (${anims.length})`;
+  let walk = anims.findIndex(a => /^(run|walk|marche)$/i.test(a.name));
+  if (walk < 0) walk = anims.findIndex(a => /^(run|walk|marche)/i.test(a.name));
+  $("anim").value = walk >= 0 ? walk : 0;
+  pickAnimation();
+}
+async function pickAnimation() {
+  const m = current, v = $("anim").value;
+  clip = null; lastFrame = -1;
+  if (v === "") { setPositions(scene.rest); draw(); $("time").max = 0; $("frame").textContent = ""; return; }
+  const a = anims[+v];
+  const r = await fetch(`frames.bin?file=${$("file").value}&export=${m.export}&name=${encodeURIComponent(a.name)}`);
+  if (!r.ok || current !== m) return;
+  clip = { data: new Float32Array(await r.arrayBuffer()), frames: a.frames, rate: a.rate, size: scene.vertices * 3 };
+  $("time").max = a.frames - 1; startTime = performance.now();
+  showFrame(0);
+}
+function setPositions(arr) { gl.bindBuffer(gl.ARRAY_BUFFER, scene.posBuffer); gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr); }
+function showFrame(f) {
+  if (!clip || f === lastFrame) return;
+  lastFrame = f;
+  setPositions(clip.data.subarray(f * clip.size, (f + 1) * clip.size));
+  $("time").value = f; $("frame").textContent = `${f + 1} / ${clip.frames}`;
+  draw();
+}
+function tick(now) {
+  if (clip && playing) showFrame(Math.floor((now - startTime) / 1000 * clip.rate) % clip.frames);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+$("anim").onchange = pickAnimation;
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; if (playing && clip) startTime = performance.now() - lastFrame / clip.rate * 1000; };
+$("time").oninput = () => { playing = false; $("play").textContent = "Play"; showFrame(+$("time").value); };
+$("pick").onclick = () => { const l = $("animlist"); l.style.display = l.style.display === "block" ? "none" : "block"; };
+$("allanims").onclick = () => document.querySelectorAll("#animchecks input").forEach(c => c.checked = true);
+$("noanims").onclick = () => document.querySelectorAll("#animchecks input").forEach(c => c.checked = false);
+
+async function parseGlb(buf) {
+  const dv = new DataView(buf);
+  const jsonLen = dv.getUint32(12, true);
+  const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jsonLen)));
+  const binStart = 20 + jsonLen + 8;
+  const view = i => { const v = json.bufferViews[i]; return new Uint8Array(buf, binStart + (v.byteOffset || 0), v.byteLength); };
+  const accessor = i => view(json.accessors[i].bufferView);
+  const images = await Promise.all((json.images || []).map(async im => {
+    const bmp = await createImageBitmap(new Blob([view(im.bufferView)], { type: "image/png" }), { imageOrientation: "none" });
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    return t;
+  }));
+  if (scene) { gl.deleteVertexArray(scene.vao); }
+  const prim0 = json.meshes[0].primitives[0];
+  const a = prim0.attributes;
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  let posBuffer = null, rest = null;
+  for (const [name, acc, size] of [["p", a.POSITION, 3], ["n", a.NORMAL, 3], ["t", a.TEXCOORD_0, 2]]) {
+    const b = gl.createBuffer();
+    if (name === "p") { posBuffer = b; const bytes = accessor(acc); rest = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)); }
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, accessor(acc), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc[name]);
+    gl.vertexAttribPointer(loc[name], size, gl.FLOAT, false, 0, 0);
+  }
+  gl.bindVertexArray(null);
+  const parts = [];
+  let triangles = 0;
+  for (const prim of json.meshes[0].primitives) {
+    const bytes = accessor(prim.indices);
+    const idx = new Uint32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    const lines = new Uint32Array(idx.length * 2);
+    for (let i = 0; i < idx.length; i += 3) {
+      lines.set([idx[i], idx[i + 1], idx[i + 1], idx[i + 2], idx[i + 2], idx[i]], i * 2);
+    }
+    const ebo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    const lbo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, lines, gl.STATIC_DRAW);
+    const mat = prim.material !== undefined ? json.materials[prim.material] : null;
+    const ti = mat && mat.pbrMetallicRoughness.baseColorTexture ? json.textures[mat.pbrMetallicRoughness.baseColorTexture.index].source : -1;
+    parts.push({ ebo, count: idx.length, lbo, lineCount: lines.length, tex: ti >= 0 ? images[ti] : null, mask: !!(mat && mat.alphaMode === "MASK") });
+    triangles += idx.length / 3;
+  }
+  const acc = json.accessors[a.POSITION];
+  const center = acc.min.map((v, i) => (v + acc.max[i]) / 2);
+  const radius = Math.max(1e-3, Math.hypot(...acc.max.map((v, i) => (v - acc.min[i]) / 2)));
+  return { vao, parts, center, radius, vertices: acc.count, triangles, posBuffer, rest };
+}
+
+function mat4mul(a, b) { const o = new Float32Array(16); for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k]; o[i * 4 + j] = s; } return o; }
+function camera() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const f = 1 / Math.tan(0.4), near = scene.radius / 100, far = scene.radius * 50 + dist;
+  const proj = new Float32Array([f * h / w, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]);
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const c = scene.center.map((v, i) => v + pan[i]);
+  const eye = [c[0] + dist * cp * sy, c[1] + dist * sp, c[2] + dist * cp * cy];
+  const z = [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]].map(v => v / dist);
+  const x = [z[2], 0, -z[0]]; const xl = Math.hypot(...x); x.forEach((v, i) => x[i] = v / xl);
+  const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const viewM = new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+  return { mvp: mat4mul(proj, viewM), x, y };
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0.16, 0.17, 0.19, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!scene) return;
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.uniformMatrix4fv(loc.mvp, false, camera().mvp);
+  gl.bindVertexArray(scene.vao);
+  const textures = $("textures").checked;
+  for (const part of scene.parts) {
+    const textured = textures && part.tex;
+    gl.uniform1i(loc.mode, textured ? 1 : 0);
+    gl.uniform1f(loc.cut, textured && part.mask ? 0.5 : -1);
+    if (part.tex) gl.bindTexture(gl.TEXTURE_2D, part.tex);
+    gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, part.ebo);
+    gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    if ($("wire").checked) {
+      gl.uniform1i(loc.mode, 2);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, part.lbo);
+      gl.drawElements(gl.LINES, part.lineCount, gl.UNSIGNED_INT, 0);
+    }
+  }
+  gl.bindVertexArray(null);
+}
+
+let drag = null;
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.onmousedown = e => { drag = { x: e.clientX, y: e.clientY, b: e.button }; canvas.style.cursor = "grabbing"; };
+window.onmouseup = () => { drag = null; canvas.style.cursor = "grab"; };
+window.onmousemove = e => {
+  if (!drag || !scene) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.b === 0) { yaw -= dx * 0.01; pitch = Math.max(-1.5, Math.min(1.5, pitch + dy * 0.01)); }
+  else { const { x, y } = camera(); const s = dist * 0.0015; for (let i = 0; i < 3; i++) pan[i] += (-x[i] * dx + y[i] * dy) * s; }
+  draw();
+};
+canvas.onwheel = e => { if (!scene) return; e.preventDefault(); dist *= Math.exp(e.deltaY * 0.001); draw(); };
+canvas.ondblclick = () => { if (scene) { pan = [0, 0, 0]; dist = scene.radius * 2.6; draw(); } };
+$("textures").onchange = draw;
+$("wire").onchange = draw;
+window.onresize = draw;
+if (!gl) document.body.innerHTML = "<p style='padding:20px'>This web browser cannot show 3D (WebGL 2). The export still works with oxiii export.</p>";
+else start().then(draw);
+</script>
+</body>
+</html>

@@ -392,7 +392,7 @@ pub fn data_checksum(game: &std::path::Path, mods: &[String]) -> u64 {
     let mut eat = |b: &[u8]| fnv(&mut h, b);
     eat(env!("CARGO_PKG_VERSION").as_bytes());
     eat(&openxiii_vm::lockstep::PROTOCOL.to_le_bytes());
-    if let Ok(dir) = std::fs::read_dir(game.join("System")) {
+    if let Ok(dir) = std::fs::read_dir(openxiii_package::system_dir(game)) {
         let mut v: Vec<(String, u64)> = dir
             .flatten()
             .filter_map(|e| {
@@ -553,7 +553,7 @@ pub struct MeetState {
 
 /// The game's texts in language `ext` ("int", "frt"…) are installed (Core.<ext> in System).
 pub fn language_installed(game: &std::path::Path, ext: &str) -> bool {
-    std::fs::read_dir(game.join("System")).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&format!("Core.{ext}"))))
+    std::fs::read_dir(openxiii_package::system_dir(game)).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&format!("Core.{ext}"))))
 }
 
 /// "Chars=1.0,3.2" of a start's settings: both players' (roster index, variant).
@@ -843,7 +843,7 @@ impl crate::App {
 
     /// The window's size, as a player's screen size.
     fn lockstep_screen(&self) -> (i32, i32) {
-        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let size = self.draw_size();
         (size.width.max(1) as i32, size.height.max(1) as i32)
     }
 
@@ -1300,7 +1300,9 @@ impl crate::App {
         if let Some((hold, _)) = self.lockstep_hold.take() {
             if let Some(r) = self.renderer.as_mut() {
                 r.warming = false;
-                r.hold_stop(hold);
+                if let Some(a) = r.hold_stop(hold) {
+                    self.loading_anim = Some(a);
+                }
             }
             self.last = std::time::Instant::now();
         }

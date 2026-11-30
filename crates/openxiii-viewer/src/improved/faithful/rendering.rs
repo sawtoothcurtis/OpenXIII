@@ -63,3 +63,7 @@ impl RenderTargetSizes {
 pub(crate) fn gamma_in_window(_graphics: openxiii_vm::video_settings::SessionGraphics) -> bool {
     false
 }
+
+fn screen_drops_allowed(_: openxiii_vm::video_settings::SessionGraphics) -> bool {
+    false
+}

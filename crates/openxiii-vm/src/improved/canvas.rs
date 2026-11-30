@@ -158,6 +158,37 @@ impl Vm {
         if self.level.is_some_and(|l| self.propr(l, "LevelAction").as_int() == 1) {
             return;
         }
+        self.split_view_separator(pc, hud, canvas);
+    }
+
+    /// Improved build, split-screen multiplayer: XIIIMPHud.DrawViewPortSeparator is left to the
+    /// script where it draws the line between the views (a standalone game whose views are
+    /// stacked or quartered, once the HUD knows its view number). Elsewhere the script draws
+    /// nothing or the wrong line, and the line is drawn here instead, with the same sizes, on
+    /// the sides this view shares with another one: while the match waits for the players to
+    /// fire (InitViewportId only runs in XIIIBaseHud.DrawHUD, so ViewPortId is still -1), in a
+    /// game hosted on the network (the script returns outside NM_Standalone) and with two views
+    /// side by side (the script would draw a line under the left view and over the right one).
+    /// True: drawn here, the script's function is skipped.
+    pub(crate) fn versus_view_separator(&mut self, hud: ObjId, canvas: ObjId) -> bool {
+        let Some(pc) = self.prop(hud, "PlayerOwner").as_object().filter(|&p| self.objects.get(p).is_some_and(|o| o.is_some())) else {
+            return false;
+        };
+        let client = self.client_size;
+        let [_, _, w, _] = self.viewport_rect_of(pc, client);
+        let standalone = self.level.is_some_and(|l| self.propr(l, "NetMode").as_byte() == 0);
+        let views = self.engine.client.viewports.len();
+        if script_draws_separator(standalone, self.prop(hud, "ViewPortId").as_int(), views, w, client.0) {
+            return false;
+        }
+        self.split_view_separator(pc, hud, canvas);
+        true
+    }
+
+    /// The black line on each side of player `pc`'s view that touches another view: 1 % of the
+    /// canvas height on a top or bottom side, 0.75 % of its width on a left or right side, with
+    /// the HUD's own BlackTex and BlackColor (XIIIMPHud.DrawViewPortSeparator's sizes).
+    fn split_view_separator(&mut self, pc: ObjId, hud: ObjId, canvas: ObjId) {
         let client = self.client_size;
         let [x, y, w, h] = self.viewport_rect_of(pc, client);
         if w <= 0 || h <= 0 {
@@ -304,6 +335,14 @@ mod help_bar_tests {
 
 /// Improved build: which sides (top, bottom, left, right) of a view at `rect` (x, y, width,
 /// height) in a `client` window touch another view: those get the split screen's black line.
+/// XIIIMPHud.DrawViewPortSeparator draws the right line: a standalone game, the HUD's view
+/// number known (InitViewportId), and two views stacked (the script puts its line under view 0
+/// and over view 1) or quartered.
+pub(crate) fn script_draws_separator(standalone: bool, viewport_id: i32, views: usize, view_width: i32, client_width: i32) -> bool {
+    let side_by_side = views == 2 && view_width > 0 && view_width < client_width;
+    standalone && viewport_id != -1 && !side_by_side
+}
+
 pub(crate) fn separator_sides(rect: [i32; 4], client: (i32, i32)) -> [bool; 4] {
     let [x, y, w, h] = rect;
     [y > 0, y + h < client.1, x > 0, x + w < client.0]
@@ -311,7 +350,20 @@ pub(crate) fn separator_sides(rect: [i32; 4], client: (i32, i32)) -> [bool; 4] {
 
 #[cfg(test)]
 mod separator_tests {
-    use super::separator_sides;
+    use super::{script_draws_separator, separator_sides};
+
+    /// Split-screen multiplayer: the script keeps its line where it draws the right one, and
+    /// OpenXIII draws it where the script draws none (waiting for the players, ViewPortId -1;
+    /// a game hosted on the network) or the wrong one (two views side by side).
+    #[test]
+    fn the_script_keeps_its_line_where_it_is_right() {
+        assert!(script_draws_separator(true, 0, 2, 1920, 1920), "stacked views, view 0");
+        assert!(script_draws_separator(true, 1, 2, 1920, 1920), "stacked views, view 1");
+        assert!(script_draws_separator(true, 3, 4, 960, 1920), "quarters");
+        assert!(!script_draws_separator(true, -1, 2, 1920, 1920), "match not started yet");
+        assert!(!script_draws_separator(false, 0, 2, 1920, 1920), "hosted on the network");
+        assert!(!script_draws_separator(true, 0, 2, 960, 1920), "side by side");
+    }
 
     /// The original's two stacked views, the improved build's side by side views and the
     /// quarters: a line on each inner side only. Negative control: a view alone (solo, network
@@ -326,4 +378,10 @@ mod separator_tests {
         assert_eq!(separator_sides([960, 540, 960, 540], c), [true, false, true, false], "bottom right quarter");
         assert_eq!(separator_sides([0, 0, 1920, 1080], c), [false; 4], "a view alone");
     }
+}
+
+/// The loading animation in the Xbox version's 640 x 480 frame (loading_anim::xbox_frame): with
+/// Graphics Enhanced.
+pub(crate) fn loading_xbox_frame() -> bool {
+    crate::video_settings::graphics_enhanced()
 }

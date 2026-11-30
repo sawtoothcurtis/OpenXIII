@@ -38,7 +38,7 @@ core_hooks! {
         ModKey General ["ServerUpdateSkin"];
     }
     GAME {
-        Versus General ["Paint", "Created", "InitViewportId"];
+        Versus General ["Paint", "Created", "InitViewportId", "DrawViewPortSeparator"];
         LocalCoop General [];
         CoopEnemies Coop ["Died", "GeneratedPawn"];
         CoopAnswer Coop ["EndGame", "RestartPlayer", "SetPause", "OpenMenu", "FindPlayerController"];

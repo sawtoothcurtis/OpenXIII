@@ -316,8 +316,10 @@ impl ConfigCache {
         let name = self.file_name(name);
         let key = name.to_lowercase();
         if !self.files.contains_key(&key) {
-            let player_value = self.user_dir.as_ref().map(|d| d.join(&name)).filter(|p| p.exists());
-            let f = std::fs::read(player_value.unwrap_or_else(|| self.dir.join(&name))).ok().map(|b| ConfigFile::parse(&decode_file_text(&b)));
+            // Without regard to case, as Windows opens them: the maps name their texts
+            // "plage01.frt" for Plage01.frt, and the defaults are DefUser.ini or defuser.ini.
+            let player_value = self.user_dir.as_ref().map(|d| openxiii_package::child_any_case(d, &name)).filter(|p| p.exists());
+            let f = std::fs::read(player_value.unwrap_or_else(|| openxiii_package::child_any_case(&self.dir, &name))).ok().map(|b| ConfigFile::parse(&decode_file_text(&b)));
             self.files.insert(key.clone(), f);
         }
         self.files.get(&key).and_then(|f| f.as_ref())

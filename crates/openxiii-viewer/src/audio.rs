@@ -310,13 +310,15 @@ impl Source for Central {
     }
 }
 
-/// Central mix: None = voice by voice to rodio (PC default); Some(limiter).
-/// Android: with limiter. OXIII_SOUND_LIMITER=1: with limiter, =0: voice by voice.
+/// Central mix: None = voice by voice to rodio; Some(limiter).
+/// Default: with limiter on every platform. Windows keeps the sum of the voices within full
+/// scale itself, but Android, Linux and Wine (Proton) clip it, which made the Uzi and the M60
+/// crackle in multiplayer. OXIII_SOUND_LIMITER=0: voice by voice.
 fn limiter_value() -> Option<bool> {
     match openxiii_package::env::var("OXIII_SOUND_LIMITER").ok().as_deref() {
         Some("0") => None,
         Some(_) => Some(true),
-        None => cfg!(target_os = "android").then_some(true),
+        None => Some(true),
     }
 }
 
@@ -328,7 +330,7 @@ struct Playing {
 pub struct Audio {
     /// Output that follows the system's device (reopened when headphones are unplugged, etc.).
     output: Output,
-    /// Central mix with limiter (Android): voices are added to it instead of to the output.
+    /// Central mix with limiter: voices are added to it instead of to the output.
     central: Option<Arc<DynamicMixerController<f32>>>,
     peaks: Arc<Peaks>,
     /// Last peak report in the log.

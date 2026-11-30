@@ -378,6 +378,23 @@ impl SkeletalMesh {
         self.skin_joints(&reference, &animated)
     }
 
+    /// Local transform (rotation quaternion, position) of each bone relative to its parent, with
+    /// the quaternions already in the composing convention of `pose` (non-root bones conjugated):
+    /// the reference pose, or a frame of a sequence. For exporting skeletons.
+    pub fn local_transforms(&self, animation: Option<(&crate::animation::MeshAnimation, &dyn Fn(i32) -> String, &dyn Fn(i32) -> String, usize, f32)>) -> Vec<([f32; 4], [f32; 3])> {
+        let locals: Vec<(Quat, [f32; 3])> = match animation {
+            Some((anim, anim_names, bone_names, sequence, frame)) => self.sample_locals(anim, anim_names, bone_names, sequence, frame),
+            None => self.bones.iter().map(|b| (b.orientation, b.position)).collect(),
+        };
+        locals.iter().enumerate().map(|(i, &(q, p))| local_joint(i, q, p)).map(|j| (j.rotation, j.position)).collect()
+    }
+
+    /// Mesh-space transforms of the bones from `local_transforms`.
+    pub fn global_transforms(&self, locals: &[([f32; 4], [f32; 3])]) -> Vec<([f32; 4], [f32; 3])> {
+        let joints: Vec<Joint> = locals.iter().map(|&(rotation, position)| Joint { rotation, position }).collect();
+        self.globals(&joints).iter().map(|j| (j.rotation, j.position)).collect()
+    }
+
     /// Same pose through the engine's path: bone frames (quaternion → axes, composition with
     /// the parent) then skinning by RefBases. Used to check one against the other.
     pub fn pose_engine(

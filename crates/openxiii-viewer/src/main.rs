@@ -48,6 +48,7 @@ mod foreground;
 mod modal_loop;
 mod renderer;
 mod screen_fx;
+mod screen_drops;
 mod sprites;
 mod pad_keys;
 #[cfg(target_os = "android")]
@@ -61,6 +62,9 @@ mod android;
 #[cfg(target_os = "android")]
 mod android_log;
 mod video_audio;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+mod linux_icon;
+mod frame_scale;
 
 use openxiii_package::library::Library;
 use openxiii_package::Package;
@@ -131,6 +135,9 @@ fn parse_args() -> Result<Options, String> {
         #[cfg(not(target_os = "android"))]
         openxiii_update::at_launch(&launcher::folder_data(), launcher::MARK);
         let Some(game) = game_linux.or_else(launcher::folder_game) else { std::process::exit(0) };
+        // Linux: the desktop entry that gives the window its icon in the taskbar.
+        #[cfg(target_os = "linux")]
+        linux_icon::install_desktop_entry(&launcher::folder_data());
         return Ok(Options {
             local_players: None,
             game,
@@ -562,16 +569,46 @@ fn vk_codes(code: KeyCode) -> Vec<u8> {
     }
 }
 
+/// Linux, fullscreen: the frame the Windows build's exclusive video mode would have, drawn in a
+/// box of the window (Renderer::set_frame_box): the FullscreenViewportX/Y keys (the Video page's
+/// Resolution) as ToggleFullscreen and the Video page ask for it (Vm::fullscreen_size); with
+/// Graphics: Original the original's 4:3 resolution nearest them. None in a window and in
+/// borderless fullscreen (the desktop's size, as on Windows).
+#[cfg(target_os = "linux")]
+fn original_frame_box(vm: &mut openxiii_vm::Vm) -> Option<(u32, u32)> {
+    if !vm.fullscreen {
+        return None;
+    }
+    let c = vm.config.as_mut()?;
+    let x: u32 = c.get_string("WinDrv.WindowsClient", "FullscreenViewportX", "System")?.trim().parse().ok()?;
+    let y: u32 = c.get_string("WinDrv.WindowsClient", "FullscreenViewportY", "System")?.trim().parse().ok()?;
+    if frame_box_wanted(true) {
+        return Some(openxiii_vm::video_settings::original_fullscreen_size(&vm.display_modes, (x, y)));
+    }
+    if vm.borderless_fullscreen() {
+        return None;
+    }
+    Some(vm.fullscreen_size((x, y)))
+}
+
+/// Linux: fullscreen never asks for a video mode (openxiii_vm::video_settings::VIDEO_MODE_SWITCH).
+/// A request for one left the window minimized on the focus change that followed (GNOME), at the
+/// size of the first mode it was given back.
+const VIDEO_MODE_SWITCH: bool = openxiii_vm::video_settings::VIDEO_MODE_SWITCH;
+
 /// Exclusive fullscreen in the screen's x × y video mode (32 bits, the highest refresh rate),
 /// like the game's D3D device; false if the screen does not have this mode. `borderless`
 /// ([OpenXIII.Video] FullscreenMode=Borderless, not in the original): a borderless window
 /// covering the monitor at the desktop's resolution instead, whatever x × y.
 fn set_fullscreen(window: &Window, x: u32, y: u32, borderless: bool) -> bool {
-    let Some(monitor) = window.current_monitor() else { return false };
-    if borderless {
-        window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(monitor))));
+    let monitor = window.current_monitor();
+    // Wayland names no monitor before the window is shown: the compositor puts it on the
+    // current one.
+    if borderless || !VIDEO_MODE_SWITCH {
+        window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
         return true;
     }
+    let Some(monitor) = monitor else { return false };
     let mode = monitor
         .video_modes()
         .filter(|m| m.size().width == x && m.size().height == y)
@@ -601,7 +638,7 @@ fn toggle_fullscreen(vm: &mut openxiii_vm::Vm, window: &Window) {
         window.set_fullscreen(None);
         vm.fullscreen = false;
         if let Some((x, y)) = size(vm, "WindowedViewportX", "WindowedViewportY") {
-            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(x, y));
+            window_size(window, (x, y));
         }
         vm.win_set_mouse_capture(0, 0, 0);
         vm.win_set_drag(0);
@@ -625,6 +662,90 @@ fn toggle_fullscreen(vm: &mut openxiii_vm::Vm, window: &Window) {
     vm.detail_change(high);
 }
 
+/// The window's size asked for (leaving fullscreen, the Video page's Resolution in a window).
+/// Linux: a window as large as the desktop is maximized by the desktop (GNOME), and a maximized
+/// window ignores a size request: leaving fullscreen from a window of the screen's size, the
+/// smaller Resolution chosen then stayed at the screen's size until the game was started again.
+/// The window is unmaximized first, and the request is made again for a moment until the window
+/// has the size (WINDOW_WANTED, follow_wanted_size).
+fn window_size(window: &Window, size: (u32, u32)) {
+    // Linux: a window as large as the monitor (its full resolution) cannot fit with its title
+    // bar; the desktop took it for a fullscreen window (no border, no taskbar) that then ignored
+    // every size. It is maximized instead: a real window filling the desktop's free area.
+    #[cfg(target_os = "linux")]
+    if let Some(m) = window.current_monitor().map(|m| m.size()).filter(|m| m.width > 0 && size.0 >= m.width && size.1 >= m.height) {
+        let _ = m;
+        if let Ok(mut wanted) = WINDOW_WANTED.lock() {
+            *wanted = None;
+        }
+        window.set_maximized(true);
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        window.set_maximized(false);
+        if let Ok(mut wanted) = WINDOW_WANTED.lock() {
+            *wanted = Some((size, Instant::now()));
+        }
+    }
+    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+}
+
+/// Linux: the window size last asked for and when (window_size).
+#[cfg(target_os = "linux")]
+static WINDOW_WANTED: std::sync::Mutex<Option<((u32, u32), Instant)>> = std::sync::Mutex::new(None);
+
+/// Linux, each frame: the size asked for again, about every 100 ms for two seconds, while the
+/// window does not have it (a request the desktop dropped while it was still leaving fullscreen
+/// or maximized).
+#[cfg(target_os = "linux")]
+fn follow_wanted_size(window: &Window) {
+    let Ok(mut wanted) = WINDOW_WANTED.lock() else { return };
+    let Some((size, since)) = *wanted else { return };
+    let now = window.inner_size();
+    if window.fullscreen().is_some() || (now.width, now.height) == size || since.elapsed() > std::time::Duration::from_secs(2) {
+        *wanted = None;
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(100)) {
+        *last = Some(Instant::now());
+        window.set_maximized(false);
+        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+    }
+}
+
+/// Linux: the size the swap chain must have. In fullscreen the window covers the monitor; the
+/// window's own size can lag behind (no resize event yet after the fullscreen request), and a
+/// swap chain at the earlier window size was refused by the driver (NVIDIA: "outdated") at every
+/// frame: a black screen until the game was started again.
+#[cfg(target_os = "linux")]
+fn surface_size(window: &Window, outdated_frames: u32) -> winit::dpi::PhysicalSize<u32> {
+    let inner = window.inner_size();
+    // The log says what the window reports whenever it changes (display mode problems).
+    {
+        static SEEN: std::sync::Mutex<Option<(u32, u32, bool, Option<(u32, u32)>)>> = std::sync::Mutex::new(None);
+        let now = (inner.width, inner.height, window.fullscreen().is_some(), window.current_monitor().map(|m| (m.size().width, m.size().height)));
+        if let Ok(mut seen) = SEEN.lock() {
+            if *seen != Some(now) {
+                *seen = Some(now);
+                crate::renderer::diag(&format!("window {}x{}, fullscreen {}, monitor {:?}", now.0, now.1, now.2, now.3));
+            }
+        }
+    }
+    // Still refused for a while at the monitor's size: the window's own size.
+    if window.fullscreen().is_some() && (outdated_frames / 30) % 2 == 0 {
+        if let Some(m) = window.current_monitor() {
+            let s = m.size();
+            if s.width > 0 && s.height > 0 {
+                return s;
+            }
+        }
+    }
+    inner
+}
+
 /// Display mode chosen in the Video menu (not in the original): a window of `size`, a
 /// borderless fullscreen window, or exclusive fullscreen in the `size` video mode (borderless if
 /// the monitor does not have it). Mouse capture and drag as ToggleFullscreen.
@@ -634,7 +755,7 @@ fn apply_display_mode(vm: &mut openxiii_vm::Vm, window: &Window, mode: openxiii_
         FullscreenMode::Windowed => {
             window.set_fullscreen(None);
             vm.fullscreen = false;
-            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+            window_size(window, size);
             vm.win_set_mouse_capture(0, 0, 0);
             vm.win_set_drag(0);
             vm.win_set_mouse_capture(1, 1, 0);
@@ -903,6 +1024,17 @@ impl InitialWindowHost<'_> {
                 Err(_) => attributes,
             }
         };
+        // Linux: the X11 class and the Wayland application id name the desktop entry
+        // (openxiii.desktop, StartupWMClass=openxiii), whose icon the taskbar shows; the window's
+        // own icon too, for desktops that read it (X11).
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        let attributes = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            let attributes = WindowAttributesExtX11::with_name(attributes, linux_icon::APP_ID, linux_icon::APP_ID);
+            let attributes = WindowAttributesExtWayland::with_name(attributes, linux_icon::APP_ID, linux_icon::APP_ID);
+            attributes.with_window_icon(linux_icon::window_icon())
+        };
         let attributes = if x > 0 && y > 0 {
             attributes.with_inner_size(winit::dpi::PhysicalSize::new(x as u32, y as u32))
         } else {
@@ -921,7 +1053,7 @@ impl InitialWindowHost<'_> {
         let x = if x == -1 { self.requested_size.0 } else { x };
         let y = if y == -1 { self.requested_size.1 } else { y };
         self.fullscreen = false;
-        if let Some(m) = window.current_monitor().or_else(|| self.event_loop.primary_monitor()) {
+        if let Some(m) = window.current_monitor().or_else(|| self.event_loop.primary_monitor()).or_else(|| self.event_loop.available_monitors().next()) {
             let mut modes: Vec<(u32, u32, u32, u32)> = m.video_modes().map(|v| (v.size().width, v.size().height, v.bit_depth() as u32, v.refresh_rate_millihertz())).collect();
             modes.sort();
             self.display_modes = modes.into_iter().map(|(w, h, b, _)| (w, h, b)).collect();
@@ -936,6 +1068,14 @@ impl InitialWindowHost<'_> {
         if let Some(screen) = touch_controls::screen_size() {
             self.display_modes = openxiii_vm::video_settings::android_modes(screen);
             self.screen_native = Some(screen);
+        }
+        // Linux: the screen's mode never changes (fullscreen draws the chosen resolution scaled,
+        // Renderer::set_frame_box), and Wayland lists only the current mode: the Video page offers
+        // what a monitor of the screen's size would list, as on Android (the 4:3 standards and
+        // the screen's own shape up to its size).
+        #[cfg(target_os = "linux")]
+        if let Some(native) = self.screen_native {
+            self.display_modes = openxiii_vm::video_settings::android_modes(native);
         }
         // First launch whose native size was unknown at load (Linux, Android): fullscreen at the
         // screen's native size, written into the ini once the window is open (resumed). Android
@@ -1176,7 +1316,7 @@ impl ApplicationHandler for App {
                     } else {
                         self.alt_down = false;
                         // A borderless fullscreen window stays (no video mode to give back).
-                        if g.vm.fullscreen && !g.vm.borderless_fullscreen() {
+                        if g.vm.fullscreen && VIDEO_MODE_SWITCH && !g.vm.borderless_fullscreen() {
                             let size_value = w.inner_size();
                             self.full_screen_suspended = Some((size_value.width, size_value.height));
                             w.set_fullscreen(None);
@@ -1191,6 +1331,15 @@ impl ApplicationHandler for App {
             // WM_MOUSEMOVE: position of the Windows mouse (UGameEngine::MousePosition), read by the menus when
             // the mouse is not captured (bWindowsMouseAvailable).
             WindowEvent::CursorMoved { position, .. } if self.game.is_some() => {
+                // Linux: in the 4:3 box (Renderer::set_frame_box) the mouse is read in the box.
+                #[cfg(target_os = "linux")]
+                let position = match &self.renderer {
+                    Some(r) => {
+                        let (x, y) = r.window_to_frame(position.x, position.y);
+                        winit::dpi::PhysicalPosition::new(x, y)
+                    }
+                    None => position,
+                };
                 self.cursor_value = (position.x.clamp(0.0, 65535.0) as u32, position.y.clamp(0.0, 65535.0) as u32);
                 if let Some(g) = &mut self.game {
                     let (x, y) = self.cursor_value;
@@ -1622,7 +1771,7 @@ impl ApplicationHandler for App {
                     if let Some((x, y)) = g.vm.pending_resize.take() {
                         let borderless = g.vm.borderless_fullscreen();
                         if !(g.vm.fullscreen && (borderless || set_fullscreen(w, x, y, false))) {
-                            let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(x, y));
+                            window_size(w, (x, y));
                         }
                     }
                 }
@@ -1774,7 +1923,11 @@ impl App {
                     self.lockstep_hold = Some((hold, first));
                     self.lockstep_hold_warm = 0;
                 }
-                None => r.hold_stop(hold),
+                None => {
+                    if let Some(a) = r.hold_stop(hold) {
+                        self.loading_anim = Some(a);
+                    }
+                }
             }
         }
         // Without the held loading picture (faithful build), the level's first frame is its
@@ -1822,10 +1975,22 @@ impl App {
     }
 
     /// `whole`: one view over the whole window even in split screen (the loading screen).
+    /// Size of the frame the renderer draws: the window's, or on Linux the 4:3 box's
+    /// (Renderer::set_frame_box).
+    pub(crate) fn draw_size(&self) -> winit::dpi::PhysicalSize<u32> {
+        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        if let Some(r) = &self.renderer {
+            let (w, h) = r.frame_size();
+            return winit::dpi::PhysicalSize::new(w, h);
+        }
+        size
+    }
+
     fn draw_frame_in(&mut self, dt: f32, whole: bool) {
         // Lockstep meeting: the waiting sign over the picture.
         if self.lockstep_meeting.is_some() {
-            let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+            let size = self.draw_size();
             self.lockstep_sign_now = self.lockstep_sign(size.width.max(1) as f32, size.height.max(1) as f32);
         }
         {
@@ -1884,6 +2049,26 @@ impl App {
         let mut pending_targets = Vec::new();
         if let (Some(r), Some(g)) = (&mut self.renderer, &mut self.game) {
             let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+            // Linux: Graphics: Original in fullscreen draws in a 4:3 box with black bars (the
+            // Windows build's exclusive 4:3 mode), the frame laid out at the box's size.
+            #[cfg(target_os = "linux")]
+            let size = {
+                let size = match &self.window {
+                    Some(w) => {
+                        follow_wanted_size(w);
+                        // Still refused after a reconfiguration at the right size: a new surface.
+                        if r.outdated_frames() >= 8 {
+                            r.recover_surface(w.clone());
+                        }
+                        surface_size(w, r.outdated_frames())
+                    }
+                    None => size,
+                };
+                r.set_frame_box(original_frame_box(&mut g.vm));
+                r.follow_window(size.width, size.height);
+                let (w, h) = r.frame_size();
+                winit::dpi::PhysicalSize::new(w, h)
+            };
             r.fov = g.fov();
             r.only_post_render = g.vm.only_post_render;
             r.gamma = crate::gamma::applies(g.vm.fullscreen, g.vm.engine.client.session_graphics).then_some(g.vm.client_color);
@@ -2021,7 +2206,7 @@ impl App {
     /// with the same stages as `draw_frame` per view. Screen effects (Apply2DEffect) and
     /// DrawPortal are not handled here yet.
     fn draw_frame_views(&mut self, dt: f32) {
-        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let size = self.draw_size();
         let client = (size.width.max(1), size.height.max(1));
         let Some(slots) = self.game.as_ref().map(|g| g.active_viewports()) else { return };
         // Lockstep co-op: only this machine's player's view, made by the last step.
@@ -2117,7 +2302,7 @@ impl App {
     /// One frame of the loading animation (UEngLoadingAnimationThread::RenderAnimation):
     /// black screen, the VM's Canvas primitives, no scene.
     fn loading_frame(&mut self, anim: &mut openxiii_vm::loading_anim::LoadingAnimation) {
-        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let size = self.draw_size();
         let (Some(r), Some(g), Some(library)) = (&mut self.renderer, &mut self.game, &mut self.library) else { return };
         g.vm.loading_animation_frame(anim, size.width.max(1), size.height.max(1));
         let saved = r.only_post_render;
@@ -2174,12 +2359,15 @@ impl App {
         // Improved build: the packages already read since everyone confirmed on the co-op
         // character screen (preload_step), when they are this map's.
         let preloaded = self.take_preloaded_level(&map);
+        // When the animation's next frame is due (after the last one's pause).
+        let mut next_anim: Option<Instant> = None;
         let loaded = if let Some(job) = preloaded {
             renderer::diag(&format!("load: {map}'s packages read during the confirmations ({})", if job.is_finished() { "ready" } else { "still reading" }));
             while !job.is_finished() {
                 let Some(a) = anim.as_mut() else { break };
                 self.loading_frame(a);
                 let until = Instant::now() + std::time::Duration::from_millis(a.pause_ms());
+                next_anim = Some(until);
                 while !job.is_finished() && Instant::now() < until {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -2193,6 +2381,7 @@ impl App {
                 self.loading_frame(a);
                 let pause = a.pause_ms();
                 let until = Instant::now() + std::time::Duration::from_millis(pause);
+                next_anim = Some(until);
                 while !job.is_finished() && Instant::now() < until {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -2202,7 +2391,7 @@ impl App {
         // Improved build: the rest of the travel (the level built, its actors spawned) blocks
         // this thread: the animation's kept frames are shown in turn by another thread, a few
         // more made off screen to give it its whole turn. Ended by `travel_held`.
-        self.begin_level_hold(&mut anim);
+        self.begin_level_hold(&mut anim, next_anim);
         self.loading_anim = anim;
         self.finish_travel(req, map, loaded);
     }
@@ -2675,18 +2864,18 @@ extern "system" {
 
 /// Log of this run, in the data folder (launcher::folder_data), when the game has no console
 /// and no redirected output; the previous run's log is kept as LOG_FILE_OLD.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const LOG_FILE: &str = "openxiii-log.txt";
 #[cfg(windows)]
 const LOG_FILE_OLD: &str = "openxiii-log-old.txt";
 
 /// Size the log file of a run stops at.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const LOG_CAP: u64 = 5 * 1024 * 1024;
 
 /// Copies `from` into `to` until `cap` bytes, then a closing line, then reads the rest away (the
 /// game never waits on a full pipe).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn copy_capped(mut from: impl std::io::Read, mut to: impl std::io::Write, cap: u64) {
     let mut written = 0u64;
     let mut buf = [0u8; 8192];
@@ -2713,14 +2902,84 @@ fn copy_capped(mut from: impl std::io::Read, mut to: impl std::io::Write, cap: u
 
 /// Creates `folder/LOG_FILE` for this run, the previous one renamed to LOG_FILE_OLD (replacing
 /// the one before it).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn open_run_log(folder: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(folder)?;
     let file = folder.join(LOG_FILE);
+    // Linux: the earlier runs' logs are kept in `logs`, each named by the time its run began,
+    // the last LOGS_KEPT of them: a problem seen in one run is still there after other launches.
+    #[cfg(target_os = "linux")]
+    if file.is_file() {
+        keep_previous_log(folder, &file);
+    }
+    #[cfg(windows)]
     if file.is_file() {
         let _ = std::fs::rename(&file, folder.join(LOG_FILE_OLD));
     }
     std::fs::File::create(file)
+}
+
+/// Linux: how many earlier runs' logs `logs` keeps.
+#[cfg(target_os = "linux")]
+const LOGS_KEPT: usize = 10;
+
+/// Linux: the previous run's log moved to `logs/openxiii-log-<date>_<time>.txt` (its run's
+/// start, local time), the oldest beyond LOGS_KEPT removed.
+#[cfg(target_os = "linux")]
+fn keep_previous_log(folder: &Path, file: &Path) {
+    let logs = folder.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let started = std::fs::metadata(file).and_then(|m| m.created().or_else(|_| m.modified())).ok();
+    let stamp = started.map_or_else(|| "unknown".to_string(), local_stamp);
+    let mut target = logs.join(format!("openxiii-log-{stamp}.txt"));
+    for n in 2.. {
+        if !target.exists() {
+            break;
+        }
+        target = logs.join(format!("openxiii-log-{stamp}-{n}.txt"));
+    }
+    if std::fs::rename(file, &target).is_err() {
+        return;
+    }
+    let mut kept: Vec<_> = std::fs::read_dir(&logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("openxiii-log-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    kept.sort();
+    for (_, old) in kept.iter().take(kept.len().saturating_sub(LOGS_KEPT)) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// A time as YYYY-MM-DD_HH-MM-SS in the local time zone (localtime_r).
+#[cfg(target_os = "linux")]
+fn local_stamp(t: std::time::SystemTime) -> String {
+    #[repr(C)]
+    struct Tm {
+        sec: i32,
+        min: i32,
+        hour: i32,
+        mday: i32,
+        mon: i32,
+        year: i32,
+        wday: i32,
+        yday: i32,
+        isdst: i32,
+        gmtoff: i64,
+        zone: *const std::ffi::c_char,
+    }
+    extern "C" {
+        fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: std::ptr::null() };
+    if unsafe { localtime_r(&secs, &mut tm) }.is_null() {
+        return secs.to_string();
+    }
+    format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min, tm.sec)
 }
 
 /// Game started without a console nor a redirected error output (double-click from Explorer, a
@@ -2753,6 +3012,41 @@ fn log_to_file_without_console() {
         SetStdHandle(STD_ERROR_HANDLE, handle);
         if missing(GetStdHandle(STD_OUTPUT_HANDLE)) {
             SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        }
+    }
+}
+
+/// Linux, the game opened from the file manager or a desktop entry: its outputs go nowhere a
+/// player can read (/dev/null, or the session's journal socket). They go to LOG_FILE in the data
+/// folder instead, as on Windows; a terminal, a pipe or a file keeps them.
+#[cfg(target_os = "linux")]
+fn log_to_file_without_terminal() {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::fs::FileTypeExt;
+    extern "C" {
+        fn dup2(old: i32, new: i32) -> i32;
+    }
+    let nowhere = |fd: i32, terminal: bool| match std::fs::metadata(format!("/proc/self/fd/{fd}")) {
+        // A socket's link names no file ("socket:[…]").
+        Err(_) => true,
+        Ok(m) => m.file_type().is_socket() || (m.file_type().is_char_device() && !terminal),
+    };
+    use std::io::IsTerminal;
+    if !nowhere(2, std::io::stderr().is_terminal()) {
+        return;
+    }
+    let Ok(file) = open_run_log(&launcher::folder_data()) else { return };
+    let Ok((reader, writer)) = std::io::pipe() else { return };
+    if std::thread::Builder::new().name("log file".into()).spawn(move || copy_capped(reader, file, LOG_CAP)).is_err() {
+        return;
+    }
+    // The pipe's write end stays open until the process ends.
+    let fd = writer.into_raw_fd();
+    let out_nowhere = nowhere(1, std::io::stdout().is_terminal());
+    unsafe {
+        dup2(fd, 2);
+        if out_nowhere {
+            dup2(fd, 1);
         }
     }
 }
@@ -2964,6 +3258,23 @@ fn log_game_folder(game: &Path) {
 }
 
 fn main() {
+    // Linux: a Wayland desktop with XWayland runs the game as an X11 window (tested the most).
+    // OXIII_WAYLAND=1 (the desktop entry's "Wayland" action) keeps native Wayland: through
+    // XWayland a fullscreen window is shown without the desktop's compositing, and with NVIDIA's
+    // driver it tore (thin shifted bands, V-sync or not) where a window was clean.
+    // Before any thread is started.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_some() && openxiii_package::env::var_os("OXIII_WAYLAND").is_none() {
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
+    // The log says which display server the window uses (display problems differ between them).
+    #[cfg(target_os = "linux")]
+    eprintln!(
+        "display: {} (session {}, desktop {})",
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() { "Wayland" } else { "X11" },
+        std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+    );
     start_app(|| EventLoop::new().expect("event loop"));
 }
 
@@ -2980,6 +3291,8 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
     // Neither a console nor a redirection: the log goes to openxiii-log.txt in the data folder.
     #[cfg(windows)]
     log_to_file_without_console();
+    #[cfg(target_os = "linux")]
+    log_to_file_without_terminal();
     // The window keeps the focus through long frames and loads (foreground.rs).
     foreground::keep_focus_through_stalls();
     // Android: no command line (the Java launcher keeps the game folder in OpenXIII.ini).
@@ -3464,7 +3777,7 @@ async fn capture_shot(
     match game.as_deref_mut() {
         Some(g) => apply_render_quality(r, &mut g.vm),
         // Map viewer: the same settings, read from the ini files.
-        None => r.set_render_quality(render_quality::RenderQuality::from_config(&mut openxiii_vm::config::ConfigCache::new(options.game.join("System")))),
+        None => r.set_render_quality(render_quality::RenderQuality::from_config(&mut openxiii_vm::config::ConfigCache::new(openxiii_package::system_dir(&options.game)))),
     }
     if game.is_none() {
         r.fit_targets();

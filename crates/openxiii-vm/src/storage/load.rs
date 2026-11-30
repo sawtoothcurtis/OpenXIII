@@ -120,7 +120,7 @@ impl Vm {
         // GSys->VideoPath ([Core.System] VideoPath, "..\Video"), relative to the System folder.
         if self.engine.video.dir.as_os_str().is_empty() {
             let path = self.config.as_mut().and_then(|c| c.get_string("Core.System", "VideoPath", "System")).unwrap_or_else(|| "../Video".into());
-            self.engine.video = crate::video::VideoDevice::new(dir.join(path.replace('\\', "/")));
+            self.engine.video = crate::video::VideoDevice::new(openxiii_package::path_any_case(dir, &path));
             self.engine.video.path_text = path.clone();
             // Improved build: the added menus' video frames are made in the background from now
             // on (or read back from the cache), so they are ready when the menu shows them.

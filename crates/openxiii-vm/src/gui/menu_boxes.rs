@@ -290,7 +290,7 @@ pub fn picture_of(which: NewBox) -> BoxPicture {
 /// Video file and frame index of a new box's picture.
 pub fn box_video(which: NewBox, video_dir: &Path) -> (std::path::PathBuf, u32) {
     let BoxPicture::VideoFrame { file, frame, .. } = picture_of(which);
-    (video_dir.join(format!("{file}.bik")), frame)
+    (openxiii_package::child_any_case(video_dir, &format!("{file}.bik")), frame)
 }
 
 /// Colour picture of a new box with the box's `aspect`, from the player's own video files in
@@ -320,7 +320,7 @@ pub fn prefetch_pictures(video_dir: &Path) {
 /// Every video frame the added menus show: video file and frame index.
 pub fn video_frames(video_dir: &Path) -> Vec<(std::path::PathBuf, u32)> {
     let mut out: Vec<_> = cuts(coop_box()).map(|c| box_video(c.which, video_dir)).collect();
-    out.push((video_dir.join(format!("{}.bik", crate::select_level_art::BACKGROUND_VIDEO)), crate::select_level_art::BACKGROUND_FRAME));
+    out.push((openxiii_package::child_any_case(video_dir, &format!("{}.bik", crate::select_level_art::BACKGROUND_VIDEO)), crate::select_level_art::BACKGROUND_FRAME));
     out
 }
 

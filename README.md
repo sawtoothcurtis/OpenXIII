@@ -40,6 +40,17 @@ Not affiliated with or endorsed by Ubisoft.
 Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or the app's storage (Android). The game checks for
 updates at startup.
 
+## Modding tools
+
+**XIIIModels** browses the 3D models of your copy of XIII in your web browser (turn them, play
+the characters' animations) and exports them: static meshes, characters with their skeleton and
+animations, and textures, in OBJ, glTF/GLB, FBX, BVH, PSK/PSA (Unreal ActorX) or ASE (XIIIEd),
+at real size or in game units. It only reads the game's files; the models and textures belong to
+Ubisoft, so use them for personal projects and mods only.
+
+Build it from source on Windows with `scripts\xiiimodels\build.ps1`. Documentation:
+[docs/model-export.md](docs/model-export.md).
+
 ## Build from source
 
 With Rust (https://rustup.rs), on Windows:

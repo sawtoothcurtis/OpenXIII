@@ -1742,6 +1742,11 @@ pub struct Renderer {
     color_format: wgpu::TextureFormat,
     width: u32,
     height: u32,
+    /// Linux: the frame drawn in a 4:3 box of the window (Graphics: Original in fullscreen).
+    frame_box: FrameBox,
+    /// Linux with NVIDIA's driver: each frame waits for the graphics card to finish it before it
+    /// is presented (`finish_before_present`).
+    present_after_finish: bool,
 
     frame_buffer: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
@@ -2102,6 +2107,12 @@ pub struct Renderer {
     /// 0xFF40.
     pub cartoon_flash: bool,
     fx: Option<crate::screen_fx::ScreenFxRenderer>,
+    /// Improved build, Enhanced graphics: the view's input of the screen drops while the weather
+    /// is on (up component of the view direction, camera sheltered), set by `set_weather`.
+    drops_view: Option<(f32, bool)>,
+    /// Drops of each view (by its rectangle) and their pipeline (screen_drops.rs).
+    drop_sets: Vec<([i32; 4], crate::screen_drops::DropSet)>,
+    drops_gpu: Option<crate::screen_drops::DropsRenderer>,
     /// The client's Brightness, Contrast, Gamma when the window is full screen
     /// (UD3DRenderDevice::UpdateGamma changes nothing in windowed mode); `None` when windowed.
     pub gamma: Option<[f32; 3]>,
@@ -2692,12 +2703,18 @@ impl Renderer {
         surface.configure(&device, &config);
         diag(&format!("window {}×{}, format {:?}, presentation {:?}", config.width, config.height, config.format, config.present_mode));
         diag(&vsync_line(openxiii_vm::video_settings::vsync_mode(), config.present_mode));
+        #[cfg(target_os = "linux")]
+        diag(&format!("presentation modes of the driver: {:?}", caps.present_modes));
         let caps = crate::render_quality::QualityCaps::new(&adapter, &device, format);
         let mut r = Self::build(device, queue, format, config.width, config.height, world, library);
         r.set_quality_caps(caps);
         r.generic_precompile();
         // Direct3D 11 passed opening, the surface and pipeline compilation: success.
         test_d3d11(&adapter, false, true);
+        r.present_after_finish = finish_before_present(&adapter.get_info());
+        if r.present_after_finish {
+            diag("presentation: each frame is finished by the graphics card before it is shown (NVIDIA on Linux)");
+        }
         r.surface = Some((surface, config));
         r.instance = Some(instance);
         Ok(r)
@@ -2974,6 +2991,8 @@ impl Renderer {
             surface: None,
             instance: None,
             surface_lost: None,
+            frame_box: FrameBox::default(),
+            present_after_finish: false,
             color_format,
             width,
             height,
@@ -3182,6 +3201,9 @@ impl Renderer {
             clear_volume: None,
             color_filter: None,
             fx_passes: Vec::new(),
+            drops_view: None,
+            drop_sets: Vec::new(),
+            drops_gpu: None,
             cartoon_flash: false,
             fx: None,
             gamma: None,
@@ -4191,6 +4213,7 @@ impl Renderer {
     /// the camera with a side of height × Size / distance pixels (D3DRS_POINTSCALE A = B = 0, C = 1),
     /// at most SizeMax, texture coordinates (0, 0) at the top left.
     pub fn set_weather(&mut self, draw: Option<&openxiii_vm::weather::WeatherDraw>, camera: &[[f32; 4]; 4]) {
+        self.drops_view = draw.filter(|_| screen_drops_allowed(self.session_graphics)).map(|d| (camera[2][2], d.sheltered));
         let Some(d) = draw.filter(|d| !d.cells.is_empty() && !d.flakes.is_empty() && !d.texture.is_empty()) else {
             // Its buffers kept for the next shower.
             if let Some(w) = self.weather.take() {
@@ -4685,19 +4708,122 @@ impl Renderer {
         }
     }
 
+    /// Linux, exclusive fullscreen: the frame drawn at `frame`, the video mode the Windows build
+    /// would ask the screen for (the Resolution chosen, the original's 4:3 one with Graphics:
+    /// Original), and shown scaled in the window with its proportions, black bars around it, as a
+    /// screen shows that mode (Linux never changes the screen's mode). None: the whole window.
+    #[cfg(target_os = "linux")]
+    pub fn set_frame_box(&mut self, frame: Option<(u32, u32)>) {
+        if self.frame_box.wanted != frame {
+            self.frame_box.wanted = frame;
+            let (w, h) = self.frame_box.window;
+            if w > 0 && h > 0 {
+                self.resize(w, h);
+            }
+        }
+    }
+
+    /// Linux: a new surface for the window, when the swap chain stays "outdated" though its size is
+    /// the window's (NVIDIA's driver after a display mode change under XWayland: the same surface
+    /// was refused at every frame, a black screen until the game was started again).
+    #[cfg(target_os = "linux")]
+    pub fn recover_surface(&mut self, window: Arc<Window>) {
+        let refused = self.frame_box.outdated;
+        self.drop_surface();
+        match self.recreate_surface(window) {
+            Ok(()) => diag(&format!("surface made again after {refused} refused frames")),
+            Err(e) => diag(&format!("surface could not be made again: {e}")),
+        }
+        self.frame_box.outdated = 0;
+    }
+
+    /// Frames refused in a row by the swap chain ("outdated").
+    #[cfg(target_os = "linux")]
+    pub fn outdated_frames(&self) -> u32 {
+        self.frame_box.outdated
+    }
+
+    /// The drawn frame's size (the box's, or the window's).
+    #[cfg(target_os = "linux")]
+    pub fn frame_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// A window position in the drawn frame's pixels (the box's, scaled), clamped to the frame.
+    #[cfg(target_os = "linux")]
+    pub fn window_to_frame(&self, x: f64, y: f64) -> (f64, f64) {
+        let Some(_) = &self.frame_box.texture else { return (x, y) };
+        let (bx, by, bw, bh) = self.frame_box.rect();
+        let fx = (x - bx as f64) * self.width as f64 / bw.max(1) as f64;
+        let fy = (y - by as f64) * self.height as f64 / bh.max(1) as f64;
+        (fx.clamp(0.0, self.width.saturating_sub(1) as f64), fy.clamp(0.0, self.height.saturating_sub(1) as f64))
+    }
+
+    /// Linux: the surface follows the window's size before each frame. A change of display mode
+    /// in the Video menu (fullscreen at the desktop's size to a smaller window, and back) left
+    /// the swap chain at the previous size when the window's last resize event came before the
+    /// compositor's own: on drivers that refuse a mismatched surface every frame was "outdated"
+    /// and the window stayed black until the game was started again.
+    #[cfg(target_os = "linux")]
+    pub fn follow_window(&mut self, width: u32, height: u32) {
+        if std::mem::take(&mut self.frame_box.suboptimal) {
+            if let Some((surface, config)) = &self.surface {
+                diag(&format!("surface {}x{} configured again (suboptimal)", config.width, config.height));
+                surface.configure(&self.device, config);
+            }
+        }
+        if width > 0 && height > 0 && (width, height) != self.frame_box.window {
+            diag(&format!("surface {:?} follows the window {width}x{height}", self.frame_box.window));
+            self.resize(width, height);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
-        self.width = width;
-        self.height = height;
+        self.frame_box.window = (width, height);
         if let Some((surface, config)) = &mut self.surface {
             config.width = width;
             config.height = height;
             surface.configure(&self.device, config);
         }
+        // The box: the wanted frame when the window is wider than its shape; otherwise the
+        // whole window.
+        let (width, height) = match self.frame_box.wanted {
+            Some(frame) if frame.0 > 0 && frame.1 > 0 => frame,
+            _ => (width, height),
+        };
+        self.frame_box.texture = (self.frame_box.window != (width, height)).then(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("4:3 frame"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.color_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        });
+        self.width = width;
+        self.height = height;
         self.depth = depth_view(&self.device, width, height);
         self.world_target = None;
+    }
+
+    /// The texture a frame is drawn into: the box's when there is one, otherwise the window's.
+    fn frame_target<'a>(&'a self, window: &'a wgpu::Texture) -> &'a wgpu::Texture {
+        self.frame_box.texture.as_ref().unwrap_or(window)
+    }
+
+    /// The box's frame into the window's: black around it, the frame scaled in the middle.
+    fn show_frame_box(&mut self, window: &wgpu::Texture) {
+        let Some(frame) = self.frame_box.texture.clone() else { return };
+        let rect = self.frame_box.rect();
+        let format = window.format();
+        let scaler = self.frame_box.scaler.get_or_insert_with(|| crate::frame_scale::FrameScaler::new(&self.device, format));
+        scaler.draw(&self.device, &self.queue, &frame, window, rect);
     }
 
     /// Image quality settings (render_quality.rs), applied at once: anisotropy rebuilds the
@@ -4833,7 +4959,8 @@ impl Renderer {
     /// straight into the frame (render scale 100 %, no MSAA).
     fn world_target_views(&mut self) -> Option<(wgpu::TextureView, wgpu::TextureView, (u32, u32))> {
         let q = self.render_quality_applied();
-        if q.render_scale == 100 && self.samples <= 1 {
+        // The screen drops read the world's picture: it gets its own target while they show.
+        if q.render_scale == 100 && self.samples <= 1 && self.drops_view.is_none() {
             self.world_target = None;
             return None;
         }
@@ -4851,6 +4978,35 @@ impl Renderer {
     fn copy_world(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, src: [f32; 4], dst: [f32; 4]) {
         if let (Some(t), Some(c)) = (&self.world_target, &self.compositor) {
             c.copy(&self.queue, encoder, t, target, (self.width, self.height), src, dst);
+        }
+    }
+
+    /// The world's picture (single-sample view) and its size, while it has its own target.
+    fn world_picture(&self) -> Option<(wgpu::TextureView, (u32, u32))> {
+        let t = self.world_target.as_ref()?;
+        Some((t.resolve.clone().unwrap_or_else(|| t.color.clone()), t.size))
+    }
+
+    /// Screen drops of the view `view` (frame pixels), after the scene and its effects, before the
+    /// HUD (the Xbox version's end of Apply2DEffect): their lenses read `source`, whose rectangle
+    /// `src` (normalised) holds the view's picture. Nothing while the weather is off.
+    fn draw_screen_drops(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, source: &wgpu::TextureView, src: [f32; 4], view: [f32; 4]) {
+        let Some((forward_z, sheltered)) = self.drops_view else { return };
+        let key = view.map(|v| v as i32);
+        let k = match self.drop_sets.iter().position(|(r, _)| *r == key) {
+            Some(k) => k,
+            None => {
+                let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos()) ^ (self.drop_sets.len() as u32).wrapping_mul(0x9E37_79B9);
+                self.drop_sets.push((key, crate::screen_drops::DropSet::new(seed)));
+                self.drop_sets.len() - 1
+            }
+        };
+        let quads = self.drop_sets[k].1.step_now(forward_z, sheltered);
+        if self.drops_gpu.is_none() {
+            self.drops_gpu = Some(crate::screen_drops::DropsRenderer::new(&self.device, &self.queue, self.color_format));
+        }
+        if let Some(gpu) = &self.drops_gpu {
+            gpu.draw(&self.device, &self.queue, encoder, target, (self.width, self.height), source, src, view, &quads);
         }
     }
 
@@ -4993,6 +5149,11 @@ impl Renderer {
     /// to be prepared at (from the display, every frame).
     pub fn set_onomatopoeia_scale(&mut self, scale: f32) {
         self.onomatopoeia_scale = scale;
+    }
+
+    /// The window surface's format (None while another thread holds it).
+    pub fn surface_format(&self) -> Option<wgpu::TextureFormat> {
+        self.surface.as_ref().map(|(_, c)| c.format)
     }
 
     /// Window size (pixels).
@@ -7192,7 +7353,9 @@ impl Renderer {
             self.level_passes(&mut encoder, &fx.view, &fx.depth, true, None, [side; 2], library);
             self.camera_tiles(&mut encoder, &fx.view, None, [side; 2], library);
             fx.draw(&self.device, &self.queue, &mut encoder, target, &self.fx_passes, self.width, self.height);
+            let scene = fx.view.clone();
             self.fx = Some(fx);
+            self.draw_screen_drops(&mut encoder, target, &scene, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, self.width as f32, self.height as f32]);
             // End of Apply2DEffect: Clear(0, 0, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL).
             let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("effects: depth"),
@@ -7217,6 +7380,9 @@ impl Renderer {
             self.pass_samples.set(1);
             self.target_window = target as *const wgpu::TextureView as usize;
             self.copy_world(&mut encoder, target, [0.0, 0.0, size[0], size[1]], [0.0, 0.0, self.width as f32, self.height as f32]);
+            if let Some((picture, _)) = self.world_picture() {
+                self.draw_screen_drops(&mut encoder, target, &picture, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, self.width as f32, self.height as f32]);
+            }
         } else {
             let depth = self.depth.clone();
             let size = [self.width as f32, self.height as f32];
@@ -8378,10 +8544,22 @@ impl Renderer {
         };
         let t0 = std::time::Instant::now();
         let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Success(f) => {
+                self.frame_box.outdated = 0;
+                f
+            }
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                // Linux: configured again before the next frame (follow_window).
+                #[cfg(target_os = "linux")]
+                {
+                    self.frame_box.suboptimal = true;
+                }
+                f
+            }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
             other => {
                 // Outdated or lost surface: it is reconfigured and this frame is skipped.
+                self.frame_box.outdated += 1;
                 if let Some((surface, config)) = &self.surface {
                     surface.configure(&self.device, config);
                 }
@@ -8416,10 +8594,19 @@ impl Renderer {
             p[3] += 1.0;
             return Ok(());
         }
+        let view = match &self.frame_box.texture {
+            Some(t) => t.create_view(&wgpu::TextureViewDescriptor::default()),
+            None => view,
+        };
         self.draw(&view, camera, library);
         let t2 = std::time::Instant::now();
-        self.apply_gamma(&frame.texture);
+        let target = self.frame_target(&frame.texture).clone();
+        self.apply_gamma(&target);
+        self.show_frame_box(&frame.texture);
         self.capture_hold(&frame.texture);
+        if self.present_after_finish {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
         self.queue.present(frame);
         let p = &mut self.perf_surface;
         p[0] += (t1 - t0).as_secs_f64();
@@ -8454,16 +8641,28 @@ impl Renderer {
             return Err("no window".into());
         };
         let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Success(f) => {
+                self.frame_box.outdated = 0;
+                f
+            }
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                // Linux: configured again before the next frame (follow_window).
+                #[cfg(target_os = "linux")]
+                {
+                    self.frame_box.suboptimal = true;
+                }
+                f
+            }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
             other => {
+                self.frame_box.outdated += 1;
                 if let Some((surface, config)) = &self.surface {
                     surface.configure(&self.device, config);
                 }
                 return Err(format!("surface unavailable: {other:?}"));
             }
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = self.frame_target(&frame.texture).create_view(&wgpu::TextureViewDescriptor::default());
         // Frame cleared once (UWindowsClient::Tick before the viewports), animated lightmaps.
         self.clear_target(&view);
         Ok(Some((Some(frame), view)))
@@ -8475,8 +8674,13 @@ impl Renderer {
             self.queue.submit([]);
             return;
         };
-        self.apply_gamma(&frame.texture);
+        let target = self.frame_target(&frame.texture).clone();
+        self.apply_gamma(&target);
+        self.show_frame_box(&frame.texture);
         self.capture_hold(&frame.texture);
+        if self.present_after_finish {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
         self.queue.present(frame);
     }
 
@@ -8597,7 +8801,7 @@ impl Renderer {
                 }
                 last = std::time::Instant::now();
             }
-            (surface, config, presents, longest, longest_end)
+            HoldEnd { surface, config, presents, longest, longest_end, painted: None }
         });
         match thread {
             Ok(thread) => Some(PresentHold { stop, thread }),
@@ -8605,16 +8809,28 @@ impl Renderer {
         }
     }
 
-    /// The end of `hold_start`: the surface back, for the next frames.
-    pub fn hold_stop(&mut self, hold: PresentHold) {
+    /// The end of `hold_start` (or `hold_start_painting`): the surface back, for the next frames,
+    /// and the loading animation the thread went on with.
+    pub fn hold_stop(&mut self, hold: PresentHold) -> Option<openxiii_vm::loading_anim::LoadingAnimation> {
         hold.stop.store(true, std::sync::atomic::Ordering::Release);
         match hold.thread.join() {
-            Ok((surface, config, presents, longest, longest_end)) => {
+            Ok(HoldEnd { surface, config, presents, longest, longest_end, painted }) => {
                 self.surface = Some((surface, config));
+                let anim = painted.map(|(anim, frame_box, gamma_renderer)| {
+                    self.frame_box = frame_box;
+                    if gamma_renderer.is_some() {
+                        self.gamma_renderer = gamma_renderer;
+                    }
+                    anim
+                });
                 diag(&format!("load: the loading picture shown again {presents} times, longest gap {} ms", longest.as_millis()));
                 let _ = longest_end;
+                anim
             }
-            Err(_) => diag("load: the thread showing the loading picture stopped; no surface"),
+            Err(_) => {
+                diag("load: the thread showing the loading picture stopped; no surface");
+                None
+            }
         }
     }
 
@@ -8684,8 +8900,10 @@ impl Renderer {
             if let Some((_, view, _, _)) = &self.fx_view_target {
                 fx.draw(&self.device, &self.queue, &mut encoder, view, &self.fx_passes, rw, rh);
             }
+            let scene = fx.view.clone();
             self.fx = Some(fx);
             self.blit_fx_view(&mut encoder, target, rect);
+            self.draw_screen_drops(&mut encoder, target, &scene, [0.0, 0.0, 1.0, 1.0], rect);
         } else if let Some((color, depth, (tw, th))) = self.world_target_views() {
             // Render scale or MSAA: the viewport's rectangle of the world target, cleared to the
             // frame's black (or DistanceFogColor), drawn, then copied into the frame.
@@ -8699,6 +8917,10 @@ impl Renderer {
             self.camera_tiles(&mut encoder, &color, Some(wrect), size, library);
             self.pass_samples.set(1);
             self.copy_world(&mut encoder, target, wrect, rect);
+            if let Some((picture, (pw, ph))) = self.world_picture() {
+                let (pw, ph) = (pw as f32, ph as f32);
+                self.draw_screen_drops(&mut encoder, target, &picture, [wrect[0] / pw, wrect[1] / ph, wrect[2] / pw, wrect[3] / ph], rect);
+            }
         } else {
             // UGameEngine::Draw: camera's zone with bForceClear, the viewport cleared to
             // DistanceFogColor (otherwise UWindowsClient::Tick's black).
@@ -9473,7 +9695,18 @@ fn runtime_textures_made_or_replaced_late() {
 /// A load in progress showing the last frame again (Renderer::hold_start).
 pub struct PresentHold {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: std::thread::JoinHandle<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration, u32, std::time::Duration, std::time::Instant)>,
+    thread: std::thread::JoinHandle<HoldEnd>,
+}
+
+/// What `PresentHold`'s thread gives back: the surface, its presents and longest gap, and
+/// (`hold_start_painting`) the loading animation, the frame's box and the gamma renderer.
+struct HoldEnd {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    presents: u32,
+    longest: std::time::Duration,
+    longest_end: std::time::Instant,
+    painted: Option<(openxiii_vm::loading_anim::LoadingAnimation, FrameBox, Option<crate::gamma::GammaRenderer>)>,
 }
 
 /// Frames kept for `Renderer::hold_start` (a turn of the loading animation).
@@ -9493,10 +9726,52 @@ pub(crate) const BUILD_CHEATS: &str = "OXIIIFLAG cheats=off";
 
 /// Presentation of the window's surface for a V-sync mode: Off, no wait (AutoNoVsync); Classic,
 /// each image waits for the refresh (AutoVsync).
+/// The frame drawn in a box of the window (Renderer::set_frame_box): wanted, the window's size,
+/// and the box's own texture while the window is wider than the box.
+#[derive(Default)]
+struct FrameBox {
+    wanted: Option<(u32, u32)>,
+    /// Frames refused in a row ("outdated" swap chain).
+    outdated: u32,
+    /// Linux: the last frame came from a suboptimal swap chain (a display mode change the
+    /// driver wants a new one for).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    suboptimal: bool,
+    window: (u32, u32),
+    texture: Option<wgpu::Texture>,
+    scaler: Option<crate::frame_scale::FrameScaler>,
+}
+
+impl FrameBox {
+    /// Where the box is shown in the window (x, y, width, height); the whole window without one.
+    fn rect(&self) -> (u32, u32, u32, u32) {
+        match &self.texture {
+            Some(t) => crate::frame_scale::fit((t.width(), t.height()), self.window),
+            None => (0, 0, self.window.0, self.window.1),
+        }
+    }
+}
+
+/// Linux with NVIDIA's driver: whether a frame waits for the graphics card to finish it before
+/// it is presented. That driver gives the display server no implicit synchronisation: without
+/// explicit sync on the whole path (XWayland before 24.1, the desktop's compositor, a second
+/// graphics card driving the panel) the screen showed frames still being drawn, as bands of
+/// small squares from the frame before, in fullscreen and borderless, V-sync on or off.
+fn finish_before_present(adapter: &wgpu::AdapterInfo) -> bool {
+    cfg!(target_os = "linux") && adapter.vendor == 0x10de && adapter.backend == wgpu::Backend::Vulkan
+}
+
 fn present_mode(vsync: openxiii_vm::video_settings::VsyncMode) -> wgpu::PresentMode {
     use openxiii_vm::video_settings::VsyncMode;
     match vsync {
         VsyncMode::Off => wgpu::PresentMode::AutoNoVsync,
+        // Linux (Vulkan): AutoVsync picks FIFO_RELAXED when the driver has it, which shows a
+        // late frame at once, torn: a thin line across the picture (at the horizon, where the
+        // frame's drawing ends). Plain FIFO, which every Vulkan driver has, never tears, as
+        // the Windows build's AutoVsync (Direct3D: FIFO).
+        #[cfg(target_os = "linux")]
+        VsyncMode::Classic => wgpu::PresentMode::Fifo,
+        #[cfg(not(target_os = "linux"))]
         VsyncMode::Classic => wgpu::PresentMode::AutoVsync,
     }
 }
@@ -9515,9 +9790,13 @@ mod vsync_tests {
     #[test]
     fn present_mode_of_each_vsync_mode() {
         assert_eq!(present_mode(VsyncMode::Off), P::AutoNoVsync);
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(present_mode(VsyncMode::Classic), P::AutoVsync);
+        #[cfg(target_os = "linux")]
+        assert_eq!(present_mode(VsyncMode::Classic), P::Fifo);
         assert_eq!(vsync_line(VsyncMode::Classic, P::AutoVsync), "V-sync Classic: presentation AutoVsync");
     }
 }
 
 register_viewer_layer!("rendering");
+register_viewer_layer!("loading_paint");

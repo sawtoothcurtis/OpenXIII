@@ -303,6 +303,15 @@ impl Vm {
             }
             return Some(r);
         }
+        // The line between the views where the script draws none or the wrong one
+        // (improved/canvas.rs, versus_view_separator).
+        if function.name.eq_ignore_ascii_case("DrawViewPortSeparator") && owner.eq_ignore_ascii_case("XIIIMPHud") {
+            let canvas = args.first().and_then(|a| a.as_ref()).and_then(crate::value::Value::as_object)?;
+            if self.versus_view_separator(this, canvas) {
+                return Some(Ok((crate::value::Value::Void, vec![None; args.len()])));
+            }
+            return None;
+        }
         if self.coop.versus_menu && function.name.eq_ignore_ascii_case("InitViewportId") && self.coop.versus_viewport_id.is_none() {
             let r = self.call_inner(f, this, args.to_vec());
             let id = self.prop(this, "ViewPortId");

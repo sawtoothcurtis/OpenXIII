@@ -6,7 +6,7 @@ exclude = ["crates/openxiii-android"]
 members = ["crates/openxiii-package", "crates/openxiii-assets", "crates/openxiii-script", "crates/openxiii-hx", "crates/openxiii-viewer", "crates/openxiii-vm", "crates/openxiii-cli", "crates/openxiii-mods", "crates/openxiii-update", "crates/openxiii-math"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/sawtoothcurtis/OpenXIII"
@@ -16,3 +16,5 @@ repository = "https://github.com/sawtoothcurtis/OpenXIII"
 wgpu-hal = { path = "vendor/wgpu-hal" }
 # wgpu-core 30.0.1 with lighter bookkeeping while encoding (vendor/wgpu-core/README-OpenXIII.md).
 wgpu-core = { path = "vendor/wgpu-core" }
+# gilrs 0.11.2 without the panic on events before a gamepad is connected (vendor/gilrs/README-OpenXIII.md).
+gilrs = { path = "vendor/gilrs" }

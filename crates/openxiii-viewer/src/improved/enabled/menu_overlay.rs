@@ -56,7 +56,7 @@ impl App {
     fn mods_window_touch(&mut self, id: u64, phase: choice_level::Finger, pos: (f32, f32)) -> bool {
         if self.viewer.mods_page.touch(id, phase, {
             // The finger on the page the Mods page is laid out on (gui.rs, MenuScreen).
-            let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+            let size = self.draw_size();
             self.game.as_ref().map_or(pos, |g| g.vm.menu_screen(size.width.max(1), size.height.max(1)).to_page(pos))
         }) {
             return true;

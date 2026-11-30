@@ -992,8 +992,6 @@ dependencies = [
 [[package]]
 name = "gilrs"
 version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "902fb00d3f6398e635be22e5c837b303c501835cca7ac11a47bba138f7aafdd8"
 dependencies = [
  "fnv",
  "gilrs-core",
@@ -2191,7 +2189,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openxiii-assets"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "openxiii-math",
  "openxiii-package",
@@ -2202,18 +2200,19 @@ dependencies = [
 
 [[package]]
 name = "openxiii-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "openxiii-assets",
  "openxiii-hx",
  "openxiii-package",
  "openxiii-script",
  "openxiii-vm",
+ "png",
 ]
 
 [[package]]
 name = "openxiii-hx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "openxiii-assets",
  "openxiii-math",
@@ -2222,14 +2221,14 @@ dependencies = [
 
 [[package]]
 name = "openxiii-math"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "openxiii-mods"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gltf",
  "hound",
@@ -2243,25 +2242,25 @@ dependencies = [
 
 [[package]]
 name = "openxiii-package"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "openxiii-script"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "openxiii-package",
 ]
 
 [[package]]
 name = "openxiii-update"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "openxiii-viewer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "gilrs",
@@ -2287,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-vm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "flate2",

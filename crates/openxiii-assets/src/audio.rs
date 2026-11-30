@@ -35,7 +35,7 @@ pub struct SoundSet {
 impl SoundSet {
     /// Loads banks `names` (without extension) from `<game>/Sounds/PC`.
     pub fn load(game: &Path, names: &[&str]) -> SoundSet {
-        let dir = game.join("Sounds").join("PC");
+        let dir = openxiii_package::sounds_dir(game);
         let mut set = SoundSet {
             banks: Vec::new(),
             resources: HashMap::new(),
@@ -45,7 +45,7 @@ impl SoundSet {
             language: "fr".into(),
         };
         for name in names {
-            let path = dir.join(format!("{name}.hxc"));
+            let path = openxiii_package::child_any_case(&dir, &format!("{name}.hxc"));
             let Ok(data) = std::fs::read(&path) else {
                 continue;
             };
@@ -152,8 +152,7 @@ impl SoundSet {
             Location::Internal { offset, size } => bank.data.get(*offset as usize..(*offset + *size) as usize)?.to_vec(),
             Location::External { resource, offset, size } => {
                 use std::io::{Read, Seek, SeekFrom};
-                let name = Path::new(resource).file_name()?;
-                let mut f = std::fs::File::open(bank.path.parent()?.join(name)).ok()?;
+                let mut f = open_external(&bank.path, resource)?;
                 f.seek(SeekFrom::Start(*offset as u64)).ok()?;
                 let mut buf = vec![0u8; *size as usize];
                 f.read_exact(&mut buf).ok()?;
@@ -194,6 +193,18 @@ impl SoundSet {
     }
 }
 
+/// The external file of a wave (a bank's stream, ".\plage01.hsc"), next to the bank: the name after
+/// its last `\` or `/` (the banks write Windows paths), looked up without regard to case, as
+/// Windows opens it (the files are "Plage01.hsc").
+fn open_external(bank_path: &Path, resource: &str) -> Option<std::fs::File> {
+    let name = resource.rsplit(['\\', '/']).next()?;
+    let dir = bank_path.parent()?;
+    std::fs::File::open(dir.join(name)).ok().or_else(|| {
+        let found = std::fs::read_dir(dir).ok()?.flatten().find(|e| e.file_name().to_str().is_some_and(|f| f.eq_ignore_ascii_case(name)))?;
+        std::fs::File::open(found.path()).ok()
+    })
+}
+
 /// Duration of a wave in frames and its sample rate, without decoding it (Ubi ADPCM header read if needed
 /// from the external file next to bank `bank_path`).
 pub fn wave_length(bank_path: &Path, data: &[u8], w: &crate::hx::Wave) -> (u64, u32) {
@@ -208,8 +219,7 @@ pub fn wave_length(bank_path: &Path, data: &[u8], w: &crate::hx::Wave) -> (u64, 
                 Location::Internal { offset, .. } => data.get(*offset as usize..*offset as usize + 0x30).map(|b| b.to_vec()),
                 Location::External { resource, offset, .. } => (|| {
                     use std::io::{Read, Seek, SeekFrom};
-                    let name = Path::new(resource).file_name()?;
-                    let mut f = std::fs::File::open(bank_path.parent()?.join(name)).ok()?;
+                    let mut f = open_external(bank_path, resource)?;
                     f.seek(SeekFrom::Start(*offset as u64)).ok()?;
                     let mut buf = vec![0u8; 0x30];
                     f.read_exact(&mut buf).ok()?;

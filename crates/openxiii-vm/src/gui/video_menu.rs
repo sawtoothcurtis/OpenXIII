@@ -819,6 +819,53 @@ mod tests {
         assert_eq!(original_kept, None, "Original kept: unchanged");
     }
 
+    /// Exclusive fullscreen (no Display mode key, as a first launch leaves it): Graphics: Original
+    /// then Enhanced again keeps it exclusive, never writes a Borderless key, and the Resolution
+    /// line stays offered. On Linux, where the settings once read every fullscreen as borderless,
+    /// the way back to Enhanced wrote Borderless and the Resolution could no longer be changed.
+    /// Needs OXIII_GAME.
+    #[test]
+    fn original_and_back_keeps_the_resolution() {
+        let Some(game) = openxiii_package::env::var_os("OXIII_GAME").map(std::path::PathBuf::from).filter(|g| openxiii_package::system_dir(g).is_dir()) else {
+            eprintln!("OXIII_GAME not set: nothing to check");
+            return;
+        };
+        let system = openxiii_package::system_dir(&game);
+        let player = std::env::temp_dir().join(format!("oxiii-video-original-back-{}", std::process::id()));
+        let mut vm = Vm::new();
+        vm.ipdrv.offline = true;
+        vm.load_dir(&system).unwrap();
+        vm.config = Some(crate::config::ConfigCache::with_user_dir(system.clone(), Some(player.clone())));
+        let root_class = vm.class("XIIIRootWindow").expect("XIIIRootWindow");
+        let root = vm.exec_new(None, None, 0, Some(root_class)).0.expect("new XIIIRootWindow");
+        vm.set_prop(root, "fTextureScaleFactorForConsole", Value::Float(1.0));
+        let class = vm.class("XIIIMenuVideoClientWindow").expect("XIIIMenuVideoClientWindow");
+        let page = vm.exec_new(None, None, 0, Some(class)).0.expect("new XIIIMenuVideoClientWindow");
+        vm.set_prop(page, "myRoot", Value::Object(Some(root)));
+        let _ = vm.call_named(page, "Created", Vec::new());
+        let graphics = vm.improved.video_menu.graphics.expect("Graphics line");
+        vm.set_video_settings(&VideoSettings::default());
+        vm.fullscreen = true;
+        let mut seen = Vec::new();
+        for (from, to) in [(true, false), (false, true)] {
+            vm.set_graphics_setting(from);
+            vm.pending_display_mode = None;
+            vm.video_menu_show();
+            vm.combo_select(graphics, i32::from(to));
+            vm.video_menu_graphics_sync();
+            vm.video_menu_apply();
+            seen.push((vm.video_settings().fullscreen_mode, vm.current_fullscreen_mode()));
+        }
+        vm.video_menu_show();
+        let res = vm.improved.video_menu.res.expect("Resolution line");
+        let greyed = vm.propr(res, "bNeverFocus").as_bool() || !vm.propr(res, "bAcceptsInput").as_bool();
+        crate::video_settings::set_graphics_enhanced(false);
+        let _ = std::fs::remove_dir_all(&player);
+        assert!(seen.iter().all(|(key, _)| *key != Some(FullscreenMode::Borderless)), "no Borderless key: {seen:?}");
+        assert_eq!(seen.last().map(|s| s.1), Some(FullscreenMode::Exclusive), "Enhanced again: exclusive {seen:?}");
+        assert!(!greyed, "the Resolution line is offered");
+    }
+
     /// Graphics: Enhanced with the Display mode line on Borderless: the Resolution line is greyed
     /// on the desktop's size, live as the line changes; another mode gives its choice back;
     /// Original never greys it (its fullscreen is exclusive, at the original's 4:3 size); Enter in

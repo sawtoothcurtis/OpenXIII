@@ -1234,7 +1234,7 @@ impl PipelineKey {
     }
 }
 
-fn factor(b: u32) -> wgpu::BlendFactor {
+pub(crate) fn factor(b: u32) -> wgpu::BlendFactor {
     use wgpu::BlendFactor::*;
     match b {
         1 => Zero,

@@ -1685,11 +1685,11 @@ impl Vm {
             let sens = self.gfl(ctrl, "MenuMouseSens");
             let (mut dx, mut dy) = (0.0f32, 0.0f32);
             if k == 0xe4 {
-                dx = fistp_dword(delta - 0.5);
+                dx = edition::menu_mouse_step(self, delta);
                 let x = ftol(dx * sens + self.gint(ctrl, "MouseX") as f32);
                 self.set_prop(ctrl, "MouseX", Value::Int(x));
             } else {
-                dy = fistp_dword(delta - 0.5);
+                dy = edition::menu_mouse_step(self, delta);
                 let y = ftol(self.gint(ctrl, "MouseY") as f32 - dy * sens);
                 self.set_prop(ctrl, "MouseY", Value::Int(y));
             }

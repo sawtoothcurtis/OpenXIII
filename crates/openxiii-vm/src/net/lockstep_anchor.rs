@@ -35,6 +35,10 @@ pub struct HudAnchor {
     screen: [f32; 3],
     /// Canvas units to viewport pixels (the improved build's HUD scale), else 1.
     pub(crate) scale: [f32; 2],
+    /// The function draws text after the point's own primitives, placed from a box fixed on the
+    /// screen (HudDialog.DrawDlg: box, speaker's arrow, then the lines): the anchor ends at the
+    /// first glyph, so that the text stays in its box as split screen draws it.
+    pub(crate) text_stays: bool,
 }
 
 /// A rotation's forward, right and up axes (Unreal's FRotationMatrix, roll included).
@@ -137,7 +141,8 @@ impl Vm {
         if !ANCHORED.iter().any(|(c, n)| class.eq_ignore_ascii_case(c) && func.name.eq_ignore_ascii_case(n)) {
             return;
         }
-        self.hud_anchors.push(HudAnchor { start: self.hud.len(), end: usize::MAX, world, camera, world_to_screen: node.world_to_screen_matrix(), screen_to_canvas, screen, scale: [1.0, 1.0] });
+        let text_stays = class.eq_ignore_ascii_case("HudDialog") && func.name.eq_ignore_ascii_case("DrawDlg");
+        self.hud_anchors.push(HudAnchor { start: self.hud.len(), end: usize::MAX, world, camera, world_to_screen: node.world_to_screen_matrix(), screen_to_canvas, screen, scale: [1.0, 1.0], text_stays });
         self.hud_anchor_depth = Some(depth + 1);
     }
 
@@ -146,7 +151,12 @@ impl Vm {
         self.hud_anchor_depth = None;
         let len = self.hud.len();
         if let Some(a) = self.hud_anchors.last_mut().filter(|a| a.end == usize::MAX) {
-            a.end = len;
+            a.end = if a.text_stays {
+                let start = a.start.min(len);
+                self.hud[start..].iter().position(|d| matches!(d, crate::canvas::HudDraw::Tile { glyph: true, .. })).map_or(len, |i| start + i)
+            } else {
+                len
+            };
         }
     }
 
@@ -154,6 +164,12 @@ impl Vm {
     pub(crate) fn hud_anchors_take(&mut self) -> Vec<HudAnchor> {
         self.hud_anchor_close();
         std::mem::take(&mut self.hud_anchors)
+    }
+
+    pub(crate) fn hud_probe_take(&mut self) -> (Vec<String>, Vec<(String, HudAnchor)>) {
+        {
+            (Vec::new(), Vec::new())
+        }
     }
 }
 
@@ -208,7 +224,7 @@ mod tests {
             id[i * 5] = 1.0;
         }
         let p = crate::visibility::project_with(&m, world);
-        HudAnchor { start: 0, end: 1, world, camera, world_to_screen: m, screen_to_canvas: id, screen: [p[0], p[1], p[2]], scale: [1.0, 1.0] }
+        HudAnchor { start: 0, end: 1, world, camera, world_to_screen: m, screen_to_canvas: id, screen: [p[0], p[1], p[2]], scale: [1.0, 1.0], text_stays: false }
     }
 
     /// The icon moves with the point as the drawn camera sees it: a point straight ahead stays

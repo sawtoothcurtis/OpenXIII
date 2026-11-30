@@ -643,7 +643,8 @@ impl Vm {
             self.precache_on_flip = true;
         }
         let anchors = self.hud_anchors_take();
-        Some(ViewportFrame { viewport, player: pc, rect, scene, view, fov, lens, hidden_projectors, filter, hud: std::mem::take(&mut self.hud), anchors })
+        let probe = self.hud_probe_take();
+        Some(ViewportFrame { viewport, player: pc, rect, scene, view, fov, lens, hidden_projectors, filter, hud: std::mem::take(&mut self.hud), anchors, probe })
     }
 }
 
@@ -688,6 +689,7 @@ pub struct ViewportFrame {
     pub hud: Vec<crate::canvas::HudDraw>,
     /// Lockstep co-op: the HUD's icons over a world point (lockstep_anchor.rs).
     pub anchors: Vec<crate::lockstep_anchor::HudAnchor>,
+    pub probe: (Vec<String>, Vec<(String, crate::lockstep_anchor::HudAnchor)>),
 }
 
 #[cfg(test)]

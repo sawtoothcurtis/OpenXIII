@@ -1360,7 +1360,7 @@ pub fn background_from_frame(frame: &Image) -> Option<Image> {
 
 /// The video file of the background.
 pub fn background_video(video_dir: &Path) -> std::path::PathBuf {
-    video_dir.join(format!("{BACKGROUND_VIDEO}.bik"))
+    openxiii_package::child_any_case(video_dir, &format!("{BACKGROUND_VIDEO}.bik"))
 }
 
 /// Background picture from the player's Video folder when its frame is ready (still_frames.rs;

@@ -20,13 +20,14 @@ thread_local! {
     static SEG_T0: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 
+mod export;
 mod improved;
 mod launcher;
 mod server;
 
 /// USAGE, followed by the development commands when they are built.
 fn usage() -> String {
-    USAGE.to_string()
+    USAGE.replace("{EXPORT}", export::USAGE)
 }
 
 const USAGE: &str = "\
@@ -48,6 +49,7 @@ Usage:
   oxiii anims <package|folder>  Reads the MeshAnimations (statistics)
   oxiii pose <game> <Package.Mesh> <sequence> <frame> <output.obj>  Exports an animated pose
   oxiii level <game> <map.unr> <output.obj>  Assembles the StaticMeshes placed in a map
+{EXPORT}
   oxiii scriptscan <folder>  Reads the bytecode of every Function/State/Class
   oxiii disasm <package> <export>  Disassembles a Function/State/Class
   oxiii classinfo <game> <class[,class…]>  Package, flags, ini, parent class and number of inherited properties
@@ -118,6 +120,40 @@ fn main() -> ExitCode {
         if exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("ucc")) {
             return ucc_main(exe.parent().unwrap_or(Path::new(".")), &args);
         }
+    }
+    // The stand-alone model tool: XIIIModels.exe is `oxiii browse` (`--console`: `oxiii export`).
+    let models_tool = std::env::current_exe().ok().is_some_and(|e| e.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("XIIIModels")));
+    if models_tool && args.first().is_some_and(|a| a == "--console") {
+        let result = export::wizard::wizard();
+        if let Err(e) = &result {
+            eprintln!("error: {e}");
+        }
+        let _ = export::wizard::ask_line("
+Press Enter to close.");
+        return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    if models_tool || args.first().is_some_and(|a| a == "browse") {
+        let rest = if models_tool { &args[..] } else { &args[1..] };
+        return match export::browser::command(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                if models_tool {
+                    let _ = export::wizard::ask_line("
+Press Enter to close.");
+                }
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 1 && args[0] == "export" {
+        return match export::wizard::wizard() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let (Some(command), Some(path)) = (args.first(), args.get(1)) else {
         eprintln!("{}", usage());
@@ -281,6 +317,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        "export" => export::command(path, &args[2..]),
+        "export-list" => export::list(path),
         "meshes" => meshes(path, args.get(2).map(Path::new)),
         "skeletal" => skeletal(path, args.get(2).map(Path::new)),
         "anims" => anims(path),

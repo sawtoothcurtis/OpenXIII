@@ -58,7 +58,7 @@ impl App {
     /// Improved build: the loading screen a mod holds (black screen, the items its loading
     /// handlers made as the VM's Canvas primitives, no scene), presented once.
     fn recap_frame(&mut self) {
-        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let size = self.draw_size();
         let (Some(r), Some(g), Some(library)) = (&mut self.renderer, &mut self.game, &mut self.library) else { return };
         g.vm.mod_loading_frame(size.width.max(1), size.height.max(1));
         let saved = r.only_post_render;
@@ -258,7 +258,9 @@ impl App {
         }
         let (Some(req), Some(loaded)) = (w.req.take(), w.loaded.take()) else {
             if let (Some(hold), Some(r)) = (self.travel_hold.take(), self.renderer.as_mut()) {
-                r.hold_stop(hold);
+                if let Some(a) = r.hold_stop(hold) {
+                    self.loading_anim = Some(a);
+                }
             }
             return;
         };
@@ -379,7 +381,21 @@ impl App {
         }
     }
 
-    fn begin_level_hold(&mut self, anim: &mut Option<openxiii_vm::loading_anim::LoadingAnimation>) {
+    /// The rest of the travel blocks this thread: the loading animation goes on in the thread
+    /// that holds the surface (Renderer::hold_start_painting), its next frame at `next` (None: no
+    /// frame of it drawn yet, at once). Otherwise its kept frames are shown in turn.
+    fn begin_level_hold(&mut self, anim: &mut Option<openxiii_vm::loading_anim::LoadingAnimation>, next: Option<Instant>) {
+        if let Some(a) = anim.take() {
+            match self.start_painting_hold(a, next) {
+                Ok(()) => {
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.hold_capture = false;
+                    }
+                    return;
+                }
+                Err(a) => *anim = Some(a),
+            }
+        }
         self.travel_hold = self.renderer.as_mut().and_then(|r| r.hold_start(100));
         if self.travel_hold.is_some() {
             if let Some(a) = anim.as_mut() {
@@ -396,6 +412,30 @@ impl App {
         }
         if let Some(r) = self.renderer.as_mut() {
             r.hold_capture = false;
+        }
+    }
+
+    /// `begin_level_hold`'s painted hold; the animation back when it cannot be painted.
+    fn start_painting_hold(&mut self, anim: openxiii_vm::loading_anim::LoadingAnimation, next: Option<Instant>) -> Result<(), openxiii_vm::loading_anim::LoadingAnimation> {
+        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let (Some(r), Some(g), Some(library)) = (&mut self.renderer, &mut self.game, &mut self.library) else { return Err(anim) };
+        let Some(format) = r.surface_format() else { return Err(anim) };
+        // The frame on screen: the animation's last one (its tiles still in the VM's Canvas).
+        let shown = if next.is_some() { g.vm.hud.clone() } else { Vec::new() };
+        let paint = g.vm.loading_paint(anim, size.width.max(1), size.height.max(1));
+        let painter = match r.loading_painter(library, paint, format) {
+            Ok(p) => p,
+            Err((paint, why)) => {
+                renderer::diag(&format!("load: the loading animation cannot be drawn by the hold ({why}), its kept frames are shown again"));
+                return Err(paint.anim);
+            }
+        };
+        match r.hold_start_painting(painter, shown, next.unwrap_or_else(Instant::now)) {
+            Ok(hold) => {
+                self.travel_hold = hold;
+                Ok(())
+            }
+            Err(p) => Err(p.paint.anim),
         }
     }
 

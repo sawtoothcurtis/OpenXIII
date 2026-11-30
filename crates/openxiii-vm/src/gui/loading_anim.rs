@@ -11,6 +11,7 @@
 //! and the Sleep run on the animation thread, created once: their sequence starts at 1 and lasts
 //! the whole session, without touching that of the game thread.
 
+use crate::canvas::HudDraw;
 use crate::value::Value;
 use crate::Vm;
 
@@ -128,25 +129,151 @@ impl LoadingAnimation {
     }
 }
 
+/// The Xbox version's loading screen (default.xbe, RenderAnimation 0x72640): before drawing, the
+/// viewport is set to the client's size (640 × 480 in the Xbox Default.ini), and set back after;
+/// the whole animation lives in a 640 × 480 screen. The PC version draws in the window's own
+/// pixels. Improved build, enhanced graphics: that 640 × 480 screen scaled to the window, in a 4:3
+/// area at its centre (black around it, as the 640 × 480 videos): (scale, left, top).
+pub fn xbox_frame(width: u32, height: u32) -> Option<[f32; 3]> {
+    if !crate::improved::canvas::loading_xbox_frame() {
+        return None;
+    }
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    let scale = (w / XBOX_SIZE.0 as f32).min(h / XBOX_SIZE.1 as f32);
+    Some([scale, (w - XBOX_SIZE.0 as f32 * scale) * 0.5, (h - XBOX_SIZE.1 as f32 * scale) * 0.5])
+}
+
+/// The Xbox client's viewport size (Default.ini, FullscreenViewportX / Y).
+const XBOX_SIZE: (i32, i32) = (640, 480);
+
+/// A Canvas tile placed in the Xbox frame (`xbox_frame`): drawn larger than its own size.
+fn into_frame(d: HudDraw, [scale, left, top]: [f32; 3]) -> HudDraw {
+    match d {
+        HudDraw::Tile { x1, y1, x2, y2, uv, material, color, point, glyph, .. } => HudDraw::Tile {
+            x1: left + x1 * scale,
+            y1: top + y1 * scale,
+            x2: left + x2 * scale,
+            y2: top + y2 * scale,
+            uv,
+            material,
+            color,
+            point,
+            enlarged: true,
+            glyph,
+        },
+        other => other,
+    }
+}
+
+/// The Canvas tile of a cell (FCanvasUtil::DrawTile of RenderAnimation): `template` is the tile
+/// that DrawTile makes for its material (its coordinates divided by MaterialUSize / VSize, its
+/// material key), the same wherever the cell is.
+fn cell_tile(s: &Sprite, template: &HudDraw) -> HudDraw {
+    let HudDraw::Tile { uv, material, point, .. } = template else { return template.clone() };
+    let (x1, y1) = (s.x - s.w * 0.5, s.y - s.w * 0.5);
+    HudDraw::Tile { x1, y1, x2: x1 + s.w, y2: y1 + s.h, uv: *uv, material: material.clone(), color: s.color, point: *point, enlarged: false, glyph: false }
+}
+
+/// Number of " ." after "Chargement" for a dot counter (thresholds 3, 7, 11).
+fn dots_shown(dots: i32) -> usize {
+    [3, 7, 11].iter().filter(|&&limit| dots > limit).count()
+}
+
+/// The loading animation drawn without the VM (improved build: by the thread that presents while
+/// a load blocks the game thread, Renderer::hold_start_painting), frame after frame exactly as
+/// `Vm::loading_animation_frame`: the cells' tiles come from the same templates, the text's tiles
+/// were made by the VM for each number of dots.
+#[derive(Debug, Clone)]
+pub struct LoadingPaint {
+    pub anim: LoadingAnimation,
+    /// Screen size the frames are made for.
+    pub size: (u32, u32),
+    frame: Option<[f32; 3]>,
+    cells: [HudDraw; 2],
+    texts: [Vec<HudDraw>; 4],
+}
+
+impl LoadingPaint {
+    /// Tiles of the next frame (RenderAnimation), in drawing order: cells, then text.
+    pub fn next_frame(&mut self) -> Vec<HudDraw> {
+        let (w, h) = match self.frame {
+            Some(_) => XBOX_SIZE,
+            None => (self.size.0 as i32, self.size.1 as i32),
+        };
+        self.anim.step(w, h);
+        let (drawn, _) = self.anim.draw_list();
+        let mut tiles: Vec<HudDraw> = drawn.iter().map(|s| cell_tile(s, &self.cells[s.material])).collect();
+        tiles.extend(self.texts[dots_shown(self.anim.dots)].iter().cloned());
+        match self.frame {
+            Some(f) => tiles.into_iter().map(|d| into_frame(d, f)).collect(),
+            None => tiles,
+        }
+    }
+
+    /// A tile of each kind the frames draw (the cells' templates and every letter), as drawn:
+    /// their materials and filters.
+    pub fn templates(&self) -> Vec<HudDraw> {
+        let all = self.cells.iter().chain(self.texts.iter().flatten()).cloned();
+        match self.frame {
+            Some(f) => all.map(|d| into_frame(d, f)).collect(),
+            None => all.collect(),
+        }
+    }
+}
+
 impl Vm {
     /// Frame of the loading animation as Canvas primitives (`self.hud`), on a screen
     /// cleared to black by the renderer (FRenderInterface::Clear).
     pub fn loading_animation_frame(&mut self, anim: &mut LoadingAnimation, width: u32, height: u32) {
-        let (w, h) = (width as i32, height as i32);
+        let frame = xbox_frame(width, height);
+        let (w, h) = match frame {
+            Some(_) => XBOX_SIZE,
+            None => (width as i32, height as i32),
+        };
         anim.step(w, h);
         self.hud.clear();
         self.viewport = (w, h);
         // Each cell drawn at its size, then shrunk by 4; below 0x33 alpha, removed, otherwise
         // 0x32 less alpha.
-        let (drawn, text) = anim.draw_list();
-        for s in drawn {
-            let key = MATERIALS[s.material];
-            let (us, vs) = self.material_size(&Value::Asset(key.split('|').nth(1).unwrap_or(key).to_string()));
-            let (x1, y1) = (s.x - s.w * 0.5, s.y - s.w * 0.5);
-            let tile = self.util_tile(x1, y1, x1 + s.w, y1 + s.h, [0.0, 0.0, us as f32, vs as f32], key, s.color);
-            self.hud.push(tile);
+        let (drawn, _) = anim.draw_list();
+        let cells = self.loading_cell_templates();
+        let mut tiles: Vec<HudDraw> = drawn.iter().map(|s| cell_tile(s, &cells[s.material])).collect();
+        tiles.extend(self.loading_text_tiles(&anim.text, dots_shown(anim.dots), w, h));
+        if let Some(f) = frame {
+            tiles = tiles.into_iter().map(|d| into_frame(d, f)).collect();
+            self.loading_frame_end(width, height);
         }
-        // "Chargement" and its dots, CurX = ClipX − 240, CurY = ClipY − 65.
+        self.hud.extend(tiles);
+    }
+
+    /// What `LoadingPaint` needs to go on with `anim` on a `width` × `height` screen.
+    pub fn loading_paint(&mut self, anim: LoadingAnimation, width: u32, height: u32) -> LoadingPaint {
+        let frame = xbox_frame(width, height);
+        let (w, h) = match frame {
+            Some(_) => XBOX_SIZE,
+            None => (width as i32, height as i32),
+        };
+        self.viewport = (w, h);
+        let cells = self.loading_cell_templates();
+        let texts = std::array::from_fn(|dots| self.loading_text_tiles(&anim.text, dots, w, h));
+        if frame.is_some() {
+            self.loading_frame_end(width, height);
+        }
+        LoadingPaint { anim, size: (width, height), frame, cells, texts }
+    }
+
+    /// The tiles DrawTile makes for the two cell materials (TA, impact), at the origin.
+    fn loading_cell_templates(&mut self) -> [HudDraw; 2] {
+        std::array::from_fn(|m| {
+            let key = MATERIALS[m];
+            let (us, vs) = self.material_size(&Value::Asset(key.split('|').nth(1).unwrap_or(key).to_string()));
+            self.util_tile(0.0, 0.0, 0.0, 0.0, [0.0, 0.0, us as f32, vs as f32], key, [0; 4])
+        })
+    }
+
+    /// "Chargement" and `dots` " ." at CurX = ClipX − 240, CurY = ClipY − 65 (viewport `w` × `h`),
+    /// font XIIIFonts.PoliceF20, colour (R 255, G 192, B 64).
+    fn loading_text_tiles(&mut self, text: &str, dots: usize, w: i32, h: i32) -> Vec<HudDraw> {
         let canvas = match self.canvas {
             Some(c) if self.objects[c].is_some() => c,
             _ => match self.class("Canvas") {
@@ -155,16 +282,30 @@ impl Vm {
                     self.canvas = Some(c);
                     c
                 }
-                None => return,
+                None => return Vec::new(),
             },
         };
+        let saved = std::mem::take(&mut self.hud);
         self.canvas_update(canvas);
         self.set_prop(canvas, "CurX", Value::Float(w as f32 - 240.0));
         self.set_prop(canvas, "CurY", Value::Float(h as f32 - 65.0));
         self.set_prop(canvas, "DrawColor", Value::Struct("object.color".into(), [0x40u8, 0xc0, 0xff, 0xff].iter().map(|&b| Value::Byte(b)).collect()));
         self.set_prop(canvas, "Style", Value::Byte(1));
-        let bytes: Vec<u8> = text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
+        let mut shown = text.to_string();
+        for _ in 0..dots {
+            shown.push_str(" .");
+        }
+        let bytes: Vec<u8> = shown.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
         self.loading_print(canvas, FONT, &bytes);
+        std::mem::replace(&mut self.hud, saved)
+    }
+
+    /// The Xbox RenderAnimation's end: the viewport and the Canvas back to the screen's size.
+    fn loading_frame_end(&mut self, width: u32, height: u32) {
+        self.viewport = (width as i32, height as i32);
+        if let Some(c) = self.canvas.filter(|&c| self.objects[c].is_some()) {
+            self.canvas_update(c);
+        }
     }
 }
 

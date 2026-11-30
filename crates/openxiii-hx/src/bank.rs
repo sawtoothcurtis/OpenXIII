@@ -13,11 +13,12 @@ impl Engine {
     /// Same loading; distinguishes direct creations from dependencies for
     /// LoadMapSounds' line tables.
     pub(crate) fn load_banks_direct(&mut self, game: &Path, names: &[&str]) -> (Vec<String>, std::collections::HashSet<openxiii_assets::hx::Cuuid>) {
-        let dir = game.join("Sounds").join("PC");
+        let dir = openxiii_package::sounds_dir(game);
         let mut loaded = Vec::new();
         let mut direct = std::collections::HashSet::new();
         for name in names {
-            let path = dir.join(format!("{name}.hxc"));
+            // The maps name their banks in any case ("plage01" for Plage01.hxc).
+            let path = openxiii_package::child_any_case(&dir, &format!("{name}.hxc"));
             let Ok(data) = std::fs::read(&path) else {
                 continue;
             };

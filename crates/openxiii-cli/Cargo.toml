@@ -21,3 +21,4 @@ openxiii-assets = { path = "../openxiii-assets" }
 openxiii-script = { path = "../openxiii-script" }
 openxiii-vm = { path = "../openxiii-vm" }
 openxiii-hx = { path = "../openxiii-hx" }
+png = "0.17"

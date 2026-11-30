@@ -380,8 +380,9 @@ impl Vm {
     pub(crate) fn dialogue_lines(&mut self, lang: &str) -> Result<Vec<DialogueLine>, String> {
         let game = self.system_dir.as_ref().and_then(|d| d.parent()).map(std::path::Path::to_path_buf).ok_or("no game folder")?;
         let system = self.system_dir.clone().ok_or("no System folder")?;
-        let mut levels: Vec<String> = std::fs::read_dir(game.join("Sounds"))
-            .map_err(|e| format!("{}: {e}", game.join("Sounds").display()))?
+        let sounds = openxiii_package::child_any_case(&game, "Sounds");
+        let mut levels: Vec<String> = std::fs::read_dir(&sounds)
+            .map_err(|e| format!("{}: {e}", sounds.display()))?
             .filter_map(Result::ok)
             .filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().into_owned()))
             .filter_map(|s| s.strip_suffix("Voices").map(str::to_string))
@@ -391,7 +392,8 @@ impl Vm {
         let mut out = Vec::new();
         for level in &levels {
             let read =
-                |ext: &str| std::fs::read(system.join(format!("{}.{ext}", level.to_ascii_lowercase()))).ok().map(|b| crate::config::decode_file_text(&b));
+                // In any case, as Windows opens it ("Amos01.frt" for amos01.frt).
+                |ext: &str| std::fs::read(openxiii_package::child_any_case(&system, &format!("{}.{ext}", level.to_ascii_lowercase()))).ok().map(|b| crate::config::decode_file_text(&b));
             let text = read(&lang.to_ascii_lowercase()).or_else(|| read("int")).unwrap_or_default();
             let lines = openxiii_mods::dialogue::game_lines(&text);
             if lines.is_empty() {

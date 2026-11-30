@@ -200,3 +200,9 @@ impl RenderTargetSizes {
 pub(crate) fn gamma_in_window(graphics: openxiii_vm::video_settings::SessionGraphics) -> bool {
     graphics.enhanced()
 }
+
+/// Water drops on the screen while the weather is on (the Xbox version's Apply2DEffect,
+/// screen_drops.rs): with Enhanced graphics only.
+fn screen_drops_allowed(graphics: openxiii_vm::video_settings::SessionGraphics) -> bool {
+    graphics.enhanced()
+}

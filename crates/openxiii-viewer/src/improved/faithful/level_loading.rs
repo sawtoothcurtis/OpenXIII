@@ -15,7 +15,7 @@ impl App {
 
     fn prepare_loading_frame(&mut self) {}
 
-    fn begin_level_hold(&mut self, _anim: &mut Option<openxiii_vm::loading_anim::LoadingAnimation>) {}
+    fn begin_level_hold(&mut self, _anim: &mut Option<openxiii_vm::loading_anim::LoadingAnimation>, _next: Option<Instant>) {}
 
     fn take_preloaded_level(&mut self, _map: &str) -> Option<std::thread::JoinHandle<Loaded>> {
         None

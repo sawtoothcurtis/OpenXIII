@@ -193,7 +193,8 @@ impl VideoDevice {
 
     /// UPCVideoPlayerDevice::Open: VideoPath\Name.bik, sound track of the language.
     pub fn open(&mut self, name: &str, language: &str) -> bool {
-        let path = self.dir.join(format!("{name}.bik"));
+        // In any case, as Windows opens it (the scripts name "cine00" for Cine00.bik).
+        let path = openxiii_package::child_any_case(&self.dir, &format!("{name}.bik"));
         // "Load Video : %s" (NAME_Log): VideoPath\Name.bik.
         let shown = self.path_text.clone();
         self.log.push(format!("Log: Load Video : {shown}\\{name}.bik"));

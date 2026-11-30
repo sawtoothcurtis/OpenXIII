@@ -42,6 +42,12 @@ use crate::{improved::graphics, Vm};
 
 /// Section and configuration file of the keys.
 pub const SECTION: &str = "OpenXIII.Video";
+/// Whether fullscreen may change the screen's video mode. Linux desktops have no exclusive mode
+/// a game owns: Wayland never changes the monitor's mode for a fullscreen window, and XWayland
+/// only pretends to (XRandR emulation). There the window always covers the desktop, and an
+/// exclusive mode's resolution is drawn as a frame scaled into it (the viewer's frame box); the
+/// settings and the Video page stay the Windows build's.
+pub const VIDEO_MODE_SWITCH: bool = !cfg!(all(unix, not(target_os = "macos"), not(target_os = "android")));
 pub const FILE: &str = "System";
 pub const KEY_FULLSCREEN_MODE: &str = "FullscreenMode";
 pub const KEY_RENDER_SCALE: &str = "RenderScale";

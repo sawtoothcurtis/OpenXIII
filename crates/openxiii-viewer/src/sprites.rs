@@ -12,7 +12,8 @@
 //! - STY_Translucent: FB_Translucent; STY_Modulated: FB_Modulate; without ZWrite, ZTest, without
 //!   AlphaTest (AlphaRef unchanged);
 //! - otherwise nothing changes: the UFinalBlend keeps the previous sprite's state (even from one frame to
-//!   the next), as in the game.
+//!   the next), as in the game. A sprite of the opaque list drawn that way with a state
+//!   without ZWrite is covered by the rest of the scene in the game, so it is not sent.
 //!
 //! Another material class (Shader, FinalBlend…) is passed as is to SetMaterial.
 //! Drawing: identity transform, DrawPrimitive(PT_TriangleFan, 2 triangles); sprites
@@ -35,6 +36,8 @@ const DT_SPRITE: u8 = 1;
 const STY_MASKED: u8 = 2;
 const STY_TRANSLUCENT: u8 = 3;
 const STY_MODULATED: u8 = 4;
+/// STY_Alpha: the last style of the translucent list (FDynamicActor::Init).
+const STY_ALPHA: u8 = 5;
 const SPRITE_SIZE: f32 = 128.0;
 /// FColor(FPlane(1, 1, 1, 1)) as a D3DCOLOR.
 const WHITE: u32 = 0xfefe_fefe;
@@ -91,6 +94,7 @@ pub fn batches(vm: &mut Vm, camera: &crate::renderer::Camera, actors: &[ObjId], 
         let material = if is_texture(vm, &texture) {
             let masked = vm.asset_prop(&texture, "bMasked").is_some_and(|v| v.as_bool());
             let alpha = vm.asset_prop(&texture, "bAlphaTexture").is_some_and(|v| v.as_bool());
+            let inherited = !masked && style != STY_MASKED && !alpha && style != STY_TRANSLUCENT && style != STY_MODULATED;
             let b = BLEND.with(|b| {
                 let mut b = b.borrow_mut();
                 if masked || style == STY_MASKED {
@@ -105,6 +109,17 @@ pub fn batches(vm: &mut Vm, camera: &crate::renderer::Camera, actors: &[ObjId], 
                 }
                 *b
             });
+            // A sprite of the opaque list (FDynamicActor without the translucent flag: Style below
+            // STY_Translucent) that inherits a state without ZWrite from an earlier translucent or
+            // modulated sprite leaves nothing on the screen in the game: the scene drawn after it
+            // covers it. Measured in the original (Hual04c, PositionInfo48 that
+            // Telepherique::STA_init unhides): with the state left by the Light actors' halos
+            // (FB_Translucent, no ZWrite) or a modulated one, nothing is visible in front of the
+            // cabin or in front of the sky; with a masked state the icon shows. Its state change
+            // is kept for the next sprites.
+            if covered_by_scene(inherited, b.z_write, style, vm.draw_list(a).0) {
+                continue;
+            }
             format!("#sprite:{}:{}:{}:{}:{}:{}|{texture}", b.fb, b.z_write as u8, b.z_test as u8, b.alpha_test as u8, b.alpha_ref, ignore_fog as u8)
         } else {
             // Other material: SetMaterial(Texture) as is.
@@ -149,11 +164,38 @@ pub fn batches(vm: &mut Vm, camera: &crate::renderer::Camera, actors: &[ObjId], 
     out
 }
 
+/// Sprite left invisible by the game: drawn with the shared UFinalBlend's state as an earlier
+/// sprite left it (`inherited`), without ZWrite, from the opaque list (FDynamicActor::Init sets the
+/// translucent flag from STY_Translucent to STY_Alpha) and not deferred (`delayed`).
+fn covered_by_scene(inherited: bool, z_write: bool, style: u8, delayed: u8) -> bool {
+    inherited && !z_write && !(STY_TRANSLUCENT..=STY_ALPHA).contains(&style) && delayed == 0
+}
+
 /// UObject::IsA(UTexture): the object's class is Texture or derives from it.
 fn is_texture(vm: &mut Vm, path: &str) -> bool {
     let class = vm.library.as_mut().and_then(|lib| lib.resolve(path).map(|(loaded, index)| loaded.package.export_class(index).to_string()));
     match (class.and_then(|c| vm.class(&c)), vm.class("Texture")) {
         (Some(c), Some(t)) => vm.is_child_of(c, t),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_list_sprite_without_zwrite_is_covered() {
+        // Hual04c's PositionInfo48 (Style 1) after the halos' FB_Translucent state.
+        assert!(covered_by_scene(true, false, 1, 0));
+        assert!(covered_by_scene(true, false, 0, 0));
+        // Masked state left before it: the icon shows in the game.
+        assert!(!covered_by_scene(true, true, 1, 0));
+        // Its own masked, alpha, translucent or modulated state, or the translucent list.
+        assert!(!covered_by_scene(false, false, 1, 0));
+        assert!(!covered_by_scene(true, false, STY_ALPHA, 0));
+        // Deferred list (bDelayDisplay): drawn after the scene.
+        assert!(!covered_by_scene(true, false, 1, 1));
+        assert!(!covered_by_scene(true, false, 1, 2));
     }
 }

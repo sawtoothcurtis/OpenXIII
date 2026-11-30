@@ -51,7 +51,7 @@ impl App {
     /// Improved build, Android and Linux: one line in a bubble on a black screen (the menus'
     /// pictures being made on a first start), presented once.
     fn text_frame(&mut self, text: &str) {
-        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let size = self.draw_size();
         let (Some(r), Some(g), Some(library)) = (&mut self.renderer, &mut self.game, &mut self.library) else { return };
         g.vm.loading_text_frame(text, size.width.max(1), size.height.max(1));
         let saved = r.only_post_render;
@@ -155,6 +155,12 @@ impl App {
             w.set_visible(false);
         }
     }
+}
+
+/// Linux: fullscreen draws in the original's 4:3 box with Graphics: Original.
+#[cfg(target_os = "linux")]
+fn frame_box_wanted(fullscreen: bool) -> bool {
+    fullscreen && !openxiii_vm::video_settings::graphics_enhanced()
 }
 
 fn first_launch_dimensions(native: Option<(u32, u32)>, first_launch: &mut Option<(u32, u32)>, fs: bool, x: i32, y: i32) -> (i32, i32) {

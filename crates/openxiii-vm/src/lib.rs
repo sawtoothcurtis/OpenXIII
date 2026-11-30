@@ -1974,8 +1974,10 @@ impl Vm {
             Some(&slot) => slot,
             None => {
                 let name = self.ref_name(package, r);
-                let slot = self.prop_slot(obj, &name)?;
-                self.var_slot_cache.insert(key, slot);
+                let slot = match self.declared_slot(package, r, class, &name) {
+                    Some(slot) => slot,
+                    None => self.prop_slot(obj, &name)?,
+                };                self.var_slot_cache.insert(key, slot);
                 slot
             }
         };
@@ -1983,6 +1985,26 @@ impl Vm {
             self.var_slot_direct[h] = VarSlotEntry { package: package as u32, r, class: class as u32, slot: slot as u32 };
         }
         Ok(slot)
+    }
+
+    /// Slot of the property declared by the class that owns reference `r` (its outer).
+    /// UObject::execInstanceVariable binds the UProperty object itself, not its name: when a
+    /// subclass redeclares a variable with the same name, code of the declaring class keeps
+    /// reading its own slot. A subclass's properties start with a copy of its parent's, so
+    /// that slot index is the same in every subclass. None: outer not a class of `class`'s
+    /// hierarchy, or name absent (the caller falls back to the lookup by name).
+    fn declared_slot(&self, package: usize, r: i32, class: ClassId, name: &str) -> Option<usize> {
+        let p = &self.packages.get(package)?.package;
+        let outer = match ObjectRef::from(r) {
+            ObjectRef::Import(i) => p.imports.get(i)?.package,
+            ObjectRef::Export(i) => p.exports.get(i)?.package,
+            ObjectRef::None => return None,
+        };
+        let declaring = self.class_of_ref(package, outer)?;
+        if !self.classes[declaring].linked || !self.is_child_of(class, declaring) {
+            return None;
+        }
+        with_lower(name, |key| self.classes[declaring].prop_index.get(key).copied())
     }
 
     fn ref_name(&self, package: usize, r: i32) -> String {
