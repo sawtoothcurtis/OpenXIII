@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// Mark of the playable version (window title, corner of the main menu).
-pub const MARK: &str = "OpenXIII 0.1.2";
+pub const MARK: &str = "OpenXIII 0.1.3";
 
 /// Folder of OpenXIII's settings and saves.
 pub fn folder_data() -> PathBuf {
@@ -63,7 +63,7 @@ fn game_exe(exe: &Path) -> Option<PathBuf> {
 
 /// The XIII folder from a chosen folder: the game's own folder, or its System folder (named
 /// System, or holding XIII.exe or Engine.u) whose parent is the game. None: not the game.
-fn game_of_folder(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn game_of_folder(dir: &Path) -> Option<PathBuf> {
     if valid_game(dir) {
         return Some(dir.to_path_buf());
     }

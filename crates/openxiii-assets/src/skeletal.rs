@@ -389,6 +389,18 @@ impl SkeletalMesh {
         locals.iter().enumerate().map(|(i, &(q, p))| local_joint(i, q, p)).map(|j| (j.rotation, j.position)).collect()
     }
 
+    /// `local_transforms` of a pose given bone by bone as the game stores it (quaternion, position).
+    pub fn composing_locals(&self, stored: &[([f32; 4], [f32; 3])]) -> Vec<([f32; 4], [f32; 3])> {
+        stored.iter().enumerate().map(|(i, &(q, p))| local_joint(i, q, p)).map(|j| (j.rotation, j.position)).collect()
+    }
+
+    /// Points deformed by a pose given bone by bone as the game stores it (mesh space).
+    pub fn pose_stored(&self, stored: &[([f32; 4], [f32; 3])]) -> Vec<[f32; 3]> {
+        let reference: Vec<Joint> = self.bones.iter().enumerate().map(|(i, b)| local_joint(i, b.orientation, b.position)).collect();
+        let animated: Vec<Joint> = stored.iter().enumerate().map(|(i, &(q, p))| local_joint(i, q, p)).collect();
+        self.skin_joints(&reference, &animated)
+    }
+
     /// Mesh-space transforms of the bones from `local_transforms`.
     pub fn global_transforms(&self, locals: &[([f32; 4], [f32; 3])]) -> Vec<([f32; 4], [f32; 3])> {
         let joints: Vec<Joint> = locals.iter().map(|&(rotation, position)| Joint { rotation, position }).collect();

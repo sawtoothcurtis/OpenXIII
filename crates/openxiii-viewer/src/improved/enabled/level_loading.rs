@@ -269,7 +269,7 @@ impl App {
             a.held = true;
         }
         let hold = self.travel_hold.take();
-        self.warm_after_travel(hold);
+        self.warm_after_travel(hold, false);
         w.flow.prepared = true;
     }
 
@@ -290,6 +290,11 @@ impl App {
         }
         self.run_loop.old_time = counter();
         self.last = Instant::now();
+        // Enhanced graphics: the level's first frames are not presented until it has settled,
+        // the bubbles or the loading animation stay on the screen meanwhile.
+        if self.settle_level_start() {
+            self.level_settle_begin(None);
+        }
         renderer::diag(&format!("load: {} started after the recap, {} ms after the travel began", w.map, self.travel_started.elapsed().as_millis()));
         if let Some(win) = &self.window {
             win.request_redraw();
@@ -325,6 +330,14 @@ impl App {
         self.viewer.recap_wait.is_some()
     }
 
+    /// Improved build, Enhanced graphics: after a load, the level's first frames run behind the
+    /// loading picture until its start-up stops showing and hiding actors, so that the first
+    /// frame the player sees is complete (App::level_settle_step). Only what is shown changes:
+    /// the game runs the same frames. Not in network co-op, whose start both machines share.
+    fn settle_level_start(&self) -> bool {
+        openxiii_vm::video_settings::graphics_enhanced_local() && self.lockstep.is_none()
+    }
+
     fn present_loading_frames(&mut self) {
         for _ in 0..3 {
             std::thread::sleep(std::time::Duration::from_millis(40));
@@ -340,7 +353,10 @@ impl App {
         // Nor for a co-op game over the network: a player waiting for a key on a held screen
         // while the other one already plays (measured: a guest in a window stayed on "press
         // to continue" after joining, the host playing alone).
-        let network_coop = req.pending_join || req.url.has_option(openxiii_vm::coop_address::COOP_OPTION);
+        // A lockstep session's levels too: their URL no longer carries the co-op option, and a
+        // background load would let the session's first steps run in the menu's VM (measured:
+        // the host's steps 0 and 1 in MapMenu, the guest's in Toits01, apart from step 0).
+        let network_coop = req.pending_join || req.url.has_option(openxiii_vm::coop_address::COOP_OPTION) || self.lockstep.is_some();
         let to = map_stem(&req.url);
         let failed = req.url.has_option("failed");
         match self.game.as_mut() {
@@ -420,6 +436,9 @@ impl App {
         let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
         let (Some(r), Some(g), Some(library)) = (&mut self.renderer, &mut self.game, &mut self.library) else { return Err(anim) };
         let Some(format) = r.surface_format() else { return Err(anim) };
+        if !r.painting_hold_possible() {
+            return Err(anim);
+        }
         // The frame on screen: the animation's last one (its tiles still in the VM's Canvas).
         let shown = if next.is_some() { g.vm.hud.clone() } else { Vec::new() };
         let paint = g.vm.loading_paint(anim, size.width.max(1), size.height.max(1));

@@ -14,6 +14,9 @@ pub mod controls_entry;
 /// Improved build only: the new lines of the Video options page.
 #[path = "../gui/video_menu.rs"]
 pub mod video_menu;
+/// Improved build only: the Enhancements page opened by the Video page.
+#[path = "../gui/enhancements_page.rs"]
+pub mod enhancements_page;
 /// Improved build only (Graphics: Enhanced): the in-game menu's Video line.
 #[path = "../gui/pause_video.rs"]
 pub mod pause_video;

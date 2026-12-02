@@ -13,6 +13,9 @@ pub(crate) fn network_presentation_enhanced(_: crate::video_settings::SessionGra
     false
 }
 
+/// No added texts in this edition: the lockstep menus' text map keeps the game's own texts.
+pub(crate) fn add_added_text_map(_from: &str, _to: &str, _map: &mut std::collections::HashMap<String, String>) {}
+
 impl Vm {
     pub(crate) fn lan_host_tick_rate(&self, original: f32) -> f32 {
         original

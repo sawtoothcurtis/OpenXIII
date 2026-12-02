@@ -160,7 +160,7 @@ fn normalize(q: &mut Quat) {
 
 /// Pose of a track at time `t` (seconds of the track), without root
 /// tracking (last argument zero in GetFrame).
-fn sample(mv: &Move, track: usize, t: f32) -> Option<BonePose> {
+pub fn sample(mv: &Move, track: usize, t: f32) -> Option<BonePose> {
     let tr = mv.tracks.get(track)?;
     let (qs, n, ps, pn) = (tr.quat_start as usize, tr.quat_count as i32, tr.pos_start as usize, tr.pos_count as usize);
     let times = mv.times.get(qs..qs + n as usize)?;

@@ -157,6 +157,21 @@ fn parse_args() -> Result<Options, String> {
             save_root: Some(launcher::folder_data()),
         });
     }
+    // "Play level" of the original editor (XIIIEd, Editor.dll PLAYMAP): it saves the level as
+    // ..\Maps\Autoplay.unr and starts `<EXEName> Autoplay.unr HWND=<n> <GameCommandLine>` from
+    // the game's System folder. A first argument that is a map file means that command line: the
+    // game is the working folder's, the editor's own arguments are left out, the map is played.
+    let mut args = args;
+    let editor_play = args.first().is_some_and(|a| a.to_ascii_lowercase().ends_with(".unr") && !Path::new(a).is_dir());
+    if editor_play {
+        let game = std::env::current_dir().ok().and_then(|d| launcher::game_of_folder(&d)).or_else(launcher::folder_game).ok_or("no XIII game folder")?;
+        let mut kept = vec![game.to_string_lossy().into_owned(), args[0].clone()];
+        // Left out: HWND=<n> and the engine's switches (-log, -windowed…); OpenXIII's own options
+        // ("--name" and their values) are kept.
+        let editor_word = |a: &str| a.to_ascii_lowercase().starts_with("hwnd=") || (a.starts_with('-') && a[1..].starts_with(|c: char| c.is_ascii_alphabetic()));
+        kept.extend(args[1..].iter().filter(|a| !editor_word(a)).cloned());
+        args = kept;
+    }
     if args.len() < 2 {
         return Err("usage: oxiii-view <game> <map> [--screenshot output.png] [--camera x,y,z,yaw,pitch]".into());
     }
@@ -225,6 +240,10 @@ fn parse_args() -> Result<Options, String> {
             other =>return Err(format!("unknown option: {other}")),
         }
         i += 1;
+    }
+    if editor_play {
+        options.play = true;
+        options.intro = Some(false);
     }
     Ok(options)
 }
@@ -369,6 +388,12 @@ struct App {
     /// New game video (lockstep_intro_poll); the gamepad buttons down at the last look.
     lockstep_intro: Option<Box<(lockstep_play::Runner, openxiii_vm::travel::TravelRequest)>>,
     lockstep_intro_pad: u32,
+    /// Lockstep co-op, a step waiting for the other machine: the choice Escape opened (0 Wait,
+    /// 1 Quit) while it is shown (lockstep_play.rs, lockstep_gone_key).
+    lockstep_gone_choice: Option<usize>,
+    /// This machine's own settings as a session ended (lockstep_play.rs, lockstep_end), kept by
+    /// the menus' new VM after it.
+    lockstep_kept_settings: Vec<(String, String, String, String)>,
     /// Lockstep co-op: the loading picture kept after a travel until the other machine is in
     /// the level too, and the session's first step there (lockstep_hold_frame).
     lockstep_hold: Option<(renderer::PresentHold, u64)>,
@@ -415,6 +440,8 @@ struct App {
     cursor_value: (u32, u32),
     /// Size of the exclusive fullscreen left when focus was lost, restored on return.
     full_screen_suspended: Option<(u32, u32)>,
+    /// Improved build, Enhanced graphics: the level's first frames drawn behind the loading picture.
+    level_settle: Option<LevelSettle>,
     perf: (u32, f32, f32, f32, Option<Instant>),
     /// Android: touch controls (touch_controls.rs).
     #[cfg(target_os = "android")]
@@ -461,6 +488,28 @@ fn counter() -> u32 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as u32
 }
+
+/// A level's first frames run and drawn off screen while the loading picture stays
+/// (App::level_settle_step).
+struct LevelSettle {
+    /// The loading picture shown again by another thread (`hold_start`); without one (OpenGL,
+    /// the level after the recap bubbles), nothing is presented and the screen keeps the last
+    /// picture shown.
+    hold: Option<renderer::PresentHold>,
+    /// Frames run, and frames in a row without an actor entering or leaving the display list.
+    frames: u32,
+    quiet: u32,
+    /// Display list changes counted so far (DisplayList::changes).
+    changes: u64,
+    started: Instant,
+}
+
+/// The level settles after at least this many frames, the last LEVEL_SETTLE_QUIET of them
+/// without a change; never more than LEVEL_SETTLE_MOST frames or LEVEL_SETTLE_LONGEST.
+const LEVEL_SETTLE_FRAMES: u32 = 3;
+const LEVEL_SETTLE_QUIET: u32 = 8;
+const LEVEL_SETTLE_MOST: u32 = 60;
+const LEVEL_SETTLE_LONGEST: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// GSecondsPerCycle of the counter above.
 const SECONDS_BY_CYCLE: f64 = 1e-9;
@@ -716,6 +765,14 @@ fn follow_wanted_size(window: &Window) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn surface_again_asked() -> bool {
+    static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static AT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let at = *AT.get_or_init(|| None::<String>.and_then(|v| v.trim().parse().ok()));
+    at.is_some_and(|n| FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == n)
+}
+
 /// Linux: the size the swap chain must have. In fullscreen the window covers the monitor; the
 /// window's own size can lag behind (no resize event yet after the fullscreen request), and a
 /// swap chain at the earlier window size was refused by the driver (NVIDIA: "outdated") at every
@@ -836,6 +893,7 @@ fn draw_viewport_frame(
     let (_, location, rotation) = f.view?;
     let camera = Camera { position: location, yaw: degrees(rotation[1]), pitch: degrees(rotation[0]), roll: degrees(rotation[2]) };
     r.fov = Some(f.fov);
+    r.world_widen = g.vm.player_world_widen(f.player);
     r.lens = f.lens;
     // Local split screen: the weapon keeps the height it has in the whole window (old co-op mod).
     // Side by side (split_layout.rs: a view narrower than the window, as high as it), the weapon
@@ -1374,6 +1432,17 @@ impl ApplicationHandler for App {
                     if pressed && code == KeyCode::Escape && self.lockstep_meet_cancel() {
                         return;
                     }
+                    // A session step waiting for the other machine: Escape's Wait / Quit choice.
+                    let vk = match code {
+                        KeyCode::Escape => Some(0x1B),
+                        KeyCode::Enter | KeyCode::NumpadEnter => Some(0x0D),
+                        KeyCode::ArrowUp => Some(0x26),
+                        KeyCode::ArrowDown => Some(0x28),
+                        _ => None,
+                    };
+                    if vk.is_some_and(|vk| self.lockstep_gone_key(vk, pressed)) {
+                        return;
+                    }
                     if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
                         self.alt_down = pressed;
                     }
@@ -1731,7 +1800,23 @@ impl ApplicationHandler for App {
                     if let Some(g) = self.game.as_mut().filter(|_| self.lockstep.is_some()) {
                         g.vm.lockstep_draw_begin();
                     }
+                    let settling = self.level_settle.as_ref().map(|s| s.hold.is_some());
+                    if let (Some(held), Some(r)) = (settling, self.renderer.as_mut()) {
+                        // Off screen: behind the held picture, or not presented at all.
+                        if held {
+                            r.warming = true;
+                        } else {
+                            r.draw_hidden = true;
+                        }
+                    }
                     self.draw_frame(dt);
+                    if settling.is_some() {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.warming = false;
+                            r.draw_hidden = false;
+                        }
+                        self.level_settle_step();
+                    }
                     if let Some(g) = self.game.as_mut() {
                         g.vm.lockstep_draw_end();
                     }
@@ -1838,7 +1923,7 @@ impl ApplicationHandler for App {
             // IK_MouseX = dx and IK_MouseY = −dy.
             // Improved build: behind the recap bubbles the level does not run yet, the mouse
             // does not turn its view.
-        if self.waiting_for_recap() { return; }
+        if self.waiting_for_recap() || self.level_settle.is_some() { return; }
             if let Some(g) = &mut self.game {
                 let (dx, dy) = (delta.0 as i32, delta.1 as i32);
                 g.vm.win_input.active = true;
@@ -1870,16 +1955,24 @@ impl App {
         }
         // A loading picture still kept for the other machine: the new travel shows its own.
         self.lockstep_reveal();
+        // A level still settling behind the loading picture: the new travel shows its own.
+        if let Some(s) = self.level_settle.take() {
+            self.level_settle_end(s);
+        }
         self.travel(req);
         let hold = self.travel_hold.take();
-        self.warm_after_travel(hold);
+        self.warm_after_travel(hold, true);
     }
 
     /// After a travel (its map built while `hold` shows the loading picture again): the level
-    /// warmed up off screen, the graphics card idle, then the hold ends. Also the end of a map
-    /// load behind the recap bubbles (recap_step).
-    fn warm_after_travel(&mut self, hold: Option<renderer::PresentHold>) {
+    /// warmed up off screen, the graphics card idle, then the hold ends (with `settle_allowed`,
+    /// possibly only after the level's first frames, `level_settle_step`). Also the end of a map
+    /// load behind the recap bubbles (recap_step), whose level only runs after the bubbles.
+    fn warm_after_travel(&mut self, hold: Option<renderer::PresentHold>, settle_allowed: bool) {
         let hold_used = hold.is_some();
+        // Improved build, Enhanced graphics: the loading picture also stays over the level's
+        // first frames while its start-up still shows or hides actors.
+        let settle = settle_allowed && self.settle_level_start();
         // Behind the loading picture, the new level drawn a few times off screen: its textures,
         // pipelines and targets are made before the first frame the player sees.
         if hold.is_some() {
@@ -1907,7 +2000,8 @@ impl App {
             if let Some(r) = self.renderer.as_mut() {
                 r.warming = false;
             }
-            renderer::diag(&format!("load: level warmed up behind the loading picture in {} ms (first logic step {first_step} ms)", started.elapsed().as_millis()));
+            let level_time = self.game.as_ref().map_or(0.0, |g| g.vm.level_time);
+            renderer::diag(&format!("load: level warmed up behind the loading picture in {} ms (first logic step {first_step} ms, level time {level_time:.3} s)", started.elapsed().as_millis()));
         }
         if let (Some(hold), Some(r)) = (hold, self.renderer.as_mut()) {
             // The graphics card finishes the warm-up's uploads and drawings while the loading
@@ -1923,6 +2017,7 @@ impl App {
                     self.lockstep_hold = Some((hold, first));
                     self.lockstep_hold_warm = 0;
                 }
+                None if settle => self.level_settle_begin(Some(hold)),
                 None => {
                     if let Some(a) = r.hold_stop(hold) {
                         self.loading_anim = Some(a);
@@ -1931,11 +2026,18 @@ impl App {
             }
         }
         // Without the held loading picture (faithful build), the level's first frame is its
-        // warm-up frame (the original's precache frame after LoadMap): the play starts with the
-        // frame after it.
+        // warm-up frame (the original's precache frame after LoadMap): the play starts with
+        // the frame after it.
         if hold_used {
-            openxiii_package::events::first_normal_frame();
+            if self.level_settle.is_none() {
+                self.level_shown();
+            }
+        } else if settle {
+            // No held picture (OpenGL): the level's first frames are not presented, the
+            // loading screen stays shown.
+            self.level_settle_begin(None);
         } else {
+            self.note_first_frames();
             PLAY_AFTER_NEXT_FRAME.store(2, std::sync::atomic::Ordering::Relaxed);
             // The original does not present its precache frame: the loading screen stays up.
             if let Some(r) = self.renderer.as_mut() {
@@ -1943,6 +2045,67 @@ impl App {
             }
         }
         self.last = Instant::now();
+    }
+
+    fn level_shown(&mut self) {
+        self.note_first_frames();
+        openxiii_package::events::first_normal_frame();
+    }
+
+    fn note_first_frames(&mut self) {
+    }
+
+    /// The level's first frames drawn off screen from the next one on (`level_settle_step`).
+    pub(crate) fn level_settle_begin(&mut self, hold: Option<renderer::PresentHold>) {
+        let changes = self.game.as_ref().map_or(0, |g| g.vm.display.changes);
+        self.level_settle = Some(LevelSettle { hold, frames: 0, quiet: 0, changes, started: Instant::now() });
+    }
+
+    /// After a frame drawn off screen behind the loading picture (`level_settle`): the level has
+    /// settled once it has run a few frames and then several more without an actor entering or
+    /// leaving the display list (a script showing what it hid at the start, such as Brighton
+    /// Beach 3's TriggerPetitCachottier, revealed by its cinematic on the fifth frame) and no
+    /// player still falling (a co-op player placed above the floor); the picture then gives way
+    /// to the level. Never longer than LEVEL_SETTLE_MOST frames or
+    /// LEVEL_SETTLE_LONGEST after the first one.
+    fn level_settle_step(&mut self) {
+        let Some(mut s) = self.level_settle.take() else { return };
+        s.frames += 1;
+        // Counted from the end of the first frame (after the recap bubbles, its logic step can
+        // take a second by itself).
+        if s.frames == 1 {
+            s.started = Instant::now();
+        }
+        let changes = self.game.as_ref().map_or(s.changes, |g| g.vm.display.changes);
+        if changes != s.changes {
+            s.changes = changes;
+            s.quiet = 0;
+        } else {
+            s.quiet += 1;
+        }
+        let falls = self.game.as_ref().is_some_and(|g| g.vm.a_player_falls());
+        let settled = s.frames >= LEVEL_SETTLE_FRAMES && s.quiet >= LEVEL_SETTLE_QUIET && !falls;
+        if !settled && s.frames < LEVEL_SETTLE_MOST && s.started.elapsed() < LEVEL_SETTLE_LONGEST {
+            self.level_settle = Some(s);
+            return;
+        }
+        self.level_settle_end(s);
+    }
+
+    /// The level's settling ends (settled, or a new travel begins): the loading picture goes.
+    fn level_settle_end(&mut self, s: LevelSettle) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.end_hidden_frames();
+            if let Some(hold) = s.hold {
+                // The settling frames' work done while the picture still turns.
+                r.wait_idle_sharing(std::time::Duration::from_millis(500));
+                if let Some(a) = r.hold_stop(hold) {
+                    self.loading_anim = Some(a);
+                }
+            }
+        }
+        renderer::diag(&format!("load: level settled behind the loading picture in {} frames, {} ms", s.frames, s.started.elapsed().as_millis()));
+        self.level_shown();
     }
 
     /// The sound banks of the Select level equipment still to give (improved build with mods).
@@ -2057,7 +2220,7 @@ impl App {
                     Some(w) => {
                         follow_wanted_size(w);
                         // Still refused after a reconfiguration at the right size: a new surface.
-                        if r.outdated_frames() >= 8 {
+                        if r.outdated_frames() >= 8 || surface_again_asked() {
                             r.recover_surface(w.clone());
                         }
                         surface_size(w, r.outdated_frames())
@@ -2070,6 +2233,7 @@ impl App {
                 winit::dpi::PhysicalSize::new(w, h)
             };
             r.fov = g.fov();
+            r.world_widen = g.world_widen();
             r.only_post_render = g.vm.only_post_render;
             r.gamma = crate::gamma::applies(g.vm.fullscreen, g.vm.engine.client.session_graphics).then_some(g.vm.client_color);
             // FCameraSceneNode::Render: PreRender, scene (visibility), HUD.
@@ -2550,6 +2714,13 @@ impl App {
         // device (its own saves, a later Retry).
         if let (Some(d), Some(old)) = (g.vm.engine.save.as_mut(), kept_save.as_ref()) {
             d.take_profile_of(old);
+        }
+        // After a session: the settings this machine's player kept or changed during it, written
+        // to this machine's files and profile (the session's were written nowhere).
+        if restore {
+            let kept = std::mem::take(&mut self.lockstep_kept_settings);
+            let n = g.vm.lockstep_keep_own_settings(&kept);
+            eprintln!("lockstep: {n} of this machine's {} own settings kept after the session", kept.len());
         }
         if let Some(w) = kept_win {
             g.vm.win_input = w;
@@ -3671,6 +3842,8 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
         lockstep_meeting: None,
         lockstep_intro: None,
         lockstep_intro_pad: 0,
+        lockstep_gone_choice: None,
+        lockstep_kept_settings: Vec::new(),
         lockstep_hold: None,
         lockstep_hold_warm: 0,
         lockstep_sign_now: Vec::new(),
@@ -3693,6 +3866,7 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
         capture_view: None,
         cursor_value: (0, 0),
         full_screen_suspended: None,
+        level_settle: None,
         perf: (0, 0.0, 0.0, 0.0, None),
         #[cfg(target_os = "android")]
         touch_controls: Default::default(),
@@ -3791,10 +3965,25 @@ async fn capture_shot(
         let target = r.offscreen_target();
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         r.clear_target(&view);
-        for slot in g.active_viewports() {
+        let shown: Option<u8> = None;
+        for slot in g.active_viewports().into_iter().filter(|&s| shown.is_none_or(|v| v == s)) {
             #[allow(unused_mut)]
             let mut extra = Vec::new();
-            draw_viewport_view(r, g, library, Some(&chars), slot, (w, h), 1, &view, &extra);
+            let kept: Option<(openxiii_vm::client::ViewportFrame, openxiii_vm::client::ViewOutput)> = None;
+            match kept {
+                Some((f, output)) => {
+                    // The view's camera and output put back while it is drawn (as the window
+                    // presents a kept lockstep view).
+                    let output = g.vm.swap_view_output(output);
+                    let view_before = g.swap_view(f.view);
+                    let _ = draw_viewport_frame(r, g, library, Some(&chars), &f, slot, 1, &view, &extra);
+                    g.swap_view(view_before);
+                    g.vm.swap_view_output(output);
+                }
+                None => {
+                    draw_viewport_view(r, g, library, Some(&chars), slot, (w, h), 1, &view, &extra);
+                }
+            }
         }
         return match path {
             Some(path) => r.save_png(&target, path).await,
@@ -3841,6 +4030,7 @@ async fn capture_shot(
         let projectors = g.projector_draws(&camera, model.as_deref(), g.fov().unwrap_or(85.0));
         r.set_bsp_projectors(&projectors, library);
         r.fov = g.fov();
+        r.world_widen = g.world_widen();
         r.only_post_render = g.vm.only_post_render;
         r.gamma = crate::gamma::applies(g.vm.fullscreen, g.vm.engine.client.session_graphics).then_some(g.vm.client_color);
         let (mut quads, targets) = g.hud(w, h);
@@ -3865,6 +4055,7 @@ async fn capture_shot(
     }
     if options.fov.is_some() {
         r.fov = options.fov;
+        r.world_widen = None;
     }
     // Capture during a video: the player's screen.
     if video_show.is_some() || game.as_deref().is_some_and(|g| g.vm.engine.video.draw_skipped) {

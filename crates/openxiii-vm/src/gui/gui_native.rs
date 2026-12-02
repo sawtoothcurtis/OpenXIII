@@ -35,6 +35,16 @@ impl Vm {
         }
     }
 
+    /// The window's size (as `viewport_size_x_y`): in local split screen the viewport is the
+    /// player's view drawn last, not the screen the display settings are about.
+    pub(crate) fn window_size_x_y(&self) -> (i32, i32) {
+        if self.local_split() && self.engine.client.window_open {
+            self.client_size
+        } else {
+            self.viewport_size_x_y()
+        }
+    }
+
     /// Natives of GUI.dll; `None` if `name` is not one of them.
     pub(crate) fn gui_native(&mut self, name: &str, this: ObjId, args: &mut [Value], supplied: &[bool]) -> Option<Value> {
         Some(match name {

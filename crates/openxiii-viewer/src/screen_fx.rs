@@ -13,6 +13,10 @@ pub const SIDE: u32 = 512;
 /// A8R8G8B8, D3DUSAGE_RENDERTARGET).
 pub const SMALL: u32 = 128;
 
+/// Xbox version's halo textures (default.xbe 0x1C4BB8, 0x1C4BE6): 512 × 512 and 256 × 256.
+pub const XBOX_BIG: u32 = 512;
+pub const XBOX_SMALL: u32 = 256;
+
 const SHADER: &str = r#"
 struct VsIn {
     @location(0) pos: vec2<f32>,
@@ -67,6 +71,43 @@ struct Mode { mode: u32, pad0: u32, pad1: u32, pad2: u32 };
         // SELECTARG1 (vertex) in colour and in alpha.
         return i.color;
     }
+    if (m.mode == 6u) {
+        // Xbox halo, first layer: the scene's texels under this 256 × 256 pixel averaged (bilinear
+        // samples at texel corners, one at 512 × 512 as on the Xbox), then DOTPRODUCT3 (texture, vertex).
+        let dims = vec2<f32>(textureDimensions(scene));
+        let k = max(1, i32(round(dims.x / 512.0)));
+        let cell = floor(i.pos.xy);
+        var sum = vec3<f32>(0.0);
+        for (var y = 0; y < k; y++) {
+            for (var x = 0; x < k; x++) {
+                let at = (cell + (vec2<f32>(f32(x), f32(y)) + 0.5) / f32(k)) / 256.0;
+                sum += textureSampleLevel(scene, samp, at, 0.0).rgb;
+            }
+        }
+        let t = sum / f32(k * k);
+        let d = clamp(4.0 * dot(t - vec3<f32>(0.5), i.color.rgb - vec3<f32>(0.5)), 0.0, 1.0);
+        return vec4<f32>(d);
+    }
+    if (m.mode == 7u || m.mode == 8u) {
+        // Xbox halo blur (4-tap combiner): texel for texel, taps at ±1 and ±3 along
+        // one axis, clamped to the source, weights 85 / 255 and 43 / 255, two saturated sums added.
+        let dims = vec2<i32>(textureDimensions(scene));
+        let at = vec2<i32>(floor(i.pos.xy));
+        var step = vec2<i32>(1, 0);
+        if (m.mode == 7u) {
+            step = vec2<i32>(0, 1);
+        }
+        let hi = dims - vec2<i32>(1);
+        let p1 = textureLoad(scene, clamp(at + step, vec2<i32>(0), hi), 0);
+        let p3 = textureLoad(scene, clamp(at + 3 * step, vec2<i32>(0), hi), 0);
+        let m1 = textureLoad(scene, clamp(at - step, vec2<i32>(0), hi), 0);
+        let m3 = textureLoad(scene, clamp(at - 3 * step, vec2<i32>(0), hi), 0);
+        let w1 = 85.0 / 255.0;
+        let w3 = 43.0 / 255.0;
+        let r0 = clamp(p1 * w1 + p3 * w3, vec4<f32>(0.0), vec4<f32>(1.0));
+        let r1 = clamp(m1 * w1 + m3 * w3, vec4<f32>(0.0), vec4<f32>(1.0));
+        return clamp(r0 + r1, vec4<f32>(0.0), vec4<f32>(1.0));
+    }
     return t0 * i.color;
 }
 "#;
@@ -80,6 +121,9 @@ pub struct ScreenFxRenderer {
     pub depth: wgpu::TextureView,
     /// Small flash texture (+0x1498, surface +0x14A4).
     small: wgpu::TextureView,
+    /// Xbox halo textures (`XBOX_SMALL`, `XBOX_BIG`).
+    xbox_small: wgpu::TextureView,
+    xbox_big: wgpu::TextureView,
     /// Stage 0 without a texture (SetTexture NULL): never read by the stages that use it.
     empty: wgpu::TextureView,
     layout: wgpu::BindGroupLayout,
@@ -90,18 +134,18 @@ pub struct ScreenFxRenderer {
     format: wgpu::TextureFormat,
     /// Side of the scene texture and of its depth.
     pub side: u32,
-    /// Bind groups made once: [shader mode][texture: scene, small, none] (the mode uniform of each is
+    /// Bind groups made once: [shader mode][texture: scene, small, none, Xbox small, Xbox big] (the mode uniform of each is
     /// constant), so that no GPU object is created while playing, as the original reuses its
     /// device states.
-    groups: Vec<[wgpu::BindGroup; 3]>,
+    groups: Vec<[wgpu::BindGroup; 5]>,
     /// Vertex and index rings written with `queue.write_buffer` (D3DLOCK_DISCARD-like reuse):
     /// (buffer, capacity in bytes, next write offset).
     vertex_ring: (wgpu::Buffer, u64, u64),
     index_ring: (wgpu::Buffer, u64, u64),
 }
 
-/// Shader modes of the effect shader (0..=5).
-const MODES: u32 = 6;
+/// Shader modes of the effect shader (0..=8).
+const MODES: u32 = 9;
 /// Ring capacities: far above what one frame's passes use (a full-screen quad is 112 bytes, the
 /// water mesh a few thousand vertices).
 const VERTEX_RING: u64 = 1 << 20;
@@ -198,6 +242,8 @@ impl ScreenFxRenderer {
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
         let small = target("small flash texture", SMALL);
+        let xbox_small = target("Xbox halo 256", XBOX_SMALL);
+        let xbox_big = target("Xbox halo 512", XBOX_BIG);
         let empty = target("without a texture", 1);
         let depth = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -245,14 +291,14 @@ impl ScreenFxRenderer {
             ..Default::default()
         });
         use wgpu::util::DeviceExt;
-        let groups: Vec<[wgpu::BindGroup; 3]> = (0..MODES)
+        let groups: Vec<[wgpu::BindGroup; 5]> = (0..MODES)
             .map(|m| {
                 let mode = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("effect"),
                     contents: bytemuck::cast_slice(&[m, 0, 0, 0]),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
-                [&view, &small, &empty].map(|tex| {
+                [&view, &small, &empty, &xbox_small, &xbox_big].map(|tex| {
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("effect"),
                         layout: &layout,
@@ -274,6 +320,8 @@ impl ScreenFxRenderer {
             view,
             depth,
             small,
+            xbox_small,
+            xbox_big,
             empty,
             layout,
             pipeline_layout,
@@ -376,6 +424,8 @@ impl ScreenFxRenderer {
                 FxTarget::Scene => (&self.view, (self.side, self.side)),
                 FxTarget::Small => (&self.small, (SMALL, SMALL)),
                 FxTarget::Back => (target, (width, height)),
+                FxTarget::XboxSmall => (&self.xbox_small, (XBOX_SMALL, XBOX_SMALL)),
+                FxTarget::XboxBig => (&self.xbox_big, (XBOX_BIG, XBOX_BIG)),
             };
             let write_alpha = current != FxTarget::Back;
             let (verts, indices, key, tex) = match p {
@@ -424,8 +474,21 @@ impl ScreenFxRenderer {
                         FxTex::None => 2usize,
                         FxTex::Scene => 0,
                         FxTex::Small => 1,
+                        FxTex::XboxSmall => 3,
+                        FxTex::XboxBig => 4,
                     };
                     (verts.to_vec(), None, (mode, blend, false, write_alpha), tex)
+                }
+                FxPass::XboxShrink { color } => {
+                    let v = |x: f32, y: f32| FxVertex { pos: [x, y], color: *color, ..Default::default() };
+                    (vec![v(-1.0, 1.0), v(1.0, 1.0), v(-1.0, -1.0), v(1.0, -1.0)], None, (6, 0, false, write_alpha), 0)
+                }
+                FxPass::XboxBlur { src, vertical } => {
+                    // The target's top-left 256 × 256 pixels.
+                    let (x2, y2) = (-1.0 + 2.0 * XBOX_SMALL as f32 / size.0 as f32, 1.0 - 2.0 * XBOX_SMALL as f32 / size.1 as f32);
+                    let v = |x: f32, y: f32| FxVertex { pos: [x, y], ..Default::default() };
+                    let tex = if *src == FxTex::XboxBig { 4 } else { 3 };
+                    (vec![v(-1.0, 1.0), v(x2, 1.0), v(-1.0, y2), v(x2, y2)], None, (if *vertical { 7 } else { 8 }, 0, false, write_alpha), tex)
                 }
             };
             let view = view.clone();

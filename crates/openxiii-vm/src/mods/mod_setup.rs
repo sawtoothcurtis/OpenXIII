@@ -127,7 +127,25 @@ pub fn start_mods(args: &[String], game: Option<&std::path::Path>, out: &mut dyn
     crate::mod_maps::set_mod_map_files(extra.clone());
     openxiii_package::library::set_extra_files(extra);
     crate::mod_sounds::set_mod_loads(found.mods.iter().flat_map(|m| m.loads.clone()).collect());
-    let sounds: Vec<openxiii_mods::own_sounds::OwnSound> = found.mods.iter().flat_map(|m| m.sounds.clone()).collect();
+    let mut sounds: Vec<openxiii_mods::own_sounds::OwnSound> = found.mods.iter().flat_map(|m| m.sounds.clone()).collect();
+    // A WAV or OGG file in a mod's sounds folder is an own sound too, named after the file
+    // ("sounds/waves.wav" is "Mod.waves"), so that a level made in the editor can name it
+    // without a [sounds] table (the kit's OXSound and PlaySound step).
+    for m in &found.mods {
+        let Ok(dir) = std::fs::read_dir(m.folder.join("sounds")) else { continue };
+        let mut files: Vec<std::path::PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("ogg"))).collect();
+        files.sort();
+        for file in files {
+            let Some(name) = file.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+            // A file the mod's [sounds] table already uses keeps only that name.
+            let same_file = |s: &openxiii_mods::own_sounds::OwnSound| s.file == file || std::fs::canonicalize(&s.file).ok().is_some_and(|a| std::fs::canonicalize(&file).ok() == Some(a));
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || sounds.iter().any(|s| s.name.eq_ignore_ascii_case(&name) || same_file(s)) {
+                continue;
+            }
+            let source = openxiii_mods::placement::Source { mod_name: m.folder_name.clone(), file: file.clone(), line: 0 };
+            sounds.push(openxiii_mods::own_sounds::OwnSound { name, file, replace: None, source });
+        }
+    }
     objects.extend(sounds.iter().map(|s| (format!("{}{}", openxiii_mods::own_models::PREFIX, s.name), "Sound")));
     for line in crate::mod_own_sounds::set_mod_own_sounds(sounds) {
         say(line);

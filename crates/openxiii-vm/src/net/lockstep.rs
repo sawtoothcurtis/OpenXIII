@@ -20,6 +20,9 @@
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::pad::PadState;
@@ -96,6 +99,12 @@ pub const DELAY_FROM_JITTER: bool = true;
 /// Input delay (steps, before the bounds) asked for by the round trips `sorted` (seconds, in
 /// increasing order, not empty): from the jitter (`DELAY_FROM_JITTER`) or by the former rule.
 fn adaptive_delay_wish(sorted: &[f64], from_jitter: bool) -> u64 {
+    delay_wish(sorted, from_jitter, false)
+}
+
+/// [`adaptive_delay_wish`], `waited`: a step of this session waited for the other machine's
+/// command in the last [`WAIT_MEMORY`] seconds (the margin step is kept even on a clean link).
+fn delay_wish(sorted: &[f64], from_jitter: bool, waited: bool) -> u64 {
     let step = f64::from(STEP);
     if from_jitter {
         // A Wi-Fi link: a short shortest round trip, and a few slower ones every second.
@@ -105,16 +114,50 @@ fn adaptive_delay_wish(sorted: &[f64], from_jitter: bool) -> u64 {
         // delay: those wait.
         let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
         let one_way = sorted[0] / 2.0 + (p95 - sorted[0]);
-        // A few milliseconds of margin, in steps, plus one step for the sending rhythm (commands
-        // leave once a step): 2 or 3 steps on a clean local link (the round trips include the
-        // frame each machine waits before reading its datagrams).
-        ((one_way + 0.004) / step).ceil() as u64 + 1
+        // A few milliseconds of margin, in steps, plus margin steps (`delay_margin`): the two
+        // machines' steps are not run at the same instant (the clock sync leaves up to half a
+        // step) and a step only looks for the other command at the start of a frame, so a
+        // command a little later than usual would wait. A clean link (the round trips within
+        // CLEAN_JITTER of each other, counted from the datagrams' arrival) has room for that
+        // in the step the command is taken in: 1 step on a local network, as long as no step
+        // waited lately (a machine whose frames are uneven sends its commands unevenly, which
+        // the round trips do not see).
+        ((one_way + 0.004) / step).ceil() as u64 + delay_margin(p95 - sorted[0], waited)
     } else {
         // The former rule: half the 75th percentile of the round trips.
         let p75 = sorted[sorted.len() * 3 / 4];
         ((p75 / 2.0 + 0.004) / step).ceil() as u64 + 1
     }
 }
+
+/// A link whose 95th percentile round trip is at most this much over the shortest (seconds) is
+/// clean: no step of margin in the input delay (`adaptive_delay_wish`).
+pub const CLEAN_JITTER: f64 = 0.004;
+
+/// How many steps the input delay may stay above the round trips' wish without shrinking
+/// (`rtt_sample_at`): none, it shrinks once a shorter wish has lasted (a one-step band kept a
+/// clean local link at 2 steps when it asks for 1).
+fn shrink_band() -> u64 {
+    0
+}
+
+/// The steps added to the input delay the round trips ask for, from their spread `jitter`
+/// (seconds) and whether a step waited lately (see `delay_wish`). A link that varies (Wi-Fi)
+/// keeps two steps: the round trips used to count the frame each machine waited before reading
+/// its datagrams, and that extra step held the commands over the link's slower trips and holes;
+/// measured on a simulated Wi-Fi link, one step less waits about a quarter longer (the holes
+/// last a step more each), two steps wait as before.
+fn delay_margin(jitter: f64, waited: bool) -> u64 {
+    if jitter > CLEAN_JITTER {
+        2
+    } else {
+        u64::from(waited)
+    }
+}
+
+/// Seconds a step's wait for the other machine keeps the margin step of the input delay on a
+/// clean link (about the round trips' window).
+pub const WAIT_MEMORY: f64 = RTT_WINDOW as f64 / STEP_HZ as f64;
 
 /// Settings and save files belonging to one game, including while its VM changes maps.
 #[derive(Clone, Debug, Default)]
@@ -130,6 +173,9 @@ pub struct SessionContext {
     /// The host mirrors session saves to its active profile. Guests keep a separate copy.
     pub host: bool,
     pub files: crate::session_disk::SessionFiles,
+    /// This machine's own text language (a localization extension), for its menus: the session's
+    /// texts are the host's, but each machine draws its menus in its own (`lockstep_menu_text`).
+    pub local_text_language: Option<String>,
 }
 
 /// This machine's local date and time now, as [`SessionContext::clock`] counts it (the host's at the meeting).
@@ -167,6 +213,35 @@ pub fn machine_local_section(section: &str) -> bool {
     ["openxiii.video", "windrv.windowsclient", "windowpositions", "firstrun"].contains(&s.as_str())
         || s.ends_with("renderdevice")
         || s.ends_with("audiosubsystem")
+}
+
+/// The menus' texts in language `from` (a localization extension) mapped to language `to`: every
+/// key of the menus' package (XIDInterf) and OpenXIII's added texts whose two values differ.
+pub(crate) fn menu_text_map(c: &mut crate::config::ConfigCache, from: &str, to: &str) -> std::collections::HashMap<String, String> {
+    const PACKAGE: &str = "XIDInterf";
+    let mut map = std::collections::HashMap::new();
+    let file = openxiii_package::child_any_case(c.dir(), &format!("{PACKAGE}.{from}"));
+    let text = std::fs::read(&file).map(|b| crate::config::decode_file_text(&b)).unwrap_or_default();
+    let mut section = String::new();
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.to_string();
+        } else if let Some((k, _)) = line.split_once('=').filter(|_| !section.is_empty() && !line.starts_with(';')) {
+            keys.push((section.clone(), k.trim().to_string()));
+        }
+    }
+    for (s, k) in keys {
+        let a = c.localize_text(&s, &k, PACKAGE, from, true).0;
+        let b = c.localize_text(&s, &k, PACKAGE, to, true).0;
+        if !a.is_empty() && !b.is_empty() && a != b {
+            map.entry(a).or_insert(b);
+        }
+    }
+    // OpenXIII's added texts too (the faithful build has none).
+    crate::improved::network::add_added_text_map(from, to, &mut map);
+    map
 }
 
 /// Whether the viewer handles network co-op travel through a lockstep session.
@@ -449,6 +524,14 @@ pub struct SimSide {
     /// The player who last pressed Escape (the in-game menu's key): the one whose "Main menu"
     /// ends the session for both, the other machine says that player left.
     pub last_menu_player: Option<usize>,
+    /// The player whose controller last asked for a travel (its menu's Main menu or Retry, a
+    /// console OPEN / START / DISCONNECT): who ended the session when it goes back to the menus,
+    /// whatever key or button they used (the failure menu needs no Escape).
+    /// (player, step of the request).
+    pub travel_player: Option<(usize, u64)>,
+    /// The menus' texts in the session's language mapped to this machine's own (built the first
+    /// time this machine draws with another language than the session's).
+    menu_texts: Option<std::collections::HashMap<String, String>>,
     /// Commands of the step being simulated, by player (taken by that player's UpdateInput).
     pub cmds: Vec<Option<PlayerCmd>>,
     /// Screen size of each player (width, height), in player order.
@@ -578,6 +661,8 @@ pub struct Profile {
     pub pad: crate::gamepad_config::PlayerPad,
     /// Their machine's Graphics setting (Enhanced: true), when sent: the host's is the session's.
     pub enhanced: Option<bool>,
+    /// Their machine's Enhancements (enhancements::Enhancements::pack), when sent.
+    pub enhancements: Option<u64>,
     /// Their name in the co-op chat (the Co-op page's), when they have one.
     pub name: Option<String>,
 }
@@ -606,7 +691,7 @@ impl Profile {
                 sections[i].1.push((k.trim().to_string(), v.trim().to_string()));
             }
         }
-        Profile { bindings: crate::input::Bindings::parse(user_ini), sections, pad: crate::gamepad_config::GamepadConfig::parse(gamepad).players[0], enhanced: None, name: None }
+        Profile { bindings: crate::input::Bindings::parse(user_ini), sections, pad: crate::gamepad_config::GamepadConfig::parse(gamepad).players[0], enhanced: None, enhancements: None, name: None }
     }
 }
 
@@ -652,12 +737,149 @@ impl Vm {
         self.engine.client.lockstep_sizes = None;
     }
 
+    /// Lockstep co-op, the view of this machine's own player being made: a menu text in the
+    /// session's language (the host's) given in this machine's own language, when the two differ.
+    /// Only the menus' texts (the XIDInterf package's and OpenXIII's added texts): the subtitles,
+    /// dialogues and voices stay the host's (they set the scenes' pace). None: drawn as it is.
+    /// Only the letters drawn use it (canvas.rs, draw_string): the game stays the same on both
+    /// machines.
+    pub(crate) fn lockstep_menu_text(&mut self, shown: &str) -> Option<String> {
+        let rank = self.lockstep.as_ref()?.local_rank?;
+        let own = self.coop.players.get(rank).copied()?;
+        let viewer = self.current_viewport.and_then(|v| self.propr(v, "Actor").as_object());
+        if viewer != Some(own) {
+            return None;
+        }
+        let local = self.session.local_text_language.clone()?;
+        let session = self.config.as_ref()?.language.clone();
+        if local.eq_ignore_ascii_case(&session) {
+            return None;
+        }
+        if self.lockstep.as_ref()?.menu_texts.is_none() {
+            let map = self.config.as_mut().map(|c| menu_text_map(c, &session, &local)).unwrap_or_default();
+            if let Some(l) = self.lockstep.as_mut() {
+                l.menu_texts = Some(map);
+            }
+        }
+        self.lockstep.as_ref()?.menu_texts.as_ref()?.get(shown).cloned()
+    }
+
+    /// A travel asked for by the controller `pc` (ClientTravel, a console OPEN / START /
+    /// DISCONNECT): in a lockstep session, that player is noted (`SimSide::travel_player`).
+    pub(crate) fn lockstep_note_travel_player(&mut self, pc: ObjId) {
+        let Some(rank) = self.coop.players.iter().position(|&p| p == pc) else { return };
+        if let Some(l) = self.lockstep.as_mut() {
+            l.travel_player = Some((rank, l.step));
+        }
+    }
+
+    /// The player who ended a session that goes back to the menus: the one whose controller asked
+    /// for the travel in the last seconds, else the last one who opened their in-game menu.
+    pub fn lockstep_leaving_player(&self) -> Option<usize> {
+        let l = self.lockstep.as_ref()?;
+        let recent = l.travel_player.filter(|&(_, at)| l.step.saturating_sub(at) <= u64::from(STEP_HZ) * 2).map(|(rank, _)| rank);
+        recent.or(l.last_menu_player)
+    }
+
+    /// At a session's end: this machine's own settings as the session leaves them, to keep after
+    /// it (the session's settings files are written nowhere). (file, section, key, value):
+    /// - the sections that describe this machine (`machine_local_section`: its window, display,
+    ///   sound volume, video options), always this machine's in a session;
+    /// - its player's own values (their controller, PlayerInput and HUD sections of User.ini)
+    ///   that differ now from what this machine had at the session's start (a setting the player
+    ///   changed during the game, e.g. the field of view); never the other player's, never the
+    ///   session's (the host's) values.
+    pub fn lockstep_own_settings(&mut self) -> Vec<(String, String, String, String)> {
+        let mut out = Vec::new();
+        for file in ["System", "User"] {
+            let text = self.config.as_mut().map(|c| c.file_text(file)).unwrap_or_default();
+            let mut section: Option<String> = None;
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                    section = machine_local_section(name).then(|| name.to_string());
+                } else if let (Some(s), Some((k, v))) = (section.as_ref(), line.split_once('=')) {
+                    out.push((file.to_string(), s.clone(), k.trim().to_string(), v.trim().to_string()));
+                }
+            }
+        }
+        // A key written twice in a section: its last value is the one read (get_string).
+        let same = |a: &(String, String, String, String), b: &(String, String, String, String)| a.0 == b.0 && a.1.eq_ignore_ascii_case(&b.1) && a.2.eq_ignore_ascii_case(&b.2);
+        let mut i = 0;
+        while i < out.len() {
+            if out[i + 1..].iter().any(|later| same(&out[i], later)) {
+                out.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let Some(rank) = self.lockstep.as_ref().and_then(|l| l.local_rank) else { return out };
+        let Some(profile) = self.lockstep.as_ref().and_then(|l| l.profiles.get(rank).cloned().flatten()) else { return out };
+        let Some(pc) = self.coop.players.get(rank).copied().filter(|&p| self.alive(p)) else { return out };
+        let live = |vm: &Vm, o: Option<ObjId>| o.filter(|&x| vm.alive(x));
+        let input = live(self, self.prop(pc, "PlayerInput").as_object());
+        let hud = live(self, self.prop(pc, "myHUD").as_object());
+        for (section, pairs) in &profile.sections {
+            let target = match section.to_ascii_lowercase().as_str() {
+                "engine.playerinput" => input,
+                "engine.hud" => hud,
+                _ => Some(pc),
+            };
+            let Some(obj) = target else { continue };
+            let Some(class) = self.objects.get(obj).and_then(|o| o.as_ref()).map(|o| o.class) else { continue };
+            for (key, start) in pairs {
+                let Some(&i) = self.classes[class].prop_index.get(&key.to_ascii_lowercase()) else { continue };
+                let p = self.classes[class].props[i].clone();
+                if p.flags & crate::config::CPF_CONFIG == 0 || p.dim != 1 || matches!(p.ty, crate::types::Type::Array(_)) {
+                    continue;
+                }
+                let now = self.propr(obj, &p.name).clone();
+                // The start value as the object would hold it (the same import as at the start).
+                let mut was = now.clone();
+                let chars: Vec<char> = start.chars().collect();
+                if self.import_text(&p.ty, p.enumeration.as_deref(), &chars, 0, 0, &mut was).is_none() || was == now {
+                    continue;
+                }
+                let text = self.export_text(&p.ty, p.enumeration.as_deref(), &now, None, crate::travel::EXPORT_ALL);
+                out.push(("User".to_string(), section.clone(), key.clone(), text));
+            }
+        }
+        out
+    }
+
+    /// See [`Vm::lockstep_own_settings`]: this machine's settings after a session, given to the
+    /// menus' new VM, written to this machine's settings files and to its player's profile (whose
+    /// copy of User.ini the profile page reads back). The values already the same are left. The
+    /// number of values changed.
+    pub fn lockstep_keep_own_settings(&mut self, settings: &[(String, String, String, String)]) -> usize {
+        let mut changed = 0;
+        if let Some(c) = self.config.as_mut() {
+            for (file, section, key, value) in settings {
+                if c.get_string(section, key, file).as_deref() != Some(value.as_str()) {
+                    println!("lockstep: kept after the session: {file} [{section}] {key}={value}");
+                    c.set_string(section, key, value, file);
+                    changed += 1;
+                }
+            }
+            if changed > 0 {
+                c.flush();
+            }
+        }
+        if changed > 0 {
+            if let Some(d) = self.engine.save.as_mut() {
+                d.request_write_user_config();
+            }
+        }
+        changed
+    }
+
     /// Every player's own settings (player order).
     pub fn lockstep_set_profiles(&mut self, profiles: Vec<Option<Profile>>) {
         // The host's Graphics setting is the session's on every machine (it changes what the game
         // computes); without it (an older machine, a replay without profiles), this machine's.
         let shared = profiles.first().and_then(|p| p.as_ref()?.enhanced);
         self.engine.client.session_graphics.host = shared;
+        self.engine.client.session_graphics.host_enhancements = profiles.first().and_then(|p| p.as_ref()?.enhancements).filter(|_| shared.is_some());
         if let Some(l) = self.lockstep.as_mut() {
             l.profiles = profiles;
             l.applied.clear();
@@ -1585,9 +1807,83 @@ pub struct Desync {
     pub remote: [u32; 4],
 }
 
+/// How long the receiving thread waits for a datagram before it looks whether the session ended.
+const RECEIVE_WAKE: Duration = Duration::from_millis(50);
+
+/// A thread that waits for the other machine's datagrams on a copy of the session's socket and
+/// notes when each one arrived, so that the round trips measured (and the input delay they ask
+/// for) are the link's, not the time a datagram waited for this machine's next frame. None: the
+/// socket could not be shared, the datagrams are read at each pump.
+fn spawn_receiver(sock: &UdpSocket, peer: SocketAddr, stop: Arc<AtomicBool>) -> Option<(Receiver<(Instant, Vec<u8>)>, std::thread::JoinHandle<()>)> {
+    let copy = sock.try_clone().ok()?;
+    copy.set_nonblocking(false).ok()?;
+    copy.set_read_timeout(Some(RECEIVE_WAKE)).ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("lockstep receive".into())
+        .spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop.load(Ordering::Relaxed) {
+                match copy.recv_from(&mut buf) {
+                    Ok((n, from)) if from == peer => {
+                        if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    // Windows reports an ICMP "port unreachable" from an earlier send on the next
+                    // receive (the other machine not listening yet): not an end. A short pause
+                    // keeps a socket that keeps failing from spinning.
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        })
+        .ok()?;
+    Some((rx, thread))
+}
+
+/// Testing (NetSim): a thread that sends each held datagram at its time, so that a simulated
+/// link's delay does not also wait for this machine's next pump (up to a step). None: the socket
+/// could not be shared, the held datagrams go at each pump.
+fn spawn_delayed_sender(sock: &UdpSocket, peer: SocketAddr) -> Option<std::sync::mpsc::Sender<(Instant, Vec<u8>)>> {
+    let copy = sock.try_clone().ok()?;
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+    std::thread::Builder::new()
+        .name("lockstep netsim".into())
+        .spawn(move || {
+            let mut held: Vec<(Instant, u64, Vec<u8>)> = Vec::new();
+            let mut order = 0u64;
+            loop {
+                let wait = held.iter().map(|h| h.0).min().map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
+                match rx.recv_timeout(wait) {
+                    Ok((at, b)) => {
+                        held.push((at, order, b));
+                        order += 1;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                // Due ones in time order (jitter may reorder datagrams, as a real link may).
+                let now = Instant::now();
+                held.sort_by_key(|h| (h.0, h.1));
+                let due = held.iter().take_while(|h| h.0 <= now).count();
+                for (_, _, b) in held.drain(..due) {
+                    let _ = copy.send_to(&b, peer);
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
 /// The network side of a lockstep session (one per machine).
 pub struct Session {
     sock: UdpSocket,
+    /// Datagrams and their arrival time, from the receiving thread (`spawn_receiver`).
+    incoming: Option<Receiver<(Instant, Vec<u8>)>>,
+    receiver_stop: Arc<AtomicBool>,
+    receiver: Option<std::thread::JoinHandle<()>>,
     peer: SocketAddr,
     pub role: Role,
     /// This machine's player (0: host, 1: guest).
@@ -1602,6 +1898,8 @@ pub struct Session {
     last_local: PlayerCmd,
     local_cmds: BTreeMap<u64, Vec<u8>>,
     remote_cmds: BTreeMap<u64, Vec<u8>>,
+    /// When each of the other player's commands was read (session time; measurement).
+    remote_read_at: BTreeMap<u64, f64>,
     /// Every remote step below this one is known.
     remote_contig: u64,
     /// The other machine knows every one of our steps below this one.
@@ -1634,6 +1932,8 @@ pub struct Session {
     rtt_samples: Vec<f64>,
     pub stats: Stats,
     netsim: Option<(NetSim, Vec<(f64, Vec<u8>)>, u64, Vec<Vec<u8>>)>,
+    /// Testing: the thread that sends the held datagrams at their time (`spawn_delayed_sender`).
+    netsim_out: Option<std::sync::mpsc::Sender<(Instant, Vec<u8>)>>,
     /// The other machine said goodbye.
     pub peer_left: bool,
     /// The other machine skipped the New game video, or already sent commands of the first
@@ -1646,6 +1946,8 @@ pub struct Session {
     wait_logged: bool,
     /// Since when (session time) the measured round trip has asked for a shorter delay.
     shrink_since: Option<f64>,
+    /// Session time of the last step that waited for the other machine's command.
+    last_wait: f64,
     /// The next datagram is sent because one arrived (measurement only).
     dirty_by_receive: bool,
     /// Session time of the last pump and of the last progress of the other player's commands;
@@ -1671,8 +1973,17 @@ impl Session {
 
     pub(crate) fn new(sock: UdpSocket, peer: SocketAddr, role: Role, delay: u64) -> Session {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(2)));
+        let receiver_stop = Arc::new(AtomicBool::new(false));
+        let at_pump = false;
+        let (incoming, receiver) = match if at_pump { None } else { spawn_receiver(&sock, peer, receiver_stop.clone()) } {
+            Some((rx, thread)) => (Some(rx), Some(thread)),
+            None => (None, None),
+        };
         Session {
             sock,
+            incoming,
+            receiver_stop,
+            receiver,
             peer,
             role,
             local: if role == Role::Host { 0 } else { 1 },
@@ -1683,6 +1994,7 @@ impl Session {
             last_local: PlayerCmd::default(),
             local_cmds: BTreeMap::new(),
             remote_cmds: BTreeMap::new(),
+            remote_read_at: BTreeMap::new(),
             remote_contig: delay,
             peer_ack: delay,
             local_fp: BTreeMap::new(),
@@ -1704,11 +2016,13 @@ impl Session {
             rtt_samples: Vec::new(),
             stats: Stats { delay, delay_max: delay, ..Default::default() },
             netsim: None,
+            netsim_out: None,
             peer_left: false,
             peer_skipped: false,
             peer_paused: false,
             wait_logged: false,
             shrink_since: None,
+            last_wait: f64::NEG_INFINITY,
             dirty_by_receive: false,
             last_pump: 0.0,
             remote_progress_at: 0.0,
@@ -1756,6 +2070,9 @@ impl Session {
     /// Artificial network conditions on our sending side (testing).
     pub fn set_netsim(&mut self, sim: NetSim) {
         self.netsim = Some((sim, Vec::new(), 0x9e37_79b9_7f4a_7c15 ^ self.local as u64, Vec::new()));
+        {
+            self.netsim_out = spawn_delayed_sender(&self.sock, self.peer);
+        }
     }
 
     /// This machine's command taken at simulation step `step`: scheduled `delay` steps later.
@@ -1823,6 +2140,7 @@ impl Session {
             if !stalled && waited > 0.002 {
                 stalled = true;
                 self.stats.stalls += 1;
+                self.last_wait = self.now();
             }
             if stalled {
                 on_stall(waited);
@@ -1863,6 +2181,7 @@ impl Session {
         let keep_cmd = step.min(self.peer_ack).saturating_sub(4);
         self.local_cmds = self.local_cmds.split_off(&keep_cmd);
         self.remote_cmds = self.remote_cmds.split_off(&step.saturating_sub(4));
+        self.remote_read_at = self.remote_read_at.split_off(&step.saturating_sub(4));
     }
 
     /// This machine's full fingerprint of period `period`: sent with the next datagrams and
@@ -1913,14 +2232,21 @@ impl Session {
             self.quiet_until = self.quiet_until.max(now + QUIET_AFTER);
         }
         self.last_pump = now;
-        let _ = self.sock.set_nonblocking(true);
-        let mut buf = [0u8; 2048];
-        while let Ok((n, from)) = self.sock.recv_from(&mut buf) {
-            if from == self.peer {
-                self.read(&buf[..n].to_vec());
+        if self.incoming.is_some() {
+            while let Some((at, b)) = self.incoming.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                let at = at.saturating_duration_since(self.start).as_secs_f64();
+                self.read_at(&b, at);
             }
+        } else {
+            let _ = self.sock.set_nonblocking(true);
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = self.sock.recv_from(&mut buf) {
+                if from == self.peer {
+                    self.read(&buf[..n].to_vec());
+                }
+            }
+            let _ = self.sock.set_nonblocking(false);
         }
-        let _ = self.sock.set_nonblocking(false);
         let now = self.now();
         let keep_alive = if self.unacknowledged() > 0 {
             KEEP_ALIVE_UNACKED
@@ -1934,6 +2260,13 @@ impl Session {
     }
 
     fn receive_blocking(&mut self) {
+        if let Some(rx) = self.incoming.as_ref() {
+            if let Ok((at, b)) = rx.recv_timeout(Duration::from_millis(2)) {
+                let at = at.saturating_duration_since(self.start).as_secs_f64();
+                self.read_at(&b, at);
+            }
+            return;
+        }
         let _ = self.sock.set_read_timeout(Some(Duration::from_millis(2)));
         let mut buf = [0u8; 2048];
         if let Ok((n, from)) = self.sock.recv_from(&mut buf) {
@@ -2046,9 +2379,16 @@ impl Session {
         } else {
             queue.push((at, out));
         }
+        self.flush_netsim();
     }
 
     fn flush_netsim(&mut self) {
+        if let (Some(tx), Some((_, queue, _, _))) = (self.netsim_out.as_ref(), self.netsim.as_mut()) {
+            for (at, b) in queue.drain(..) {
+                let _ = tx.send((self.start + Duration::from_secs_f64(at.max(0.0)), b));
+            }
+            return;
+        }
         let now = self.now();
         let Some((_, queue, _, _)) = self.netsim.as_mut() else { return };
         // Jitter may reorder datagrams, as a real link may.
@@ -2064,6 +2404,12 @@ impl Session {
     }
 
     pub(crate) fn read(&mut self, b: &[u8]) {
+        let now = self.now();
+        self.read_at(b, now);
+    }
+
+    /// A datagram that arrived at session time `at` (seconds), read now.
+    fn read_at(&mut self, b: &[u8], at: f64) {
         let mut r = Reader::new(b);
         if r.take(4) != Some(&MAGIC[..]) {
             return;
@@ -2089,7 +2435,11 @@ impl Session {
         }
         self.stats.received += 1;
         self.stats.received_bytes += b.len() as u64;
-        let now = self.now();
+        // Round trips and the echo count from the datagram's arrival (the other machine takes
+        // the wait until it was read out of its own round trip with the echo's age); the clock
+        // advantage below from now, the step this machine has reached now.
+        let read_now = self.now();
+        let now = at;
         let (Some(_from), Some(sent), Some(echo), Some(age), Some(ack)) = (r.u8(), r.u32(), r.u32(), r.u16(), r.u32()) else { return };
         self.echo = Some((sent, now));
         if age != u16::MAX {
@@ -2111,8 +2461,9 @@ impl Session {
         for i in 0..u64::from(count) {
             let Some(c) = r.bytes() else { return };
             let s = u64::from(first) + i;
-            if s >= self.simulated.saturating_sub(4) {
-                self.remote_cmds.entry(s).or_insert_with(|| c.to_vec());
+            if s >= self.simulated.saturating_sub(4) && !self.remote_cmds.contains_key(&s) {
+                self.remote_cmds.insert(s, c.to_vec());
+                self.remote_read_at.insert(s, now);
             }
         }
         let before = self.remote_contig;
@@ -2150,8 +2501,8 @@ impl Session {
         // The other machine's clock advantage: with ours, how far this machine runs ahead.
         if let Some(v) = r.u16().map(|v| v as i16).filter(|&v| v != i16::MIN) {
             let theirs = f64::from(v) / 100.0;
-            self.remote_ahead = Some((theirs, now));
-            if let Some(mine) = self.raw_ahead(now) {
+            self.remote_ahead = Some((theirs, read_now));
+            if let Some(mine) = self.raw_ahead(read_now) {
                 let e = (mine - theirs) / 2.0;
                 self.ahead = Some(match self.ahead {
                     Some(a) if (e - a).abs() < AHEAD_MAX => a + (e - a) * AHEAD_SMOOTH,
@@ -2183,7 +2534,7 @@ impl Session {
             v.sort_by(f64::total_cmp);
             let from_jitter =
                 DELAY_FROM_JITTER;
-            let want = adaptive_delay_wish(&v, from_jitter);
+            let want = delay_wish(&v, from_jitter, now - self.last_wait < WAIT_MEMORY);
             // At most ADAPTIVE_MAX: during a real cut the game waits, rather than every command
             // coming late all the time.
             let want = want.clamp(DELAY_MIN, ADAPTIVE_MAX);
@@ -2191,10 +2542,11 @@ impl Session {
             // SHRINK_AFTER seconds, then one more step each further SHRINK_AFTER. Each change of
             // the delay is a small jump of this player's movement (a rise repeats the last
             // command, a fall merges two), so a jittery link must not move it all the time.
+            let band = shrink_band();
             if want > self.delay {
                 self.delay = want;
                 self.shrink_since = None;
-            } else if want + 1 < self.delay {
+            } else if want + band < self.delay {
                 match self.shrink_since {
                     Some(t) if now - t >= SHRINK_AFTER => {
                         self.delay -= 1;
@@ -2209,6 +2561,29 @@ impl Session {
             self.stats.delay = self.delay;
             self.stats.delay_max = self.stats.delay_max.max(self.delay);
         }
+    }
+
+    /// Seconds since the other player's command of `step` was read (measurement).
+    pub fn remote_read_age(&self, step: u64) -> Option<f64> {
+        Some(self.now() - self.remote_read_at.get(&step)?)
+    }
+
+    /// The round trips the input delay follows now (seconds): the shortest, the median and the
+    /// 95th percentile (measurement).
+    pub fn rtt_window(&self) -> Option<[f64; 3]> {
+        if self.rtt_samples.is_empty() {
+            return None;
+        }
+        let mut v = self.rtt_samples.clone();
+        v.sort_by(f64::total_cmp);
+        let at = |q: usize| v[(v.len() * q / 100).min(v.len() - 1)];
+        Some([v[0], at(50), at(95)])
+    }
+
+    /// A step waited for the other machine's command (the window's way of `wait`): the input
+    /// delay keeps its margin step for a while (`delay_wish`).
+    pub fn note_wait(&mut self) {
+        self.last_wait = self.now();
     }
 
     /// This machine's commands the other machine has not acknowledged yet.
@@ -2274,6 +2649,23 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The receiving thread ends now (a datagram to this socket wakes it), so that the
+        // socket is closed when the session is: the port can be bound again at once.
+        self.receiver_stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.receiver.take() {
+            if let Ok(mut here) = self.sock.local_addr() {
+                if here.ip().is_unspecified() {
+                    here.set_ip(if here.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+                }
+                let _ = self.sock.send_to(&[], here);
+            }
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A passing difference of the players or actors does not end the session; one that lasts
@@ -2298,6 +2690,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// The player who ends a session from a menu: the one whose controller asked for the travel
+    /// (the failure menu's Main menu needs no Escape), even when the other player pressed Escape
+    /// last; an old travel request no longer counts, then the last Escape does. Outside a
+    /// session nothing is noted.
+    #[test]
+    fn the_leaving_player_is_the_one_whose_controller_travelled() {
+        let mut vm = Vm::new();
+        vm.coop.players = vec![3, 7];
+        vm.lockstep_note_travel_player(7);
+        assert_eq!(vm.lockstep_leaving_player(), None, "no session");
+        vm.lockstep_start(vec![(1280, 720), (1024, 576)]);
+        vm.lockstep.as_mut().unwrap().last_menu_player = Some(0);
+        assert_eq!(vm.lockstep_leaving_player(), Some(0), "only the last Escape known");
+        vm.lockstep_note_travel_player(7);
+        assert_eq!(vm.lockstep_leaving_player(), Some(1), "the guest's menu asked for the travel");
+        vm.lockstep_note_travel_player(42);
+        assert_eq!(vm.lockstep_leaving_player(), Some(1), "not a player's controller");
+        vm.lockstep.as_mut().unwrap().step += u64::from(STEP_HZ) * 3;
+        assert_eq!(vm.lockstep_leaving_player(), Some(0), "an old request: the last Escape again");
+    }
 
     #[test]
     fn command_round_trip() {
@@ -2648,19 +3061,19 @@ mod tests {
     }
 
     /// The jitter margin of the adaptive delay (`DELAY_FROM_JITTER`), both ways, on a calm Wi-Fi
-    /// link (shortest round trip 20 ms, one in ten at 50 ms): from the jitter the delay is 4
-    /// steps, by the former rule 2; a clean wired link (all at 20 ms) asks for the same delay
-    /// either way. A session follows the constant. Negative control: swapping the two rules in
-    /// `adaptive_delay_wish` fails.
+    /// link (shortest round trip 20 ms, one in ten at 50 ms): from the jitter the delay is 5
+    /// steps, by the former rule 2; a clean wired link (all at 20 ms) asks for one step less
+    /// from the jitter (no margin step on a clean link, CLEAN_JITTER). A session follows the
+    /// constant. Negative control: swapping the two rules in `adaptive_delay_wish` fails.
     #[test]
     fn delay_margin_from_jitter_can_be_turned_off() {
         let link = |i: usize| if i % 10 == 9 { 0.050 } else { 0.020 };
         let mut wifi: Vec<f64> = (0..100).map(link).collect();
         wifi.sort_by(f64::total_cmp);
-        assert_eq!(adaptive_delay_wish(&wifi, true), 4);
+        assert_eq!(adaptive_delay_wish(&wifi, true), 5);
         assert_eq!(adaptive_delay_wish(&wifi, false), 2);
         let wired = vec![0.020; 100];
-        assert_eq!(adaptive_delay_wish(&wired, true), adaptive_delay_wish(&wired, false));
+        assert_eq!(adaptive_delay_wish(&wired, true) + 1, adaptive_delay_wish(&wired, false));
         // A session uses the constant's position.
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = sock.local_addr().unwrap();
@@ -2670,6 +3083,70 @@ mod tests {
             s.rtt_sample_at(link(i), i as f64 * 0.01);
         }
         assert_eq!(s.delay, adaptive_delay_wish(&wifi, DELAY_FROM_JITTER).clamp(DELAY_MIN, ADAPTIVE_MAX));
+    }
+
+    /// Round trips count from the datagrams' arrival (receiving thread), not from the frame
+    /// that reads them: two machines on this PC that pump once every 16 ms measure the link's
+    /// round trip (well under a millisecond), not up to two frames.
+    #[test]
+    fn round_trips_count_from_arrival() {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (pa, pb) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let mut h = Session::new(a, pb, Role::Host, 2);
+        let mut g = Session::new(b, pa, Role::Guest, 2);
+        // The two machines' frames do not line up: the guest pumps 8 ms after the host.
+        let t0 = Instant::now();
+        for step in 0..90u64 {
+            let at = Duration::from_millis(16 * step);
+            if let Some(rest) = at.checked_sub(t0.elapsed()) {
+                std::thread::sleep(rest);
+            }
+            h.push_local(step, PlayerCmd::default());
+            h.pump();
+            std::thread::sleep(Duration::from_millis(8));
+            g.push_local(step, PlayerCmd::default());
+            g.pump();
+        }
+        let [_, p50, p95] = h.rtt_window().expect("round trips");
+        assert!(p95 < 0.005, "host round trip p50 {:.1} ms p95 {:.1} ms", p50 * 1000.0, p95 * 1000.0);
+    }
+
+    /// The margin step of the input delay: none on a clean local link (round trips of 0.3 to 2
+    /// ms: 1 step), two as soon as the round trips spread beyond CLEAN_JITTER (a few at 8 ms: 3
+    /// steps). A session that starts at 2 steps on the clean link comes down to 1 once the
+    /// shorter wish has lasted (no band); a wait for the other machine puts the margin step back
+    /// for WAIT_MEMORY seconds.
+    #[test]
+    fn a_clean_link_has_no_margin_step() {
+        let clean: Vec<f64> = (0..100).map(|i| 0.0003 + 0.0017 * f64::from(i) / 100.0).collect();
+        assert_eq!(adaptive_delay_wish(&clean, true), 1);
+        let mut spread = clean.clone();
+        for v in spread.iter_mut().skip(90) {
+            *v = 0.008;
+        }
+        spread.sort_by(f64::total_cmp);
+        assert_eq!(adaptive_delay_wish(&spread, true), 3);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = sock.local_addr().unwrap();
+        let mut s = Session::new(sock, peer, Role::Host, 2);
+        s.set_adaptive(true);
+        let mut t = 0.0;
+        while t < SHRINK_AFTER * 2.0 + 1.0 {
+            s.rtt_sample_at(clean[(t * 1000.0) as usize % clean.len()], t);
+            t += 1.0 / 60.0;
+        }
+        assert_eq!(s.delay, 1);
+        // A step waited for the other machine: the margin step is back at once, for WAIT_MEMORY.
+        s.last_wait = t;
+        s.rtt_sample_at(clean[0], t);
+        assert_eq!(s.delay, 2, "a wait keeps the margin step");
+        let until = t + WAIT_MEMORY + SHRINK_AFTER + 1.0;
+        while t < until {
+            s.rtt_sample_at(clean[(t * 1000.0) as usize % clean.len()], t);
+            t += 1.0 / 60.0;
+        }
+        assert_eq!(s.delay, 1, "and goes once the wait is old");
     }
 
 }

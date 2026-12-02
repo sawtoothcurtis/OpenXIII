@@ -285,6 +285,13 @@ impl Renderer {
         })
     }
 
+    /// The painted hold needs the device from another thread: not on OpenGL, whose context stays
+    /// current on the game thread (WGL refuses it elsewhere, ERROR_BUSY). There the load shows
+    /// its last frame, as `hold_start` does.
+    pub fn painting_hold_possible(&self) -> bool {
+        !OPENGL_DEVICE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Improved build: during a blocking load, the loading animation goes on, drawn by the thread
     /// that holds the surface (`hold_start`'s, a present about every 16 ms for screens with a
     /// variable refresh rate): its next frame at `next` (after its 75 to 124 ms pause), then each
@@ -292,6 +299,9 @@ impl Renderer {
     /// frame on screen until then. The gamma ramp and the frame's box (Linux) as on the game
     /// thread's frames. `hold_stop` gives the animation back. Err(painter) without a surface.
     pub fn hold_start_painting(&mut self, mut painter: LoadingPainter, shown: Vec<openxiii_vm::canvas::HudDraw>, next: std::time::Instant) -> Result<Option<PresentHold>, LoadingPainter> {
+        if !self.painting_hold_possible() {
+            return Err(painter);
+        }
         let Some((surface, config)) = self.surface.take() else { return Err(painter) };
         let gamma = self.gamma.map(crate::gamma::ramp).filter(|r| !crate::gamma::is_identity(r));
         let gamma_renderer = self.gamma_renderer.take();

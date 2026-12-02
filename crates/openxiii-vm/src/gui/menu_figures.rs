@@ -217,21 +217,36 @@ pub fn kept_scale(dir: &std::path::Path) -> u32 {
 /// Makes every master picture at scale `k` into `dir` (the game being installed: the menus then
 /// only read them): the characters, then Select level's Jones; `done` is called after each of
 /// the 6 pictures. The pictures of other sizes are removed.
-pub fn make_files(dir: &std::path::Path, k: u32, mut read: impl FnMut(&str) -> Option<Image>, mut done: impl FnMut()) {
-    for figure in &FIGURES {
-        let file = figure_file(dir, figure, k, false);
-        let size = (figure.size.0 * k / art::SCALE_ONE, figure.size.1 * k / art::SCALE_ONE);
-        if art::cache_read(&file).is_none_or(|i| (i.w, i.h) != size) {
-            if let Some(whole) = assemble(figure, &mut read) {
-                art::cache_write(&file, &art::smooth_edge(&whole, k, false, figure.soft_zones));
+pub fn make_files(dir: &std::path::Path, k: u32, mut read: impl FnMut(&str) -> Option<Image>, done: impl Fn() + Sync) {
+    // The game's textures read first (the reader is not shared between threads), then the 6
+    // pictures made at the same time on the free cores.
+    let figures: Vec<Option<Image>> = FIGURES
+        .iter()
+        .map(|figure| {
+            let file = figure_file(dir, figure, k, false);
+            let size = (figure.size.0 * k / art::SCALE_ONE, figure.size.1 * k / art::SCALE_ONE);
+            art::cache_read(&file).is_none_or(|i| (i.w, i.h) != size).then(|| assemble(figure, &mut read)).flatten()
+        })
+        .collect();
+    let jones: Option<Vec<Option<Image>>> = (!art::cache_current(&jones_file(dir, k, false))).then(|| art::JONES_TEXTURES.iter().map(|p| read(p)).collect());
+    let math = openxiii_math::Mode::current();
+    // Jones first: her cut-out is made as well as her edge.
+    openxiii_package::background::par_map(FIGURES.len() + 1, |n| {
+        let _math = math.enter();
+        match n.checked_sub(1) {
+            Some(f) => {
+                if let Some(whole) = &figures[f] {
+                    art::cache_write(&figure_file(dir, &FIGURES[f], k, false), &art::smooth_edge(whole, k, false, FIGURES[f].soft_zones));
+                }
+            }
+            None => {
+                if let Some(quarters) = &jones {
+                    let _ = art::jones_fine(Some(dir), k, false, |p| art::JONES_TEXTURES.iter().position(|t| *t == p).and_then(|i| quarters[i].clone()));
+                }
             }
         }
         done();
-    }
-    if !art::cache_current(&jones_file(dir, k, false)) {
-        let _ = art::jones_fine(Some(dir), k, false, &mut read);
-    }
-    done();
+    });
     forget_other_sizes(dir, &art::edge_tag(k, false));
 }
 

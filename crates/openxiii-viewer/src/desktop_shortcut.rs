@@ -276,7 +276,7 @@ pub use win::{ask_with_checkbox, create_shortcut, with_progress};
 /// window shows its progress over `steps` steps; returns when it is finished. Without that
 /// window (another system), `work` simply runs.
 #[cfg(not(windows))]
-pub fn with_progress(_title: &str, _text: &str, _steps: u32, work: impl FnOnce(&dyn Fn(&str)) + Send) {
+pub fn with_progress(_title: &str, _text: &str, _steps: u32, work: impl FnOnce(&(dyn Fn(&str) + Sync)) + Send) {
     work(&|_: &str| {});
 }
 
@@ -584,7 +584,7 @@ mod win {
     }
 
     /// See the version for other systems.
-    pub fn with_progress(title: &str, text: &str, steps: u32, work: impl FnOnce(&dyn Fn(&str)) + Send) {
+    pub fn with_progress(title: &str, text: &str, steps: u32, work: impl FnOnce(&(dyn Fn(&str) + Sync)) + Send) {
         use std::sync::atomic::Ordering::{AcqRel, Release};
         let progress = Progress {
             steps,

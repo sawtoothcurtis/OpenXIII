@@ -549,6 +549,7 @@ impl Vm {
     /// start (`hold_start`): the window then shows `mod_loading_frame` until `mod_loading_released`.
     pub fn mod_loading_begin(&mut self, to: &str, failed: bool) -> bool {
         self.mods.hud.loading = Loading { active: true, ..Default::default() };
+        self.story_recaps_ensure();
         if self.mods.scripts.is_none() {
             return false;
         }

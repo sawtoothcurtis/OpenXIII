@@ -216,23 +216,25 @@ fn master_texture(key: &str) -> String {
 /// (mod_textures fine textures), so nothing is made when the resolution changes and the menu
 /// never waits.
 fn make_masters(bases: &HashMap<String, Arc<Base>>) -> Vec<(String, Mips)> {
-    let mut out = Vec::new();
-    for (key, base) in bases {
-        let (w, h) = (base.w, base.h);
-        let mut mips = Vec::new();
-        let mut l = 0;
-        loop {
-            let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
-            mips.extend(at_size(base, lw, lh));
-            if lw == 1 && lh == 1 {
-                break;
-            }
-            l += 1;
-        }
-        out.push((key.clone(), mips));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    let mut keys: Vec<&String> = bases.keys().collect();
+    keys.sort();
+    // The pictures at the same time, and each one's levels too (each costs about the same:
+    // every level is reduced from the whole redrawing), on the free cores.
+    let math = openxiii_math::Mode::current();
+    let mips = openxiii_package::background::par_map(keys.len(), |n| {
+        let _math = math.enter();
+        let base = &bases[keys[n]];
+        let pm = premultiplied(base);
+        let levels = (usize::BITS - base.w.max(base.h).leading_zeros()) as usize;
+        openxiii_package::background::par_map(levels, |l| {
+            let _math = math.enter();
+            at_size_from(base, &pm, (base.w >> l).max(1), (base.h >> l).max(1))
+        })
+        .into_iter()
+        .flatten()
+        .collect::<Mips>()
+    });
+    keys.into_iter().cloned().zip(mips).collect()
 }
 
 type Mips = openxiii_assets::mod_textures::Mips;
@@ -299,6 +301,9 @@ fn cache_read(path: &std::path::Path, print: u64) -> Option<Vec<(String, Mips)>>
 }
 
 fn cache_write(path: &std::path::Path, print: u64, masters: &[(String, Mips)]) {
+    // Every level compressed on its own (on the free cores), then written in order.
+    let levels: Vec<&Vec<u8>> = masters.iter().flat_map(|(_, mips)| mips.iter().map(|(_, _, rgba)| rgba)).collect();
+    let mut packed_levels = openxiii_package::background::par_map(levels.len(), |n| openxiii_vm::select_level_art::pack(levels[n])).into_iter();
     let mut data = Vec::new();
     data.extend_from_slice(b"OXON");
     data.extend_from_slice(&CACHE_VERSION.to_le_bytes());
@@ -308,8 +313,8 @@ fn cache_write(path: &std::path::Path, print: u64, masters: &[(String, Mips)]) {
         data.extend_from_slice(&(key.len() as u32).to_le_bytes());
         data.extend_from_slice(key.as_bytes());
         data.extend_from_slice(&(mips.len() as u32).to_le_bytes());
-        for (w, h, rgba) in mips {
-            let packed = openxiii_vm::select_level_art::pack(rgba);
+        for (w, h, _) in mips {
+            let packed = packed_levels.next().unwrap_or_default();
             for v in [*w, *h, packed.len() as u32] {
                 data.extend_from_slice(&v.to_le_bytes());
             }
@@ -372,7 +377,13 @@ fn make_all(game: &std::path::Path) -> HashMap<String, Arc<Base>> {
 
 /// The pictures read by `read_all`, redrawn, by name.
 fn redraw_all(sources: Vec<(String, usize, usize, Vec<u8>)>) -> HashMap<String, Arc<Base>> {
-    sources.into_iter().filter_map(|(key, w, h, rgba)| Some((key, Arc::new(redraw(w, h, &rgba)?)))).collect()
+    let math = openxiii_math::Mode::current();
+    let made = openxiii_package::background::par_map(sources.len(), |n| {
+        let _math = math.enter();
+        let (_, w, h, rgba) = &sources[n];
+        redraw(*w, *h, rgba)
+    });
+    sources.into_iter().zip(made).filter_map(|((key, ..), base)| Some((key, Arc::new(base?)))).collect()
 }
 
 /// The onomatopoeias' pictures in the game (first level), by name, in the order found (its own
@@ -427,15 +438,29 @@ fn redraw(w: usize, h: usize, rgba: &[u8]) -> Option<Base> {
 
 /// `base` reduced to (`dw`, `dh`) (premultiplied Lanczos-3), outline tightened: one level.
 pub fn at_size(base: &Base, dw: usize, dh: usize) -> Vec<(u32, u32, Vec<u8>)> {
-    let pm: Vec<[f32; 4]> = base
-        .rgba
+    at_size_from(base, &premultiplied(base), dw, dh)
+}
+
+/// `base`'s colours premultiplied by their alpha, from 0 to 1.
+fn premultiplied(base: &Base) -> Vec<[f32; 4]> {
+    base.rgba
         .chunks_exact(4)
         .map(|p| {
             let a = p[3] as f32 / 255.0;
             [p[0] as f32 / 255.0 * a, p[1] as f32 / 255.0 * a, p[2] as f32 / 255.0 * a, a]
         })
-        .collect();
-    let small = if (dw, dh) == (base.w, base.h) { pm } else { resample(base.w, base.h, &pm, dw, dh) };
+        .collect()
+}
+
+/// `at_size`, `base` already premultiplied (`pm`): the levels of a picture share it.
+fn at_size_from(base: &Base, pm: &[[f32; 4]], dw: usize, dh: usize) -> Vec<(u32, u32, Vec<u8>)> {
+    let resampled;
+    let small = if (dw, dh) == (base.w, base.h) {
+        pm
+    } else {
+        resampled = resample(base.w, base.h, pm, dw, dh);
+        &resampled[..]
+    };
     let out = small
         .iter()
         .flat_map(|p| {
@@ -451,28 +476,19 @@ pub fn at_size(base: &Base, dw: usize, dh: usize) -> Vec<(u32, u32, Vec<u8>)> {
     vec![(dw as u32, dh as u32, out)]
 }
 
-/// Rows 0..h computed on up to 4 threads, in order (each call of `f` makes one row).
+/// Rows 0..h computed on the free cores, in order (each call of `f` makes one row).
 pub(crate) fn par_rows<T: Send>(h: usize, f: impl Fn(usize) -> Vec<T> + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(h.max(1));
-    if threads <= 1 || h < 16 {
+    if h < 16 {
         return (0..h).flat_map(&f).collect();
     }
-    let chunk = h.div_ceil(threads);
-    let f = &f;
-    let priority = openxiii_package::background::current();
-    std::thread::scope(|s| {
-        let parts: Vec<_> = (0..threads)
-            .map(|t| {
-                let math = openxiii_math::Mode::current();
-                s.spawn(move || {
-                    let _math = math.enter();
-                    openxiii_package::background::take(priority);
-                    (t * chunk..((t + 1) * chunk).min(h)).flat_map(f).collect::<Vec<T>>()
-                })
-            })
-            .collect();
-        parts.into_iter().flat_map(|p| p.join().expect("onomatopoeia thread")).collect()
+    let math = openxiii_math::Mode::current();
+    openxiii_package::background::par_map(h, |y| {
+        let _math = math.enter();
+        f(y)
     })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Colour of the texels of a straight-alpha RGBA8 image, the transparent ones (alpha 0) filled
@@ -689,6 +705,49 @@ mod tests {
         let bytes: usize = all.values().map(|b| b.rgba.len()).sum();
         eprintln!("{} pictures in {:.0} ms, {:.1} MB", all.len(), t0.elapsed().as_secs_f64() * 1000.0, bytes as f64 / 1e6);
         assert_eq!(all.len(), NAMES.len() + 1, "{:?}", all.keys().collect::<Vec<_>>());
+    }
+
+    /// With OXIII_GAME: the redrawings, their levels and the cache file made on the free cores are
+    /// the same, byte for byte, as made on one thread a level at a time.
+    #[test]
+    fn cores_make_the_same_file_as_one_thread() {
+        let Some(game) = openxiii_package::env::var_os("OXIII_GAME") else { return };
+        let sources = read_all(std::path::Path::new(&game));
+        let print = fingerprint(&sources);
+        let dir = std::env::temp_dir().join(format!("oxiii-onomatopoeias-{}", std::process::id()));
+        let file = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read(&path).unwrap()
+        };
+        let many = make_masters(&redraw_all(sources.clone()));
+        cache_write(&dir.join("many.bin"), print, &many);
+        let one = openxiii_package::background::one_thread(|| {
+            let bases = redraw_all(sources.clone());
+            let mut keys: Vec<_> = bases.keys().cloned().collect();
+            keys.sort();
+            let masters: Vec<(String, Mips)> = keys
+                .into_iter()
+                .map(|key| {
+                    let base = &bases[&key];
+                    let mut mips = Vec::new();
+                    let mut l = 0;
+                    loop {
+                        let (lw, lh) = ((base.w >> l).max(1), (base.h >> l).max(1));
+                        mips.extend(at_size(base, lw, lh));
+                        if lw == 1 && lh == 1 {
+                            break;
+                        }
+                        l += 1;
+                    }
+                    (key, mips)
+                })
+                .collect();
+            cache_write(&dir.join("one.bin"), print, &masters);
+            masters
+        });
+        assert!(many == one, "not the same levels");
+        assert!(file("many.bin") == file("one.bin"), "not the same file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

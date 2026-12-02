@@ -32,6 +32,8 @@ struct MenuFrameState {
     /// Improved build: the in-game pages' bands and backdrop run to the edges of the frame's
     /// screen (the whole window, or a split-screen player's view), as in a whole window.
     wide: bool,
+    /// Split screen: the canvas's letter spacing (SpaceX, SpaceY) before the menu, put back after.
+    spacing: Option<[Value; 2]>,
 }
 
 /// Input actions (EInputAction).
@@ -218,7 +220,9 @@ impl HudScreen {
         }
         let (cw, ch) = (clip_x as f32, clip_y as f32);
         let scale = (cw / REFERENCE_WIDTH).min(ch / REFERENCE_HEIGHT) * ui;
-        if scale <= 1.0 {
+        // Never smaller than the original's real pixels, unless a HUD size below 100 % asks for
+        // it (`ui` below 1: half the improved HUD's size is smaller than the PC's on most screens).
+        if scale == 1.0 || (scale < 1.0 && ui >= 1.0) {
             return None;
         }
         let (vw, vh) = ((cw / scale).round().max(1.0) as i32, (ch / scale).round().max(1.0) as i32);
@@ -257,7 +261,9 @@ pub fn keeps_point(sx: f32, sy: f32, bicubic_enlarged: bool) -> bool {
 /// The improved build with its enhanced graphics: enlarged text keeps its mark and is read with
 /// the bicubic filter ([`keeps_point`]).
 pub fn enlarged_text_bicubic(graphics: crate::video_settings::SessionGraphics) -> bool {
-    crate::display_format::active(graphics)
+    // The Enhancements page's Sharp text, with the wide-screen display (never in the faithful
+    // build, nor in this crate's unit tests; always on with Enhanced and Custom).
+    crate::display_format::active(graphics) && graphics.enhancements().sharp_text
 }
 
 /// Is a canvas tile read with the bicubic filter rather than its own (POINT, or bilinear for the
@@ -326,6 +332,21 @@ fn ftol(f: f32) -> i32 {
 
 /// FISTP dword (round to even) read back as a float: outside i32, infinity or NaN give the undefined
 /// integer 0x80000000.
+#[cfg(test)]
+thread_local! {
+    /// Tests: the improved build's menu input (exact mouse steps, the menus following the mouse)
+    /// left out, so that the tests compare the original's native key handling with ours.
+    pub(crate) static ORIGINAL_MENU_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The original's menu input asked by a test ([`ORIGINAL_MENU_INPUT`]); never outside tests.
+pub(crate) fn original_menu_input() -> bool {
+    #[cfg(test)]
+    return ORIGINAL_MENU_INPUT.with(|c| c.get());
+    #[cfg(not(test))]
+    false
+}
+
 pub(crate) fn fistp_dword(x: f32) -> f32 {
     let r = x.round_ties_even();
     if (-2147483648.0..2147483648.0).contains(&r) {
@@ -1270,12 +1291,18 @@ impl Vm {
         if edition::character_screen_open(self) {
             return None;
         }
-        if let Some(mut f) = MenuFrame::of_window(clip_x, clip_y, self.menu_layout.ui_scale) {
-            f.bicubic = true;
-            return Some(f);
+        let graphics = self.engine.client.session_graphics;
+        let bicubic = enlarged_text_bicubic(graphics);
+        // The Enhancements page's Menu size on Original keeps the menus' own size (Custom made
+        // from Original looks as Original until a line says otherwise).
+        if graphics.enhancements().menus_scaled {
+            if let Some(mut f) = MenuFrame::of_window(clip_x, clip_y, self.menu_layout.ui_scale) {
+                f.bicubic = bicubic;
+                return Some(f);
+            }
         }
         let [x, y, w, h] = menu_frame_43(clip_x, clip_y);
-        (x != 0 || y != 0).then_some(MenuFrame { bicubic: true, x: x as f32, y: y as f32, scale: 1.0, virtual_size: (w, h) })
+        (x != 0 || y != 0).then_some(MenuFrame { bicubic, x: x as f32, y: y as f32, scale: 1.0, virtual_size: (w, h) })
     }
 
     /// Where a page drawn outside the scripts goes on a `w` × `h` window (see MenuScreen): the
@@ -1307,13 +1334,35 @@ impl Vm {
         // Improved build: the in-game menus' bands to the window's edges (wide_menu.rs), and to
         // a split-screen player's view edges as well.
         let wide = edition::begin_wide_menu(self, &frame, saved[0].as_float(), whole_window);
-        Some(MenuFrameState { saved, screen, frame, start: self.hud.len(), whole_window, wide })
+        let spacing = (!whole_window).then(|| self.menu_canvas_spacing_reset(c)).flatten();
+        Some(MenuFrameState { saved, screen, frame, start: self.hud.len(), whole_window, wide, spacing })
+    }
+
+    /// A split-screen player's menu is drawn on the canvas their HUD has just used: the game goes
+    /// on under a co-op menu, and the HUD's player info and ammo (AHUD::DrawPlayerInfo,
+    /// AHUD::DrawAmmo) leave SpaceX at 1, so the menu's own texts (the page title, the
+    /// Enhancements page's help) came out a pixel wider per letter than in solo and the help ran
+    /// out of its box. The menu gets the Canvas class's spacing, as in solo; the HUD's comes back
+    /// after it.
+    fn menu_canvas_spacing_reset(&mut self, c: ObjId) -> Option<[Value; 2]> {
+        let cdo = self.objects.get(c)?.as_ref().map(|o| self.classes[o.class].cdo)?;
+        let kept = [self.prop(c, "SpaceX"), self.prop(c, "SpaceY")];
+        for n in ["SpaceX", "SpaceY"] {
+            let v = self.prop(cdo, n);
+            self.set_prop(c, n, v);
+        }
+        Some(kept)
     }
 
     fn menu_frame_end(&mut self, c: ObjId, state: Option<MenuFrameState>) {
-        let Some(MenuFrameState { saved, screen, frame, start, whole_window: _, wide }) = state else { return };
+        let Some(MenuFrameState { saved, screen, frame, start, whole_window: _, wide, spacing }) = state else { return };
         for (n, v) in ["ClipX", "ClipY", "SizeX", "SizeY"].iter().zip(saved) {
             self.set_prop(c, n, v);
+        }
+        if let Some(spacing) = spacing {
+            for (n, v) in ["SpaceX", "SpaceY"].iter().zip(spacing) {
+                self.set_prop(c, n, v);
+            }
         }
         self.viewport = screen;
         let start = start.min(self.hud.len());
@@ -1337,6 +1386,8 @@ impl Vm {
         if crate::display_format::active(self.engine.client.session_graphics) {
             self.menu_layout.ui_scale = self.ui_scale();
         }
+        // Improved build: what waits for the menus' next frame, before its frame is set.
+        edition::before_menu_frame(self, ctrl);
         let state = self.menu_frame_begin(c);
         // The whole window's frame only: the GUI's MouseX / MouseY are on its page (canvas.rs,
         // cursor_menu_draw).

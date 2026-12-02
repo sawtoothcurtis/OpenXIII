@@ -1,80 +1,94 @@
-//! Improved build only: the new lines of the Video options page (XIIIMenuVideoClientWindow, PC).
+//! Improved build only: the Video options page (XIIIMenuVideoClientWindow, PC) with OpenXIII's
+//! lines.
 //!
-//! After the page's Created, combo boxes like its Resolution line are added: Display mode
-//! (window, borderless fullscreen, exclusive fullscreen; not on Android), V-sync (Off or On:
-//! VSync of [OpenXIII.Video]; never greyed, it does not change the look; Left /
-//! Right go round from one end to the other, so both arrows always show), Graphics (Original or
-//! Enhanced, video_settings::graphics_enhanced), then after Resolution,
-//! Render scale, Anti-aliasing (MSAA), Texture filtering (anisotropic), Shadows (Auto, Low,
-//! High, Very high: side of the shadow targets) and Interface size (UIScale, the menus' size).
-//! The page's own lines
-//! are moved so that all of them share its 370-unit panel with the page's own spacing formula
-//! (LineSpace = 29 + (370 - n * 29) / (n + 1), YOrg = 27 + LineSpace), which also places the
-//! focus highlight drawn by Paint.
+//! After the page's Created, lines like its Resolution line are added, and every line is laid
+//! out with the page's own spacing formula (LineSpace = 29 + (370 - n * 29) / (n + 1), YOrg = 27
+//! + LineSpace), which also places the focus highlight drawn by Paint. From the top: the page's
+//! Brightness, Gamma and Contrast, then Graphics (Original, Enhanced, and Custom once it has been
+//! made: enhancements.rs), Display (full screen, borderless, window; not on Android), the page's
+//! Resolution (every mode of the monitor), V-sync (Off or On; it goes round, both arrows always
+//! shown), Enhancements (a button that opens the Enhancements page, enhancements_page.rs) and the
+//! page's Default.
 //!
-//! Left / Right change a new line (as the page does for Resolution); Enter writes the values to
-//! [OpenXIII.Video] (video_settings.rs) and asks the display for the new mode before the page's
-//! own Enter (SETRES with the chosen resolution, SaveConfig, which writes the ini files); Escape
-//! leaves them. Default also puts the new quality lines back to their defaults.
+//! Original is the original PC game's look: full screen or a window, V-sync on or off, and the
+//! 4:3 resolutions from 640 x 480 to 1600 x 1200 are its own. With Original chosen, a borderless
+//! display or another resolution makes the page Custom, starting from Original's values; so does
+//! changing a line of the Enhancements page, starting from the mode chosen then. Switching to
+//! Original shows the original's display and resolution nearest to the ones on the lines (given
+//! back if the page goes to Enhanced or Custom again without a change).
 //!
-//! Graphics: Original (the default) shows the original's page: its own lines (Brightness,
-//! Gamma, Contrast, Resolution with the page's own list, GetAvailableRes's 4:3 modes, and
-//! Default) and the Graphics line only, the way back to Enhanced. Display mode, V-sync and the
-//! quality lines are hidden: the display mode stays as chosen, V-sync follows the original's
-//! UseVSync key, and the quality values are kept and come back with Enhanced; Enter writes them
-//! unchanged, so that switching back and forth compares both looks without losing a setting.
+//! Left / Right change a line (as the page does for Resolution); Enter writes the values to
+//! [OpenXIII.Video] (video_settings.rs, enhancements.rs) and asks the display for the new mode
+//! before the page's own Enter (SETRES with the chosen resolution, SaveConfig); Escape leaves
+//! them. Default puts the sliders back (the page's own), and Graphics back to Original (from
+//! Original) or Enhanced, V-sync on; Custom's values stay.
 
 use crate::added_text::Text;
+use crate::enhancements::{self as enh, Enhancements, GraphicsMode};
 use crate::value::{ObjId, Value};
-use crate::video_settings::{self as vs, FullscreenMode, VideoSettings, VsyncMode};
+use crate::video_settings::{self as vs, FullscreenMode, VsyncMode};
 use crate::{Result, Vm};
 
-/// The page's new combo boxes.
+/// The page's new lines and what is chosen on them.
 #[derive(Default, Clone, Debug)]
 pub struct VideoMenu {
     pub page: Option<ObjId>,
+    /// Display: FullscreenMode::ALL (None on Android).
     pub mode: Option<ObjId>,
-    pub scale: Option<ObjId>,
-    pub msaa: Option<ObjId>,
-    pub anisotropy: Option<ObjId>,
-    pub shadows: Option<ObjId>,
     pub graphics: Option<ObjId>,
-    /// V-sync: Off, On (Classic) (VsyncMode::ALL). Never greyed (it does not change
-    /// the look); it goes round, with both arrows shown.
+    /// V-sync: Off, On (Classic) (VsyncMode::ALL); it goes round, with both arrows shown.
     pub vsync: Option<ObjId>,
-    /// Unapplied choices for Original and Enhanced while the video page is open.
-    vsync_choices: [Option<VsyncMode>; 2],
     pub res: Option<ObjId>,
-    /// Graphics as chosen on the page (Enhanced: true).
-    pub enhanced: bool,
-    /// With Original chosen: the Enhanced values the greyed lines stand for (quality, shadows).
-    pub kept: Option<(VideoSettings, u32)>,
-    /// Resolution line's lists: every mode of the monitor (Enhanced) and the page's own (Original).
+    /// The button that opens the Enhancements page.
+    pub enhancements: Option<ObjId>,
+    /// Unapplied V-sync choices for Original and the improved modes while the page is open.
+    vsync_choices: [Option<VsyncMode>; 2],
+    /// Graphics as chosen on the page.
+    pub graphics_mode: GraphicsMode,
+    /// Custom's values as on the page (None: Custom not made yet).
+    pub custom: Option<Enhancements>,
+    /// Custom's values changed on the page: Enter writes them.
+    pub custom_changed: bool,
+    /// The Resolution line's list with Enhanced or Custom: every mode of the monitor.
     pub res_all: Vec<(u32, u32)>,
+    /// The original's own sizes (the page's GetAvailableRes list: the monitor's 4:3 modes from
+    /// 640 x 480 to 1600 x 1200), the start of the line's list with Original.
     pub res_original: Vec<(u32, u32)>,
-    /// TextColor of a quality line before it was greyed.
-    pub text_color: Option<Value>,
-    pub ui_scale: Option<ObjId>,
-    /// Values of the three quality lines, as listed when the page was built (what the device
-    /// accepted then, `Vm::video_caps`).
-    pub scale_choices: Vec<u32>,
-    pub msaa_choices: Vec<u32>,
-    pub anisotropy_choices: Vec<u32>,
-    /// Sides of the shadow targets offered (0: Auto).
-    pub shadow_choices: Vec<u32>,
-    pub ui_scale_choices: Vec<u32>,
     /// The page's own lines before Resolution (Brightness, Gamma, Contrast) and after it
     /// (Default), as Created made them.
     before: Vec<Option<ObjId>>,
     after: Vec<Option<ObjId>>,
-    /// Display mode line on Borderless (Graphics: Enhanced): the Resolution line greyed on the
-    /// desktop's size, with its index and text colour from before, given back when the line
-    /// leaves Borderless.
-    res_kept: Option<(i32, Value)>,
-    /// Enter with the Display mode line on Borderless: the page's SETRES keeps the saved window
-    /// and fullscreen sizes (a borderless window always covers the desktop).
+    /// Display line on Borderless (not Original): the Resolution line greyed on the desktop's
+    /// size, with its size and text colour from before, given back when the line leaves
+    /// Borderless.
+    res_kept: Option<((u32, u32), Value)>,
+    /// Enter with the Display line on Borderless: the page's SETRES keeps the saved window and
+    /// fullscreen sizes (a borderless window always covers the desktop).
     pub(crate) keep_sizes: bool,
+    /// Indices of the Graphics, Display and Resolution lines last seen (a click on an arrow
+    /// changes them without a key).
+    seen: [i32; 3],
+    /// Switched to Original: the Display line's index and the Resolution line's size it changed.
+    clamped: (Option<i32>, Option<(u32, u32)>),
+    /// The Enhancements page is open over this one.
+    pub(crate) sub_open: bool,
+    /// The page was opened from the in-game menu's Video line (pause_video.rs).
+    pub(crate) from_pause: bool,
+    /// The page is to be opened again (its root, from the in-game menu, frames to wait): Enter
+    /// keeps the player on the Video page, made again at the menus' new size.
+    pub(crate) reopen: Option<(ObjId, bool, u8)>,
+    /// The menus' layout while this page is open: (wide display, menus scaled) as when it was
+    /// shown (improved/graphics.rs, video_layout_hold).
+    pub(crate) layout_hold: Option<(bool, bool)>,
+    /// The settings as the page last showed or wrote them; another split-screen player's page
+    /// may have written others since (video_pages_follow_settings).
+    shown_settings: Option<ShownSettings>,
+    /// The V-sync line's index when the page last showed the settings.
+    shown_vsync: i32,
 }
+
+/// Graphics, Custom's values and the V-sync of Original and of the improved modes, as written.
+type ShownSettings = (GraphicsMode, Option<Enhancements>, [VsyncMode; 2]);
 
 /// The page's spacing (XIIIMenuVideoClientWindow.Created): (LineSpace, YOrg) for `n` lines.
 pub fn line_layout(n: i32) -> (i32, i32) {
@@ -82,7 +96,7 @@ pub fn line_layout(n: i32) -> (i32, i32) {
     (line_space, 27 + line_space)
 }
 
-/// The Display mode line is offered (not on Android: the screen is the window).
+/// The Display line is offered (not on Android: the screen is the window).
 pub const MODE_LINE: bool = !cfg!(target_os = "android");
 
 /// Text of each choice of a line.
@@ -94,8 +108,16 @@ pub fn mode_label(m: FullscreenMode) -> Text {
     }
 }
 
+pub fn graphics_label(m: GraphicsMode) -> Text {
+    match m {
+        GraphicsMode::Original => Text::VideoGraphicsOriginal,
+        GraphicsMode::Enhanced => Text::VideoGraphicsEnhanced,
+        GraphicsMode::Custom => Text::VideoGraphicsCustom,
+    }
+}
+
 /// "100%", "4x"; 1 sample (or no anisotropy) is "Off".
-fn factor_label(v: u32, off: &str) -> String {
+pub(crate) fn factor_label(v: u32, off: &str) -> String {
     if v <= 1 {
         off.to_string()
     } else {
@@ -103,19 +125,30 @@ fn factor_label(v: u32, off: &str) -> String {
     }
 }
 
-/// Text of a shadow quality choice (side of the shadow targets, 0: Auto).
+/// Text of a shadow quality choice (side of the shadow targets, 0: Auto; 256 the original's).
 pub fn shadow_label(v: u32) -> Text {
     match v {
-        256 => Text::VideoShadowsLow,
+        256 => Text::VideoOriginalValue,
         1024 => Text::VideoShadowsHigh,
         2048 => Text::VideoShadowsVeryHigh,
         _ => Text::VideoShadowsAuto,
     }
 }
 
+/// Free space kept on each side of a line's caption (page units across).
+const CAPTION_MARGIN: f32 = 4.0;
+
+/// Text colour of a greyed line (as the Co-op page's greyed settings).
+pub(crate) const GREYED_TEXT: [u8; 4] = [120, 120, 120, 255];
+
+/// The Enhancements button: centred on the page's Default button (408, width 100).
+const BUTTON_X: f32 = 358.0;
+const BUTTON_W: f32 = 200.0;
+
 impl Vm {
-    /// Hook of XIIIMenuVideoClientWindow.Created, ShowWindow and InternalOnKeyEvent (Vm::call):
-    /// the result when handled here, otherwise the arguments back.
+    /// Hook of XIIIMenuVideoClientWindow.Created, Paint, ShowWindow and InternalOnKeyEvent and of
+    /// its lines' BeforePaint (Vm::call): the result when handled here, otherwise the arguments
+    /// back. The Enhancements page is the same class (enhancements_page.rs).
     #[allow(clippy::type_complexity)]
     pub(crate) fn video_menu_call(
         &mut self,
@@ -123,34 +156,53 @@ impl Vm {
         this: ObjId,
         args: Vec<Option<Value>>,
     ) -> std::result::Result<Result<(Value, Vec<Option<Value>>)>, Vec<Option<Value>>> {
+        // Split screen: the pages of the player whose page this is.
+        if !self.improved.video_pages_set_aside.is_empty() {
+            self.video_pages_bring(this);
+        }
         let d = &self.functions[f];
-        // The Texture filter line's caption: the short form when the full one does not fit.
-        if d.name == "BeforePaint" && self.improved.video_menu.page.is_some() {
-            if self.improved.video_menu.anisotropy == Some(this) {
-                return Ok(self.video_menu_caption(f, this, args, Text::VideoTextureFilter, Text::VideoTextureFilterShort));
-            }
-            if self.improved.video_menu.vsync == Some(this) {
-                return Ok(self.video_menu_caption(f, this, args, Text::VideoVsync, Text::VideoVsyncShort));
+        // A line's caption: the short form when the full one does not fit.
+        if d.name == "BeforePaint" {
+            if let Some((long, short)) = self.video_line_caption(this) {
+                return Ok(self.video_menu_caption(f, this, args, long, short));
             }
         }
         if d.state.is_some() || !self.classes[d.owner].name.eq_ignore_ascii_case("XIIIMenuVideoClientWindow") {
             return Err(args);
         }
-        match d.name.as_str() {
+        let args = match self.enhancements_page_call(f, this, args) {
+            Ok(r) => return Ok(r),
+            Err(args) => args,
+        };
+        match self.functions[f].name.as_str() {
             "Created" => {
+                self.video_pages_set_aside_for(this);
                 let r = self.call_inner(f, this, args);
                 if r.is_ok() {
                     self.video_menu_created(this);
                 }
                 Ok(r)
             }
-            // A click on the Graphics line's arrows (XIIIComboControl.InternalOnClick) changes its
-            // Index without a key: the other lines follow before the page is drawn.
+            // A click on an arrow changes a line's Index without a key: the page follows it
+            // before it is drawn.
             "Paint" if self.improved.video_menu.page == Some(this) => {
-                self.video_menu_graphics_sync();
+                // Back from the Enhancements page without a ShowWindow.
+                if self.improved.video_menu.sub_open && self.improved.enhancements_page.page.is_none() {
+                    self.improved.video_menu.sub_open = false;
+                }
+                self.video_menu_sync();
                 Err(args)
             }
             "ShowWindow" if self.improved.video_menu.page == Some(this) => {
+                if self.improved.video_menu.sub_open {
+                    // Back from the Enhancements page: the page's own ShowWindow would put its
+                    // sliders back to their values when it was made.
+                    self.improved.video_menu.sub_open = false;
+                    let kept = self.video_menu_keep_sliders(this);
+                    let r = self.call_inner(f, this, args);
+                    self.video_menu_restore_sliders(this, kept);
+                    return Ok(r);
+                }
                 let r = self.call_inner(f, this, args);
                 self.video_menu_show();
                 Ok(r)
@@ -163,34 +215,59 @@ impl Vm {
                 }
                 let focused = self.propr(this, "FocusedControl").as_object();
                 let default_button = self.propr(this, "DefaultButton").as_object();
+                // Enter sent by a click on the help bar's Accept is always Accept, whatever line
+                // the mouse left the focus on (the page's own Enter on Default would put the
+                // defaults back instead, and on Enhancements open its page again).
+                let from_bar = key == 0x0D && self.improved.help_bar.pressed.is_some();
+                let focused = focused.filter(|_| !from_bar);
                 if matches!(key, 0x0D | 0x01) && focused.is_some() && focused == default_button {
                     let r = self.call_inner(f, this, args);
                     self.video_menu_defaults();
                     return Ok(r);
                 }
+                if matches!(key, 0x0D | 0x01) && focused.is_some() && focused == self.improved.video_menu.enhancements {
+                    self.video_menu_open_enhancements(this);
+                    return Ok(Ok((Value::Bool(true), self.key_event_outs(f, &args))));
+                }
                 if key == 0x0D {
                     self.video_menu_apply();
+                    // From the help bar with the focus on Default: the page's own Enter must
+                    // accept, not put the defaults back.
+                    let held = if from_bar { self.propr(this, "FocusedControl").as_object().filter(|c| Some(*c) == default_button) } else { None };
+                    if held.is_some() {
+                        self.set_prop(this, "FocusedControl", Value::Object(self.improved.video_menu.graphics));
+                    }
+                    // Not in the original, whose Enter goes back to the Options page: the player
+                    // stays on the Video page, made again once the page's own Enter has closed
+                    // it (at the menus' new size; after the new display mode or resolution, if
+                    // one was asked).
+                    let root = self.propr(this, "myRoot").as_object();
+                    let from_pause = self.improved.video_menu.from_pause;
                     let r = self.call_inner(f, this, args);
                     self.improved.video_menu.keep_sizes = false;
+                    let closed = self.gui_local().and_then(|c| self.propr(c, "ActivePage").as_object()) != Some(this);
+                    if let Some(root) = root.filter(|_| closed && r.is_ok()) {
+                        let wait = if self.pending_resize.is_some() || self.pending_display_mode.is_some() { 3 } else { 0 };
+                        self.improved.video_menu.reopen = Some((root, from_pause, wait));
+                        self.video_page_reopen_step();
+                    }
                     return Ok(r);
                 }
                 if matches!(key, 0x25 | 0x27) {
                     let m = self.improved.video_menu.clone();
-                    if let Some(c) = focused.filter(|&c| [m.mode, m.vsync, m.graphics, m.scale, m.msaa, m.anisotropy, m.shadows, m.ui_scale].contains(&Some(c))) {
-                        let n = match self.prop(c, "Items") {
-                            Value::Array(a) => a.len() as i32,
-                            _ => 0,
-                        };
-                        // Greyed quality lines (Graphics: Original) do not change.
-                        if m.enhanced || Some(c) == m.mode || Some(c) == m.vsync || Some(c) == m.graphics {
-                            let i = self.propr(c, "Index").as_int() + if key == 0x25 { -1 } else { 1 };
-                            // Not in the original: the V-sync line goes round (Off after On).
-                            let i = if Some(c) == m.vsync && n > 0 { i.rem_euclid(n) } else { i.clamp(0, (n - 1).max(0)) };
-                            self.combo_select(c, i);
-                            self.video_menu_graphics_sync();
-                        }
+                    if let Some(c) = focused.filter(|&c| [m.mode, m.vsync, m.graphics].contains(&Some(c))) {
+                        let n = self.combo_items(c).len() as i32;
+                        let i = self.propr(c, "Index").as_int() + if key == 0x25 { -1 } else { 1 };
+                        // Not in the original: the V-sync line goes round (Off after On).
+                        let i = if Some(c) == m.vsync && n > 0 { i.rem_euclid(n) } else { i.clamp(0, (n - 1).max(0)) };
+                        self.combo_select(c, i);
+                        self.video_menu_sync();
                         return Ok(Ok((Value::Bool(true), self.key_event_outs(f, &args))));
                     }
+                    // The page's own Resolution line, then what its new value means.
+                    let r = self.call_inner(f, this, args);
+                    self.video_menu_sync();
+                    return Ok(r);
                 }
                 Ok(self.call_inner(f, this, args))
             }
@@ -198,10 +275,124 @@ impl Vm {
         }
     }
 
-    /// XIIIComboControl.BeforePaint of the Texture filter and V-sync lines: the full caption, or its
-    /// short form when the full one is wider than the caption's box (XIIIComboControl.Paint draws it
-    /// with the canvas's SmallFont, PoliceF16, centred in FirstBoxWidth - 32 * fSplitX, its arrow
-    /// beyond), with a margin so that it does not touch the box's edge or the arrow.
+    /// Local split screen: each player has their own in-game menus, so two Video pages (and two
+    /// Enhancements pages) can be open at once. The pages called are those of one player; the
+    /// others' are kept aside (video_pages_set_aside) and brought back when one of their pages
+    /// or lines is called. Without it, the second player's Video page took the first's place:
+    /// the first's lines lost their handling (no Enhancements page, an Enter that only went back
+    /// to the in-game menu).
+    pub(crate) fn video_pages_bring(&mut self, this: ObjId) {
+        let owns = |m: &VideoMenu, e: &crate::enhancements_page::EnhPage| {
+            [m.page, m.vsync, m.graphics, m.mode, m.res, m.enhancements, e.page].contains(&Some(this)) || e.rows.contains(&this)
+        };
+        if owns(&self.improved.video_menu, &self.improved.enhancements_page) {
+            return;
+        }
+        let Some(i) = self.improved.video_pages_set_aside.iter().position(|(m, e)| owns(m, e)) else { return };
+        let (m, e) = self.improved.video_pages_set_aside.remove(i);
+        let current = (std::mem::replace(&mut self.improved.video_menu, m), std::mem::replace(&mut self.improved.enhancements_page, e));
+        if current.0.page.is_some_and(|p| self.alive(p)) {
+            self.improved.video_pages_set_aside.push(current);
+        }
+        self.video_pages_follow_settings();
+    }
+
+    /// The settings written now (what a page shows when it is shown).
+    fn video_settings_now(&mut self) -> ShownSettings {
+        (self.graphics_mode(), self.custom_enhancements(), [self.profile_vsync(false), self.profile_vsync(true)])
+    }
+
+    /// The Graphics line (or Custom's values) was changed on this page and not written yet.
+    pub(crate) fn video_menu_graphics_changed(&self) -> bool {
+        let m = &self.improved.video_menu;
+        m.custom_changed || m.shown_settings.as_ref().is_none_or(|s| s.0 != m.graphics_mode)
+    }
+
+    /// Local split screen: the settings this page shows taken again where another player's page
+    /// wrote new ones since, on every line this player has not changed (Graphics, V-sync and the
+    /// Enhancements page's lines); what this player changed stays. With two pages open, each kept
+    /// the settings of the moment it was shown, and its Enter wrote them back over the other
+    /// player's (anisotropic filtering turned off by one player came back on when the other one
+    /// accepted their own page).
+    fn video_pages_follow_settings(&mut self) {
+        let Some(shown) = self.improved.video_menu.shown_settings else { return };
+        let now = self.video_settings_now();
+        if now == shown {
+            return;
+        }
+        let m = self.improved.video_menu.clone();
+        let vsync_kept = m.vsync.is_some_and(|c| self.propr(c, "Index").as_int() == m.shown_vsync);
+        if !self.video_menu_graphics_changed() {
+            self.improved.video_menu.custom = now.1;
+            self.video_menu_set_graphics(now.0, false, false);
+        }
+        if let (Some(c), true) = (m.vsync, vsync_kept) {
+            self.improved.video_menu.vsync_choices = [None; 2];
+            let mode = now.2[usize::from(self.improved.video_menu.graphics_mode.improved())];
+            self.combo_select(c, mode.index() as i32);
+        }
+        // The Enhancements page: its lines this player has not changed show the new values.
+        if self.improved.enhancements_page.page.is_some_and(|p| self.alive(p)) {
+            let current = self.video_menu_enhancements_shown();
+            self.enhancements_page_follow_values(current);
+        }
+        self.video_menu_shown_now();
+    }
+
+    /// The settings as written now are the ones the page shows.
+    fn video_menu_shown_now(&mut self) {
+        let now = self.video_settings_now();
+        let vsync = self.combo_index(self.improved.video_menu.vsync);
+        let m = &mut self.improved.video_menu;
+        m.shown_settings = Some(now);
+        m.shown_vsync = vsync;
+    }
+
+    /// A Video page `page` is being made: the pages open for another player are set aside
+    /// (their state kept); the same player's earlier page (made again after Enter) is replaced.
+    fn video_pages_set_aside_for(&mut self, page: ObjId) {
+        let mut aside = std::mem::take(&mut self.improved.video_pages_set_aside);
+        aside.retain(|(m, _)| m.page.is_some_and(|p| p != page && self.alive(p)));
+        self.improved.video_pages_set_aside = aside;
+        let Some(old) = self.improved.video_menu.page.filter(|&p| p != page && self.alive(p)) else { return };
+        let root = |vm: &Self, p: ObjId| vm.propr(p, "myRoot").as_object();
+        let (a, b) = (root(self, old), root(self, page));
+        if a.is_none() || a == b || !self.local_split() {
+            return;
+        }
+        let current = (std::mem::take(&mut self.improved.video_menu), std::mem::take(&mut self.improved.enhancements_page));
+        self.improved.video_pages_set_aside.push(current);
+    }
+
+    /// The Video pages set aside that wait to be made again after their Enter
+    /// ([`VideoMenu::reopen`]), each frame.
+    pub(crate) fn video_pages_reopen_set_aside(&mut self) {
+        while let Some(i) = self.improved.video_pages_set_aside.iter().position(|(m, _)| m.reopen.is_some()) {
+            let (m, e) = self.improved.video_pages_set_aside.remove(i);
+            let current = (std::mem::replace(&mut self.improved.video_menu, m), std::mem::replace(&mut self.improved.enhancements_page, e));
+            self.video_page_reopen_step();
+            // The current pages back to the fore, the stepped ones aside (still waiting, or made).
+            let stepped = (std::mem::replace(&mut self.improved.video_menu, current.0), std::mem::replace(&mut self.improved.enhancements_page, current.1));
+            let waits = stepped.0.reopen.is_some();
+            self.improved.video_pages_set_aside.push(stepped);
+            if waits {
+                break;
+            }
+        }
+    }
+
+    /// A line whose caption may need its short form: (full, short).
+    fn video_line_caption(&self, c: ObjId) -> Option<(Text, Text)> {
+        if self.improved.video_menu.page.is_some() && self.improved.video_menu.vsync == Some(c) {
+            return Some((Text::VideoVsync, Text::VideoVsyncShort));
+        }
+        self.enhancements_line_caption(c)
+    }
+
+    /// XIIIComboControl.BeforePaint of a line: the full caption, or its short form when the full
+    /// one is wider than the caption's box (XIIIComboControl.Paint draws it with the canvas's
+    /// SmallFont, PoliceF16, centred in FirstBoxWidth - 32 * fSplitX, its arrow beyond), with a
+    /// margin so that it does not touch the box's edge or the arrow.
     fn video_menu_caption(&mut self, f: usize, combo: ObjId, args: Vec<Option<Value>>, long: Text, short: Text) -> Result<(Value, Vec<Option<Value>>)> {
         let full = self.added_text(long).to_string();
         self.set_prop(combo, "Text", Value::Str(full.clone()));
@@ -224,7 +415,7 @@ impl Vm {
     }
 
     /// Index `i` of combo box `c` selected (XIIIComboControl.SetSelectedIndex: arrows too).
-    fn combo_select(&mut self, c: ObjId, i: i32) {
+    pub(crate) fn combo_select(&mut self, c: ObjId, i: i32) {
         let _ = self.call_named(c, "SetSelectedIndex", vec![Value::Int(i)]);
         // The V-sync line goes round: both arrows stay (SetSelectedIndex hides one at each end).
         if Some(c) == self.improved.video_menu.vsync {
@@ -234,7 +425,7 @@ impl Vm {
     }
 
     /// A combo box like the page's Resolution line (308, width 300, height 29), with `items`.
-    fn video_combo(&mut self, page: ObjId, label: Text, items: Vec<String>) -> Option<ObjId> {
+    pub(crate) fn video_combo(&mut self, page: ObjId, label: Text, items: Vec<String>) -> Option<ObjId> {
         let class = self.class("XIIIComboControl")?;
         let scale = self.page_scale(page);
         let args = vec![Value::Class(Some(class)), Value::Float(308.0), Value::Float(0.0), Value::Float(300.0), Value::Float(29.0 * scale)];
@@ -245,23 +436,35 @@ impl Vm {
         Some(c)
     }
 
+    /// A button like the page's Default (height 29, its border).
+    fn video_button(&mut self, page: ObjId, label: Text, x: f32, w: f32) -> Option<ObjId> {
+        let class = self.class("XIIIButton")?;
+        let args = vec![Value::Class(Some(class)), Value::Float(x), Value::Float(0.0), Value::Float(w), Value::Float(29.0)];
+        let b = self.call_named(page, "CreateControl", args).ok()?.as_object()?;
+        self.set_prop(b, "Text", Value::Str(self.added_text(label).to_string()));
+        self.set_prop(b, "bUseBorder", Value::Bool(true));
+        Some(b)
+    }
+
     /// After Created (PC page, with its Resolution line): the new lines, then all lines laid out.
     fn video_menu_created(&mut self, page: ObjId) {
         self.improved.video_menu = VideoMenu::default();
         let Some(res) = self.propr(page, "ResCombo").as_object() else { return };
-        // Resolution: every mode of the monitor instead of GetAvailableRes's 4:3 list (an empty
-        // list, without modes, keeps the page's own).
-        // The window's own size is in the list even when the monitor has no such mode.
-        // With Graphics: Original, the page's own list (the original's GetAvailableRes).
-        let (w, h) = self.viewport_size_x_y();
-        let res_all = crate::video_settings::resolutions_with_current(self.menu_resolutions(), (w.max(0) as u32, h.max(0) as u32));
-        let mut res_original: Vec<(u32, u32)> = self.combo_items(res).iter().filter_map(|s| parse_res(s)).collect();
-        if res_original.is_empty() {
-            res_original = vs::original_resolutions(&res_all);
+        // Resolution: every mode of the monitor instead of GetAvailableRes's 4:3 list, in every
+        // mode (an empty list, without modes, keeps the page's own). The window's own size is in
+        // the list even when the monitor has no such mode.
+        let (w, h) = self.window_size_x_y();
+        let mut res_all = vs::resolutions_with_current(self.menu_resolutions(), (w.max(0) as u32, h.max(0) as u32));
+        let page_list: Vec<(u32, u32)> = self.combo_items(res).iter().filter_map(|s| parse_res(s)).collect();
+        if res_all.is_empty() {
+            res_all = page_list.clone();
         }
-        let graphics_items = [Text::VideoGraphicsOriginal, Text::VideoGraphicsEnhanced].map(|t| self.added_text(t).to_string()).to_vec();
-        let graphics = self.video_combo(page, Text::VideoGraphics, graphics_items);
-        let off = self.added_text(Text::VideoOff).to_string();
+        // Original: the page's own list, as the original game and earlier versions show it.
+        let mut res_original: Vec<(u32, u32)> = page_list.into_iter().filter(|&(w, h)| enh::original_resolution(w, h)).collect();
+        if res_original.is_empty() {
+            res_original = res_all.iter().copied().filter(|&(w, h)| enh::original_resolution(w, h)).collect();
+        }
+        let graphics = self.video_combo(page, Text::VideoGraphics, Vec::new());
         let mode = if MODE_LINE {
             let items = FullscreenMode::ALL.iter().map(|&m| self.added_text(mode_label(m)).to_string()).collect();
             self.video_combo(page, Text::VideoDisplayMode, items)
@@ -270,186 +473,391 @@ impl Vm {
         };
         let vsync_items = VsyncMode::ALL.map(|m| self.added_text(vsync_label(m)).to_string()).to_vec();
         let vsync = self.video_combo(page, Text::VideoVsync, vsync_items);
-        let caps = self.video_caps.clone();
-        let (scale_choices, msaa_choices, anisotropy_choices) = (caps.render_scale_choices(), caps.msaa_choices(), caps.anisotropy_choices());
-        let scale_items = scale_choices.iter().map(|v| format!("{v}%")).collect();
-        let scale = self.video_combo(page, Text::VideoRenderScale, scale_items);
-        let msaa_items = msaa_choices.iter().map(|&v| factor_label(v, &off)).collect();
-        let msaa = self.video_combo(page, Text::VideoAntialiasing, msaa_items);
-        let aniso_items = anisotropy_choices.iter().map(|&v| factor_label(v, &off)).collect();
-        let anisotropy = self.video_combo(page, Text::VideoTextureFilter, aniso_items);
-        let shadow_choices = vs::shadow_quality_choices();
-        let shadow_items = shadow_choices.iter().map(|&v| self.added_text(shadow_label(v)).to_string()).collect();
-        let shadows = self.video_combo(page, Text::VideoShadows, shadow_items);
-        // Interface size is no longer offered: the menus and the HUD keep the original's size on
-        // every screen (Vm::ui_scale). Without its line the page writes the default back.
-        let ui_scale_choices = vs::ui_scale_choices();
-        let ui_scale = None;
-        let text_color = scale.map(|c| self.prop(c, "TextColor"));
-        self.improved.video_menu = VideoMenu {
-            page: Some(page),
-            mode,
-            scale,
-            msaa,
-            anisotropy,
-            shadows,
-            graphics,
-            vsync,
-            vsync_choices: [None; 2],
-            res: Some(res),
-            enhanced: true,
-            kept: None,
-            res_all,
-            res_original,
-            text_color,
-            ui_scale,
-            scale_choices,
-            msaa_choices,
-            anisotropy_choices,
-            shadow_choices,
-            ui_scale_choices,
-            before: Vec::new(),
-            after: Vec::new(),
-            res_kept: None,
-            keep_sizes: false,
-        };
+        let enhancements = self.video_button(page, Text::VideoEnhancements, BUTTON_X, BUTTON_W);
+        self.improved.video_menu = VideoMenu { page: Some(page), mode, graphics, vsync, res: Some(res), enhancements, res_all, res_original, ..VideoMenu::default() };
+        // The layout of the menus this page is being made in.
+        self.improved.video_menu.layout_hold = None;
         let old: Vec<Option<ObjId>> = self.controls(page);
         let at = old.iter().position(|&c| c == Some(res)).unwrap_or(old.len());
         self.improved.video_menu.before = old[..at].to_vec();
         self.improved.video_menu.after = old.get(at + 1..).unwrap_or(&[]).to_vec();
-        self.video_menu_layout(true);
+        self.video_menu_layout();
         self.video_menu_show();
     }
 
-    /// The page's lines for Graphics `enhanced`, laid out. Enhanced: the lines before
-    /// Resolution, Display mode, V-sync, Graphics, Resolution, the quality lines, then the rest
-    /// (Default). Original: the original page's lines (Brightness, Gamma, Contrast, Resolution,
-    /// Default) and Graphics only, the way back to Enhanced. The other new lines stay in the
-    /// page's Controls (the page initialises its Controls when opened: their style), after the
-    /// shown ones so that the focus highlight (Paint: FindComponentIndex) keeps its place, hidden
-    /// (bVisible) and never focused; their values are kept and come back with Enhanced.
-    fn video_menu_layout(&mut self, enhanced: bool) {
+    /// The page's lines, laid out: Brightness, Gamma, Contrast, Graphics, Display, Resolution,
+    /// V-sync, Enhancements, Default.
+    fn video_menu_layout(&mut self) {
         let m = self.improved.video_menu.clone();
         let (Some(page), Some(res)) = (m.page, m.res) else { return };
-        let all_lines = enhanced;
-        let top = [m.mode, m.vsync];
-        let quality = [m.scale, m.msaa, m.anisotropy, m.shadows, m.ui_scale];
         let mut lines: Vec<Option<ObjId>> = m.before.clone();
-        if all_lines {
-            lines.extend(top.into_iter().flatten().map(Some));
-        }
-        lines.extend(m.graphics.map(Some));
+        lines.extend([m.graphics, m.mode].into_iter().flatten().map(Some));
         lines.push(Some(res));
-        if all_lines {
-            lines.extend(quality.into_iter().flatten().map(Some));
-        }
+        lines.extend([m.vsync, m.enhancements].into_iter().flatten().map(Some));
         lines.extend(m.after.iter().copied());
         let (line_space, y_org) = line_layout(lines.len() as i32);
         self.set_prop(page, "LineSpace", Value::Int(line_space));
         self.set_prop(page, "YOrg", Value::Int(y_org));
         let s = self.page_scale(page);
+        for c in lines.iter().flatten() {
+            self.set_prop(*c, "bVisible", Value::Bool(true));
+            self.set_prop(*c, "bNeverFocus", Value::Bool(false));
+        }
         for (i, c) in lines.iter().enumerate() {
             if let Some(c) = *c {
                 self.set_prop(c, "WinTop", Value::Float((y_org + line_space * i as i32) as f32 * s / 480.0));
             }
         }
-        for c in top.into_iter().chain(quality).flatten() {
-            self.set_prop(c, "bVisible", Value::Bool(all_lines));
-            if !all_lines {
-                lines.push(Some(c));
-                self.set_prop(c, "bNeverFocus", Value::Bool(true));
-            }
-        }
-        for c in top.into_iter().flatten().filter(|_| all_lines) {
-            self.set_prop(c, "bNeverFocus", Value::Bool(false));
-        }
         self.set_prop(page, "Controls", Value::Array(lines.into_iter().map(Value::Object).collect()));
     }
 
-    /// The new lines show the current values (ShowWindow, and after Created).
+    /// The lines show the current values (ShowWindow, and after Created).
     fn video_menu_show(&mut self) {
-        let s = self.video_settings();
+        self.video_layout_hold_begin();
         let m = self.improved.video_menu.clone();
+        let mode = self.graphics_mode();
+        let custom = self.custom_enhancements();
+        let vm = &mut self.improved.video_menu;
+        vm.graphics_mode = mode;
+        vm.custom = custom;
+        vm.custom_changed = false;
+        vm.vsync_choices = [None; 2];
+        vm.clamped = (None, None);
+        vm.sub_open = false;
+        if let Some((_, color)) = vm.res_kept.take() {
+            if let Some(res) = m.res {
+                self.video_menu_grey(res, Some(color));
+            }
+        }
+        self.video_menu_graphics_items();
         if let Some(c) = m.mode {
             let cur = self.menu_fullscreen_mode();
             let i = FullscreenMode::ALL.iter().position(|&x| x == cur).unwrap_or(0);
             self.combo_select(c, i as i32);
         }
-        self.improved.video_menu.vsync_choices = [None; 2];
-        let q = self.shadow_quality();
-        self.improved.video_menu.enhanced = true;
-        self.improved.video_menu.kept = None;
-        self.video_menu_quality(&s);
-        self.video_menu_shadows(q);
-        let enhanced = self.graphics_setting();
-        if let Some(c) = m.graphics {
-            self.combo_select(c, i32::from(enhanced));
+        if let Some(c) = m.vsync {
+            let v = self.profile_vsync(mode.improved());
+            self.combo_select(c, v.index() as i32);
         }
-        self.video_menu_set_graphics(enhanced, Some((s, q)));
+        let (w, h) = self.window_size_x_y();
+        self.video_menu_res_list((w.max(0) as u32, h.max(0) as u32));
+        // Original with a Borderless key runs exclusive fullscreen: the line shows it.
+        if mode == GraphicsMode::Original {
+            self.video_menu_clamp();
+        }
+        self.video_menu_res_borderless();
+        self.video_menu_seen();
+        self.video_menu_shown_now();
+    }
+
+    /// The Graphics line's choices (Custom once made) and its selection.
+    fn video_menu_graphics_items(&mut self) {
+        let m = self.improved.video_menu.clone();
+        let Some(c) = m.graphics else { return };
+        let modes: Vec<GraphicsMode> = GraphicsMode::ALL.into_iter().filter(|&g| g != GraphicsMode::Custom || m.custom.is_some()).collect();
+        let items = modes.iter().map(|&g| Value::Str(self.added_text(graphics_label(g)).to_string())).collect();
+        self.set_prop(c, "Items", Value::Array(items));
+        let i = modes.iter().position(|&g| g == m.graphics_mode).unwrap_or(0);
+        self.combo_select(c, i as i32);
+    }
+
+    fn video_menu_graphics_shown(&self) -> GraphicsMode {
+        let m = &self.improved.video_menu;
+        m.graphics.and_then(|c| GraphicsMode::ALL.get(self.propr(c, "Index").as_int().max(0) as usize).copied()).unwrap_or(m.graphics_mode)
+    }
+
+    fn combo_index(&self, c: Option<ObjId>) -> i32 {
+        c.map_or(-1, |c| self.propr(c, "Index").as_int())
+    }
+
+    fn video_menu_seen(&mut self) {
+        let m = self.improved.video_menu.clone();
+        self.improved.video_menu.seen = [self.combo_index(m.graphics), self.combo_index(m.mode), self.combo_index(m.res)];
     }
 
     /// Items of a combo box.
-    fn combo_items(&self, c: ObjId) -> Vec<String> {
+    pub(crate) fn combo_items(&self, c: ObjId) -> Vec<String> {
         match self.prop(c, "Items") {
             Value::Array(a) => a.iter().filter_map(|v| if let Value::Str(s) = v { Some(s.to_string()) } else { None }).collect(),
             _ => Vec::new(),
         }
     }
 
-    /// The Graphics line's Index changed (key or click): the page follows it.
-    fn video_menu_graphics_sync(&mut self) {
-        let Some(c) = self.improved.video_menu.graphics else { return };
-        let on = self.propr(c, "Index").as_int() == 1;
-        if on != self.improved.video_menu.enhanced {
-            self.video_menu_set_graphics(on, None);
-        }
-        self.video_menu_res_borderless();
+    /// The Resolution line's value on the page.
+    fn video_menu_res_shown(&self) -> Option<(u32, u32)> {
+        let res = self.improved.video_menu.res?;
+        self.combo_items(res).get(self.propr(res, "Index").as_int().max(0) as usize).and_then(|s| parse_res(s))
     }
 
-    /// The Display mode line's value on the page (None without the line).
+    /// A line changed (key or click): what it means for the others.
+    fn video_menu_sync(&mut self) {
+        let m = self.improved.video_menu.clone();
+        let now = [self.combo_index(m.graphics), self.combo_index(m.mode), self.combo_index(m.res)];
+        if now[0] != m.seen[0] {
+            let to = self.video_menu_graphics_shown();
+            self.video_menu_set_graphics(to, true, false);
+        }
+        if now[1] != m.seen[1] {
+            self.improved.video_menu.clamped.0 = None;
+            if self.improved.video_menu.graphics_mode == GraphicsMode::Original && self.video_menu_mode_shown() == Some(FullscreenMode::Borderless) {
+                self.video_menu_custom_from_current();
+            }
+        }
+        if now[2] != m.seen[2] && self.improved.video_menu.res_kept.is_none() {
+            self.improved.video_menu.clamped.1 = None;
+            let original = self.video_menu_res_shown().map_or(true, |(w, h)| enh::original_resolution(w, h));
+            if self.improved.video_menu.graphics_mode == GraphicsMode::Original && !original {
+                self.video_menu_custom_from_current();
+            }
+        }
+        self.video_menu_res_borderless();
+        self.video_menu_seen();
+    }
+
+    /// Graphics `to` chosen on the page: V-sync shows that mode's preference, Original shows the
+    /// original's display and resolution, and another mode gives back the ones Original changed
+    /// (`restore`). Nothing is applied before Enter, unless `apply` (the Enhancements page's own
+    /// Enter).
+    fn video_menu_set_graphics(&mut self, to: GraphicsMode, restore: bool, apply: bool) {
+        let m = self.improved.video_menu.clone();
+        let from = m.graphics_mode;
+        if let Some(c) = m.vsync {
+            let shown = VsyncMode::from_index(self.propr(c, "Index").as_int());
+            self.improved.video_menu.vsync_choices[usize::from(from.improved())] = (shown != self.profile_vsync(from.improved())).then_some(shown);
+            let mode = self.improved.video_menu.vsync_choices[usize::from(to.improved())].unwrap_or_else(|| self.profile_vsync(to.improved()));
+            self.combo_select(c, mode.index() as i32);
+        }
+        // The Resolution line's own choice (not the desktop's size it shows while greyed).
+        self.video_menu_res_ungrey();
+        let shown = self.video_menu_res_shown();
+        self.improved.video_menu.graphics_mode = to;
+        // The list of the mode, on the same size (or the nearest).
+        if let Some(size) = shown {
+            self.video_menu_res_list(size);
+        }
+        if to == GraphicsMode::Original {
+            self.video_menu_clamp();
+        } else if from == GraphicsMode::Original {
+            let clamped = std::mem::take(&mut self.improved.video_menu.clamped);
+            if restore {
+                if let (Some(c), Some(i)) = (m.mode, clamped.0) {
+                    self.combo_select(c, i);
+                }
+                if let Some(size) = clamped.1 {
+                    self.video_menu_res_list(size);
+                }
+            }
+        }
+        self.video_menu_graphics_items();
+        self.video_menu_res_borderless();
+        self.video_menu_seen();
+        if apply {
+            self.video_menu_apply_graphics();
+        }
+    }
+
+    /// The Display and Resolution lines on Original's values (exclusive fullscreen, one of the
+    /// original's sizes), what was changed kept in `clamped`.
+    fn video_menu_clamp(&mut self) {
+        let m = self.improved.video_menu.clone();
+        if let Some(c) = m.mode.filter(|_| self.video_menu_mode_shown() == Some(FullscreenMode::Borderless)) {
+            self.improved.video_menu.clamped.0 = Some(self.propr(c, "Index").as_int());
+            let i = FullscreenMode::ALL.iter().position(|&x| x == FullscreenMode::Exclusive).unwrap_or(0);
+            self.combo_select(c, i as i32);
+        }
+        if let Some((w, h)) = self.video_menu_res_shown() {
+            if !enh::original_resolution(w, h) {
+                if let Some(j) = vs::nearest_resolution(&m.res_original, (w, h)) {
+                    self.improved.video_menu.clamped.1 = Some((w, h));
+                    self.video_menu_res_list(m.res_original[j]);
+                }
+            }
+        }
+    }
+
+    /// The Resolution line's list for Graphics as chosen: with Original, the original's sizes
+    /// (640 x 480 up to 1600 x 1200, the page's own list) then the monitor's larger ones, which
+    /// make the page Custom; with Enhanced or Custom, every mode of the monitor. Earlier
+    /// versions' Original list had no size between the original's: the monitor's 720 x 480 next
+    /// to 640 x 480 made the page Custom at the first step.
+    pub(crate) fn video_menu_res_choices(&self, mode: GraphicsMode) -> Vec<(u32, u32)> {
+        let m = &self.improved.video_menu;
+        if mode != GraphicsMode::Original || m.res_original.is_empty() {
+            return m.res_all.clone();
+        }
+        let mut list = m.res_original.clone();
+        list.extend(m.res_all.iter().copied().filter(|&r| above_original(r)));
+        list
+    }
+
+    /// The Resolution line shows the list of Graphics as chosen, on `size` (or the nearest).
+    fn video_menu_res_list(&mut self, size: (u32, u32)) {
+        let m = self.improved.video_menu.clone();
+        let Some(res) = m.res else { return };
+        let list = self.video_menu_res_choices(m.graphics_mode);
+        if list.is_empty() {
+            return;
+        }
+        let i = vs::nearest_resolution(&list, size).unwrap_or(0) as i32;
+        let items = list.iter().map(|(w, h)| Value::Str(format!("{w}x{h}"))).collect();
+        self.set_prop(res, "Items", Value::Array(items));
+        self.combo_select(res, i);
+        if let Some(page) = m.page {
+            self.set_prop(page, "OnRes", Value::Int(i));
+        }
+    }
+
+    /// The Resolution line given back its choice and colour if it was greyed on the desktop's
+    /// size (Borderless).
+    fn video_menu_res_ungrey(&mut self) {
+        let m = self.improved.video_menu.clone();
+        let (Some(res), Some((size, color))) = (m.res, m.res_kept) else { return };
+        self.improved.video_menu.res_kept = None;
+        self.video_menu_grey(res, Some(color));
+        self.video_menu_res_list(size);
+    }
+
+    /// A setting the original does not have chosen on the page: Custom, starting from the mode
+    /// chosen (Custom's own values when it is Custom already).
+    fn video_menu_custom_from_current(&mut self) {
+        let m = self.improved.video_menu.clone();
+        if m.graphics_mode == GraphicsMode::Custom {
+            return;
+        }
+        self.improved.video_menu.custom = Some(Enhancements::of_mode(m.graphics_mode, None));
+        self.improved.video_menu.custom_changed = true;
+        self.improved.video_menu.clamped = (None, None);
+        self.video_menu_set_graphics(GraphicsMode::Custom, false, false);
+    }
+
+    /// The values the Enhancements page shows for the mode chosen.
+    pub(crate) fn video_menu_enhancements_shown(&self) -> Enhancements {
+        let m = &self.improved.video_menu;
+        Enhancements::of_mode(m.graphics_mode, m.custom)
+    }
+
+    /// The Enhancements page accepted (its Enter) with `values`: if they differ from the mode's,
+    /// they are Custom's, the page is Custom, and Graphics is applied and written at once.
+    pub(crate) fn video_menu_enhancements_accepted(&mut self, values: Enhancements, changed: bool) {
+        if !changed {
+            return;
+        }
+        self.improved.video_menu.custom = Some(values);
+        self.improved.video_menu.custom_changed = true;
+        self.improved.video_menu.clamped = (None, None);
+        self.video_menu_set_graphics(GraphicsMode::Custom, false, true);
+    }
+
+    /// The menus' size or shape accepted on the Enhancements page differs from the one the pages
+    /// were opened with: both pages are closed, and made again with it at once, the Enhancements
+    /// page back on the same line (`top`, `focus`). False when nothing had to change.
+    pub(crate) fn video_pages_rebuild(&mut self, sub: ObjId, top: usize, focus: usize) -> bool {
+        let m = self.improved.video_menu.clone();
+        let wanted = (self.graphics_mode().improved(), self.graphics_enhancements().menus_scaled);
+        let (Some(page), Some(held)) = (m.page, m.layout_hold) else { return false };
+        if held == wanted {
+            return false;
+        }
+        let Some(root) = self.propr(page, "myRoot").as_object() else { return false };
+        self.improved.enhancements_page.page = None;
+        let _ = sub;
+        let _ = self.call_named(root, "CloseMenu", vec![Value::Bool(true)]);
+        let _ = self.call_named(root, "CloseMenu", vec![Value::Bool(true)]);
+        self.improved.video_menu.reopen = Some((root, m.from_pause, 0));
+        self.video_page_reopen_step();
+        // The Enhancements page again over the new Video page.
+        if let Some(page) = self.improved.video_menu.page.filter(|&p| p != page) {
+            let values = self.video_menu_enhancements_shown();
+            if self.open_enhancements_page(page, values) {
+                self.improved.video_menu.sub_open = true;
+                self.enhancements_page_place(top, focus);
+            }
+        }
+        true
+    }
+
+    /// The Video page asked again ([`VideoMenu::reopen`]) is opened once its wait is over (each
+    /// frame, Vm::refresh_graphics): the menus first take their new layout.
+    pub(crate) fn video_page_reopen_step(&mut self) {
+        let Some((root, from_pause, wait)) = self.improved.video_menu.reopen else { return };
+        if wait > 0 {
+            self.improved.video_menu.reopen = Some((root, from_pause, wait - 1));
+            return;
+        }
+        self.improved.video_menu.reopen = None;
+        if self.objects.get(root).is_none_or(|o| o.is_none()) {
+            return;
+        }
+        self.improved.video_menu.layout_hold = None;
+        self.refresh_graphics();
+        self.pause_video_open_page(root, from_pause);
+    }
+
+    /// The page is the other machine's player's (lockstep co-op: made here too, as every
+    /// player's menus are): its choices change that machine's display, not this one's.
+    pub(crate) fn video_page_foreign(&mut self) -> bool {
+        self.improved.video_menu.page.and_then(|p| self.page_owner(p)).is_some_and(|pc| self.lockstep_foreign(pc))
+    }
+
+    /// Graphics as chosen on the page applied and written (the Enhancements page's Enter), with
+    /// the display mode it asks for (Original has no borderless mode).
+    fn video_menu_apply_graphics(&mut self) {
+        if self.video_page_foreign() {
+            return;
+        }
+        let m = self.improved.video_menu.clone();
+        let was = self.current_fullscreen_mode();
+        self.set_graphics_mode(m.graphics_mode, m.custom.filter(|_| m.custom_changed));
+        if let Some(c) = self.config.as_mut() {
+            c.flush();
+        }
+        self.improved.video_menu.custom_changed = false;
+        // Graphics and Custom as written are the page's (its V-sync line waits for its Enter).
+        let written = self.video_settings_now();
+        self.improved.video_menu.shown_settings = Some(written);
+        let now = self.current_fullscreen_mode();
+        if now != was {
+            self.pending_display_mode = Some(now);
+        }
+    }
+
+    /// The Display line's value on the page (None without the line).
     fn video_menu_mode_shown(&self) -> Option<FullscreenMode> {
         let c = self.improved.video_menu.mode?;
         FullscreenMode::ALL.get(self.propr(c, "Index").as_int().max(0) as usize).copied()
     }
 
-    /// Graphics: Enhanced with the Display mode line on Borderless: the Resolution line is greyed
-    /// (a borderless window covers the desktop, whatever the size) and shows the desktop's size;
-    /// another mode gives the line and its choice back. Graphics: Original never greys it here
-    /// (its fullscreen is exclusive).
+    /// Enhanced or Custom with the Display line on Borderless: the Resolution line is greyed (a
+    /// borderless window covers the desktop, whatever the size) and shows the desktop's size;
+    /// another mode gives the line and its choice back.
     fn video_menu_res_borderless(&mut self) {
         let m = self.improved.video_menu.clone();
         let Some(res) = m.res else { return };
-        let borderless = m.enhanced && self.video_menu_mode_shown() == Some(FullscreenMode::Borderless);
+        let borderless = m.graphics_mode.improved() && self.video_menu_mode_shown() == Some(FullscreenMode::Borderless);
         match (borderless, m.res_kept) {
             (true, None) => {
                 let desktop = self.screen_native.unwrap_or_else(|| {
-                    let (w, h) = self.viewport_size_x_y();
+                    let (w, h) = self.window_size_x_y();
                     (w.max(0) as u32, h.max(0) as u32)
                 });
                 let shown: Vec<(u32, u32)> = self.combo_items(res).iter().filter_map(|s| parse_res(s)).collect();
                 let i = vs::nearest_resolution(&shown, desktop).unwrap_or(0) as i32;
-                self.improved.video_menu.res_kept = Some((self.propr(res, "Index").as_int(), self.prop(res, "TextColor")));
+                let kept = self.video_menu_res_shown().unwrap_or(desktop);
+                self.improved.video_menu.res_kept = Some((kept, self.prop(res, "TextColor")));
                 self.combo_select(res, i);
                 if let Some(page) = m.page {
                     self.set_prop(page, "OnRes", Value::Int(i));
                 }
                 self.video_menu_grey(res, None);
             }
-            (false, Some((i, color))) => {
-                self.improved.video_menu.res_kept = None;
-                self.video_menu_grey(res, Some(color));
-                self.combo_select(res, i);
-                if let Some(page) = m.page {
-                    self.set_prop(page, "OnRes", Value::Int(i));
-                }
-            }
+            (false, Some(_)) => self.video_menu_res_ungrey(),
             _ => {}
         }
     }
 
     /// A line greyed (None: no focus, no input, no arrows, the greyed colour) or given back with
     /// its text colour (its arrows come back with its next combo_select).
-    fn video_menu_grey(&mut self, c: ObjId, color: Option<Value>) {
+    pub(crate) fn video_menu_grey(&mut self, c: ObjId, color: Option<Value>) {
         let greyed = color.is_none();
         self.set_prop(c, "bNeverFocus", Value::Bool(greyed));
         self.set_prop(c, "bAcceptsInput", Value::Bool(!greyed));
@@ -460,143 +868,60 @@ impl Vm {
         self.set_prop(c, "TextColor", color.unwrap_or_else(|| crate::canvas::color_value(GREYED_TEXT)));
     }
 
-    /// The page shown with Graphics `enhanced`: Resolution's list, the quality lines' values
-    /// (Enhanced: those kept while Original was chosen, or `values`; Original: the original's,
-    /// greyed, while `values`, or else the values on the lines, are kept).
-    fn video_menu_set_graphics(&mut self, enhanced: bool, values: Option<(VideoSettings, u32)>) {
-        // The Resolution line greyed for Borderless is given back first (its selection is
-        // chosen again below), then greyed again if it still applies.
-        if let (Some(res), Some((_, color))) = (self.improved.video_menu.res, self.improved.video_menu.res_kept.take()) {
-            self.video_menu_grey(res, Some(color));
+    /// Default (after the page's own, which puts the sliders back): Graphics back to Original
+    /// from Original, otherwise Enhanced (Custom's values stay), V-sync on.
+    fn video_menu_defaults(&mut self) {
+        let to = if self.improved.video_menu.graphics_mode == GraphicsMode::Original { GraphicsMode::Original } else { GraphicsMode::Enhanced };
+        self.video_menu_set_graphics(to, true, false);
+        if let Some(c) = self.improved.video_menu.vsync {
+            self.combo_select(c, vs::vsync_profile_default(to.improved()).index() as i32);
         }
-        let m = self.improved.video_menu.clone();
-        if let Some(c) = m.vsync {
-            if values.is_none() {
-                let shown = VsyncMode::from_index(self.propr(c, "Index").as_int());
-                self.improved.video_menu.vsync_choices[m.enhanced as usize] =
-                    (shown != self.profile_vsync(m.enhanced)).then_some(shown);
+    }
+
+    /// The Enhancements button: its page opened over this one.
+    fn video_menu_open_enhancements(&mut self, page: ObjId) {
+        let values = self.video_menu_enhancements_shown();
+        if self.open_enhancements_page(page, values) {
+            self.improved.video_menu.sub_open = true;
+        }
+    }
+
+    /// The page's sliders and the values Escape puts back, before its own ShowWindow.
+    fn video_menu_keep_sliders(&mut self, page: ObjId) -> Vec<(String, Value)> {
+        let mut kept = Vec::new();
+        for name in ["OldBright", "OldGamma", "OldContrast", "OnRes"] {
+            kept.push((name.to_string(), self.prop(page, name)));
+        }
+        for name in ["BrightnessSlider", "GammaSlider", "ContrastSlider"] {
+            if let Some(s) = self.propr(page, name).as_object() {
+                let v = self.call_named(s, "GetValue", Vec::new()).unwrap_or(Value::Float(0.0));
+                kept.push((name.to_string(), v));
             }
-            let mode = m.vsync_choices[enhanced as usize].unwrap_or_else(|| self.profile_vsync(enhanced));
-            self.combo_select(c, mode.index() as i32);
         }
-        if !enhanced && m.enhanced {
-            let shown = self.video_menu_chosen().map(|(_, s)| (s, self.video_menu_shadow_chosen()));
-            self.improved.video_menu.kept = values.or(shown);
+        if let Some(res) = self.improved.video_menu.res {
+            kept.push(("ResIndex".to_string(), Value::Int(self.propr(res, "Index").as_int())));
         }
-        self.improved.video_menu.enhanced = enhanced;
-        self.video_menu_layout(enhanced);
-        // Resolution: the list of the mode, the selection kept or the nearest size.
-        if let Some(res) = m.res {
-            let list = if enhanced { &m.res_all } else { &m.res_original };
-            if !list.is_empty() {
-                // Page shown or back to Enhanced: the window's size; switched to Original: the
-                // original's size nearest to the one on the line.
-                let shown = self.combo_items(res);
-                let on_line = shown.get(self.propr(res, "Index").as_int().max(0) as usize).and_then(|s| parse_res(s));
-                let cur = on_line.filter(|_| values.is_none() && !enhanced).unwrap_or_else(|| {
-                    let (w, h) = self.viewport_size_x_y();
-                    (w.max(0) as u32, h.max(0) as u32)
-                });
-                let i = vs::nearest_resolution(list, cur).unwrap_or(0) as i32;
-                let items = list.iter().map(|(w, h)| Value::Str(format!("{w}x{h}"))).collect();
-                self.set_prop(res, "Items", Value::Array(items));
-                self.combo_select(res, i);
-                if let Some(page) = m.page {
-                    self.set_prop(page, "OnRes", Value::Int(i));
+        kept
+    }
+
+    fn video_menu_restore_sliders(&mut self, page: ObjId, kept: Vec<(String, Value)>) {
+        for (name, v) in kept {
+            match name.as_str() {
+                "BrightnessSlider" | "GammaSlider" | "ContrastSlider" => {
+                    if let Some(s) = self.propr(page, &name).as_object() {
+                        let _ = self.call_named(s, "SetValue", vec![v]);
+                    }
                 }
-            }
-        }
-        let lines = [m.scale, m.msaa, m.anisotropy, m.shadows, m.ui_scale];
-        if enhanced {
-            if let Some((s, q)) = self.improved.video_menu.kept.take().or(values) {
-                self.video_menu_quality(&s);
-                self.video_menu_shadows(q);
-            }
-            for c in lines.into_iter().flatten() {
-                self.set_prop(c, "bNeverFocus", Value::Bool(false));
-                self.set_prop(c, "bAcceptsInput", Value::Bool(true));
-                if let Some(t) = m.text_color.clone() {
-                    self.set_prop(c, "TextColor", t);
+                "ResIndex" => {
+                    if let Some(res) = self.improved.video_menu.res {
+                        self.combo_select(res, v.as_int());
+                    }
                 }
-                // The arrows back (SetSelectedIndex sets them from the index).
-                let i = self.propr(c, "Index").as_int();
-                self.combo_select(c, i);
-            }
-        } else {
-            self.video_menu_quality(&original_look());
-            self.video_menu_shadows(ORIGINAL_SHADOWS);
-            for c in lines.into_iter().flatten() {
-                self.set_prop(c, "bNeverFocus", Value::Bool(true));
-                self.set_prop(c, "bAcceptsInput", Value::Bool(false));
-                self.set_prop(c, "bShowLeftArrow", Value::Bool(false));
-                self.set_prop(c, "bShowRightArrow", Value::Bool(false));
-                self.set_prop(c, "TextColor", crate::canvas::color_value(GREYED_TEXT));
+                _ => self.set_prop(page, &name, v),
             }
         }
         self.video_menu_res_borderless();
-    }
-
-    /// Shadows line's value on the page.
-    fn video_menu_shadow_chosen(&self) -> u32 {
-        let m = &self.improved.video_menu;
-        m.shadows.and_then(|c| m.shadow_choices.get(self.propr(c, "Index").as_int().max(0) as usize).copied()).unwrap_or(0)
-    }
-
-    fn video_menu_shadows(&mut self, quality: u32) {
-        let m = self.improved.video_menu.clone();
-        if let Some(c) = m.shadows {
-            self.combo_select(c, m.shadow_choices.iter().position(|&v| v == quality).unwrap_or(0) as i32);
-        }
-    }
-
-    fn video_menu_quality(&mut self, s: &VideoSettings) {
-        let m = self.improved.video_menu.clone();
-        for (c, choices, v) in [
-            (m.scale, m.scale_choices, s.render_scale),
-            (m.msaa, m.msaa_choices, s.msaa),
-            (m.anisotropy, m.anisotropy_choices, s.anisotropy),
-            (m.ui_scale, m.ui_scale_choices, s.ui_scale),
-        ] {
-            if let Some(c) = c {
-                self.combo_select(c, vs::closest_index(&choices, v) as i32);
-            }
-        }
-    }
-
-    /// Default: the quality lines back to their defaults (the display mode and Graphics stay;
-    /// with Original, the kept values go back to theirs, the greyed lines still show the original's).
-    fn video_menu_defaults(&mut self) {
-        // With Original the V-sync line is hidden: Default leaves it, as the original's page.
-        if let Some(c) = self.improved.video_menu.vsync.filter(|_| self.improved.video_menu.enhanced) {
-            let mode = vs::vsync_profile_default(self.improved.video_menu.enhanced);
-            self.combo_select(c, mode.index() as i32);
-        }
-        if !self.improved.video_menu.enhanced {
-            self.improved.video_menu.kept = Some((VideoSettings::default(), 0));
-            return;
-        }
-        self.video_menu_quality(&VideoSettings::default());
-        self.video_menu_shadows(0);
-    }
-
-    /// The values on the page's lines (with Graphics: Original they show the original's; Enter
-    /// writes the kept ones instead).
-    pub fn video_menu_chosen(&mut self) -> Option<(Option<FullscreenMode>, VideoSettings)> {
-        let m = self.improved.video_menu.clone();
-        m.page?;
-        let pick = |vm: &Self, c: Option<ObjId>, choices: &[u32], fallback: u32| {
-            c.and_then(|c| choices.get(vm.propr(c, "Index").as_int().max(0) as usize).copied()).unwrap_or(fallback)
-        };
-        let d = VideoSettings::default();
-        let mode = m.mode.and_then(|c| FullscreenMode::ALL.get(self.propr(c, "Index").as_int().max(0) as usize).copied());
-        let s = VideoSettings {
-            fullscreen_mode: None,
-            render_scale: pick(self, m.scale, &m.scale_choices, d.render_scale),
-            msaa: pick(self, m.msaa, &m.msaa_choices, d.msaa),
-            anisotropy: pick(self, m.anisotropy, &m.anisotropy_choices, d.anisotropy),
-            ui_scale: pick(self, m.ui_scale, &m.ui_scale_choices, d.ui_scale),
-        };
-        Some((mode, s))
+        self.video_menu_seen();
     }
 
     /// Enter: the values written; a new display mode asked of the display, the window's state
@@ -607,37 +932,32 @@ impl Vm {
         if self.improved.video_menu.page.and_then(|p| self.page_owner(p)).is_some_and(|pc| self.lockstep_foreign(pc)) {
             return;
         }
-        let Some((mode, mut s)) = self.video_menu_chosen() else { return };
-        // Graphics: Original keeps the Enhanced values as they were (the lines show the original's).
-        let enhanced = self.improved.video_menu.enhanced;
-        // Borderless (its Resolution line greyed): the page's SETRES keeps the saved sizes.
-        self.improved.video_menu.keep_sizes = self.improved.video_menu.res_kept.is_some();
-        let mut shadow = self.video_menu_shadow_chosen();
-        if !enhanced {
-            let (k, q) = match self.improved.video_menu.kept {
-                Some(k) => k,
-                None => (self.video_settings(), self.shadow_quality()),
-            };
-            s = k;
-            shadow = q;
+        let m = self.improved.video_menu.clone();
+        if m.page.is_none() {
+            return;
         }
-        // The window's mode now, and the line's value when the page was shown (they differ
-        // for a Borderless key run exclusive by Graphics: Original).
+        let mode = self.video_menu_mode_shown();
+        crate::video_settings::journal(&format!("Video page: Enter, Graphics {:?}, display {mode:?}", m.graphics_mode));
+        // Borderless (its Resolution line greyed): the page's SETRES keeps the saved sizes.
+        self.improved.video_menu.keep_sizes = m.res_kept.is_some();
+        // The window's mode now, and the line's value when the page was shown.
         let was = self.current_fullscreen_mode();
         let shown = self.menu_fullscreen_mode();
-        if let Some(mode) = mode.filter(|&m| m != shown) {
-            s.fullscreen_mode = Some(mode);
+        // A Borderless key Original shows as full screen stays (for Enhanced or Custom again).
+        if let Some(mode) = mode.filter(|&x| x != shown && m.clamped.0.is_none()) {
+            self.set_fullscreen_mode_key(mode);
             self.fullscreen = mode.is_fullscreen();
+        }
+        // Local split screen: only what this player changed on the page is written, over the
+        // settings as they are now (another player's page may have written some since this one
+        // was shown: video_pages_follow_settings). Alone, what the page shows is what is written.
+        let all = false;
+        let graphics_changed = all || self.video_menu_graphics_changed();
+        if graphics_changed {
+            let custom = m.custom.filter(|_| m.custom_changed);
+            self.set_graphics_mode(m.graphics_mode, custom);
         } else {
-            // Unchanged: the key keeps its value (absent: the original behaviour).
-            s.fullscreen_mode = self.video_settings().fullscreen_mode;
-        }
-        self.set_video_settings(&s);
-        if self.improved.video_menu.shadows.is_some() {
-            self.set_shadow_quality(shadow);
-        }
-        if self.improved.video_menu.graphics.is_some() {
-            self.set_graphics_setting(enhanced);
+            self.refresh_graphics();
         }
         // A new display mode asked of the display: the line's, or Graphics' own (Original has
         // no borderless mode: from Borderless it goes exclusive, as from exclusive fullscreen).
@@ -645,9 +965,11 @@ impl Vm {
         if now != was {
             self.pending_display_mode = Some(now);
         }
-        if let Some(c) = self.improved.video_menu.vsync {
+        let vsync_changed = all || graphics_changed || self.combo_index(m.vsync) != m.shown_vsync;
+        if let Some(c) = m.vsync.filter(|_| vsync_changed) {
+            let improved = m.graphics_mode.improved();
             let mut choices = self.improved.video_menu.vsync_choices;
-            choices[enhanced as usize] = Some(VsyncMode::from_index(self.propr(c, "Index").as_int()));
+            choices[usize::from(improved)] = Some(VsyncMode::from_index(self.propr(c, "Index").as_int()));
             for (profile, choice) in [false, true].into_iter().zip(choices) {
                 if let Some(mode) = choice {
                     if mode != self.profile_vsync(profile) {
@@ -657,21 +979,9 @@ impl Vm {
             }
             self.refresh_vsync();
         }
+        self.improved.video_menu.custom_changed = false;
+        self.video_menu_shown_now();
     }
-}
-
-/// Free space kept on each side of the Texture filter line's caption (page units across).
-const CAPTION_MARGIN: f32 = 4.0;
-
-/// Text colour of a greyed line (as the Co-op page's greyed settings).
-const GREYED_TEXT: [u8; 4] = [120, 120, 120, 255];
-
-/// Shadows line with Graphics: Original: the original's 256 x 256 targets (Low).
-const ORIGINAL_SHADOWS: u32 = 256;
-
-/// What the quality lines show with Graphics: Original: the original game's values.
-fn original_look() -> VideoSettings {
-    VideoSettings { fullscreen_mode: None, render_scale: 100, msaa: 1, anisotropy: 1, ui_scale: vs::UI_SCALE_DEFAULT }
 }
 
 /// The V-sync line's label of a mode.
@@ -682,6 +992,12 @@ fn vsync_label(mode: VsyncMode) -> Text {
     }
 }
 
+/// A size past the original's largest, 1600 x 1200, in the list's order (wider, or as wide and
+/// taller): offered after the original's sizes with Original, where it makes the page Custom.
+pub(crate) fn above_original((w, h): (u32, u32)) -> bool {
+    w > 1600 || (w == 1600 && h > 1200)
+}
+
 /// "1024x768" read.
 fn parse_res(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.trim().split_once(['x', 'X'])?;
@@ -689,296 +1005,5 @@ fn parse_res(s: &str) -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layout_formula() {
-        // The original page: 5 lines (Brightness, Gamma, Contrast, Resolution, Default).
-        assert_eq!(line_layout(5), (66, 93));
-        // With the five new lines, every line still fits in the 370-unit panel (55 to 425).
-        let (ls, y) = line_layout(10);
-        assert_eq!((ls, y), (36, 63));
-        assert!(y + 9 * ls + 29 <= 425);
-        // With the seven new lines (Graphics included): 12 lines, still in the panel.
-        let (ls, y) = line_layout(11);
-        assert!(y + 10 * ls + 29 <= 425 && ls >= 29, "{ls} {y}");
-        // With V-sync too: 12 lines on PC, 11 on Android (no Display mode line).
-        let (ls, y) = line_layout(12);
-        assert!(y + 11 * ls + 29 <= 425 && ls >= 29, "{ls} {y}");
-        let (ls, y) = line_layout(9);
-        assert!(y + 8 * ls + 29 <= 425 && ls >= 29);
-    }
-
-    /// The page made by the game's own Created: with Graphics: Original only the original page's lines and Graphics are
-    /// shown (Display mode, V-sync and the quality lines hidden, after them in its Controls, never focused); with
-    /// Enhanced every new line. Switching back and forth keeps the values of the hidden lines. Needs OXIII_GAME.
-    #[test]
-    fn original_shows_the_original_lines_and_graphics() {
-        let Some(game) = openxiii_package::env::var_os("OXIII_GAME").map(std::path::PathBuf::from).filter(|g| g.join("System").is_dir()) else {
-            eprintln!("OXIII_GAME not set: nothing to check");
-            return;
-        };
-        let mut vm = Vm::new();
-        vm.ipdrv.offline = true;
-        vm.load_dir(&game.join("System")).unwrap();
-        let root_class = vm.class("XIIIRootWindow").expect("XIIIRootWindow");
-        let root = vm.exec_new(None, None, 0, Some(root_class)).0.expect("new XIIIRootWindow");
-        vm.set_prop(root, "fTextureScaleFactorForConsole", Value::Float(1.0));
-        let class = vm.class("XIIIMenuVideoClientWindow").expect("XIIIMenuVideoClientWindow");
-        let page = vm.exec_new(None, None, 0, Some(class)).0.expect("new XIIIMenuVideoClientWindow");
-        vm.set_prop(page, "myRoot", Value::Object(Some(root)));
-        let _ = vm.call_named(page, "Created", Vec::new());
-        let m = vm.improved.video_menu.clone();
-        assert_eq!(m.page, Some(page), "the page's new lines were made");
-        let graphics = m.graphics.expect("Graphics line");
-        let added = [m.mode, m.vsync, m.scale, m.msaa, m.anisotropy, m.shadows].into_iter().flatten().collect::<Vec<_>>();
-        assert!(added.len() >= 5 && m.vsync.is_some(), "{added:?}");
-        let lines = |vm: &Vm| vm.controls(page).into_iter().flatten().filter(|&c| vm.propr(c, "bVisible").as_bool()).collect::<Vec<ObjId>>();
-        let placed = |vm: &Vm| {
-            let s = vm.page_scale(page);
-            lines(vm).iter().map(|&c| (vm.propr(c, "WinTop").as_float() * 480.0 / s).round() as i32).collect::<Vec<i32>>()
-        };
-        let mut seen = Vec::new();
-        for enhanced in [false, true, false, true] {
-            vm.combo_select(graphics, i32::from(enhanced));
-            vm.video_menu_graphics_sync();
-            let shown = lines(&vm);
-            let n = shown.len() as i32;
-            let (ls, y) = line_layout(n);
-            assert_eq!(placed(&vm), (0..n).map(|i| y + ls * i).collect::<Vec<_>>(), "laid out for {n} lines");
-            assert!(shown.contains(&graphics) && shown.contains(&m.res.unwrap()), "Graphics and Resolution always");
-            let all = vm.controls(page).into_iter().flatten().collect::<Vec<ObjId>>();
-            assert_eq!(&all[..shown.len()], &shown[..], "the shown lines first (the focus highlight's index)");
-            for &c in &added {
-                assert_eq!(shown.contains(&c), enhanced, "added line {c:?} (enhanced: {enhanced})");
-                assert!(all.contains(&c), "kept in Controls");
-                assert_eq!(vm.propr(c, "bNeverFocus").as_bool(), !enhanced);
-            }
-            // The original page: Brightness, Gamma, Contrast, Resolution, Default, and Graphics.
-            if !enhanced {
-                assert_eq!(n, 6, "original lines and Graphics");
-            }
-            seen.push(n);
-        }
-        assert_eq!(seen[0], seen[2]);
-        assert_eq!(seen[1], seen[3]);
-    }
-
-    /// Graphics: Original chosen in borderless fullscreen gives exclusive fullscreen, as from
-    /// exclusive fullscreen (the original had no borderless mode); the Borderless key stays and
-    /// Enhanced again gives borderless back. From exclusive fullscreen nothing new is asked.
-    /// Without the fix the switch asked nothing: the game stayed borderless at the desktop's
-    /// size. Needs OXIII_GAME.
-    #[test]
-    fn original_from_borderless_is_exclusive_fullscreen() {
-        let Some(game) = openxiii_package::env::var_os("OXIII_GAME").map(std::path::PathBuf::from).filter(|g| g.join("System").is_dir()) else {
-            eprintln!("OXIII_GAME not set: nothing to check");
-            return;
-        };
-        let player = std::env::temp_dir().join(format!("oxiii-video-borderless-{}", std::process::id()));
-        let mut vm = Vm::new();
-        vm.ipdrv.offline = true;
-        vm.load_dir(&game.join("System")).unwrap();
-        vm.config = Some(crate::config::ConfigCache::with_user_dir(game.join("System"), Some(player.clone())));
-        let root_class = vm.class("XIIIRootWindow").expect("XIIIRootWindow");
-        let root = vm.exec_new(None, None, 0, Some(root_class)).0.expect("new XIIIRootWindow");
-        vm.set_prop(root, "fTextureScaleFactorForConsole", Value::Float(1.0));
-        let class = vm.class("XIIIMenuVideoClientWindow").expect("XIIIMenuVideoClientWindow");
-        let page = vm.exec_new(None, None, 0, Some(class)).0.expect("new XIIIMenuVideoClientWindow");
-        vm.set_prop(page, "myRoot", Value::Object(Some(root)));
-        let _ = vm.call_named(page, "Created", Vec::new());
-        let m = vm.improved.video_menu.clone();
-        let (graphics, mode_line) = (m.graphics.expect("Graphics line"), m.mode.expect("Display mode line"));
-        let line_mode = |vm: &Vm| FullscreenMode::ALL[vm.propr(mode_line, "Index").as_int().max(0) as usize];
-        // Shows the page with Graphics `from`, switches it to `to` and accepts it: the mode asked
-        // of the display.
-        let switch = |vm: &mut Vm, key: FullscreenMode, from: bool, to: bool| {
-            vm.set_video_settings(&VideoSettings { fullscreen_mode: Some(key), ..VideoSettings::default() });
-            vm.set_graphics_setting(from);
-            vm.fullscreen = true;
-            vm.pending_display_mode = None;
-            vm.video_menu_show();
-            assert_eq!(line_mode(vm), key, "the line shows the key's mode (Graphics enhanced: {from})");
-            vm.combo_select(graphics, i32::from(to));
-            vm.video_menu_graphics_sync();
-            vm.video_menu_apply();
-            assert_eq!(vm.video_settings().fullscreen_mode, Some(key), "the key stays");
-            assert!(vm.fullscreen);
-            vm.pending_display_mode.take()
-        };
-        let original_from_borderless = switch(&mut vm, FullscreenMode::Borderless, true, false);
-        let enhanced_again = switch(&mut vm, FullscreenMode::Borderless, false, true);
-        let original_from_exclusive = switch(&mut vm, FullscreenMode::Exclusive, true, false);
-        let original_kept = switch(&mut vm, FullscreenMode::Borderless, false, false);
-        crate::video_settings::set_graphics_enhanced(false);
-        let _ = std::fs::remove_dir_all(&player);
-        assert_eq!(original_from_borderless, Some(FullscreenMode::Exclusive), "Original from borderless: exclusive fullscreen");
-        assert_eq!(enhanced_again, Some(FullscreenMode::Borderless), "Enhanced again: borderless");
-        assert_eq!(original_from_exclusive, None, "Original from exclusive: already exclusive");
-        assert_eq!(original_kept, None, "Original kept: unchanged");
-    }
-
-    /// Exclusive fullscreen (no Display mode key, as a first launch leaves it): Graphics: Original
-    /// then Enhanced again keeps it exclusive, never writes a Borderless key, and the Resolution
-    /// line stays offered. On Linux, where the settings once read every fullscreen as borderless,
-    /// the way back to Enhanced wrote Borderless and the Resolution could no longer be changed.
-    /// Needs OXIII_GAME.
-    #[test]
-    fn original_and_back_keeps_the_resolution() {
-        let Some(game) = openxiii_package::env::var_os("OXIII_GAME").map(std::path::PathBuf::from).filter(|g| openxiii_package::system_dir(g).is_dir()) else {
-            eprintln!("OXIII_GAME not set: nothing to check");
-            return;
-        };
-        let system = openxiii_package::system_dir(&game);
-        let player = std::env::temp_dir().join(format!("oxiii-video-original-back-{}", std::process::id()));
-        let mut vm = Vm::new();
-        vm.ipdrv.offline = true;
-        vm.load_dir(&system).unwrap();
-        vm.config = Some(crate::config::ConfigCache::with_user_dir(system.clone(), Some(player.clone())));
-        let root_class = vm.class("XIIIRootWindow").expect("XIIIRootWindow");
-        let root = vm.exec_new(None, None, 0, Some(root_class)).0.expect("new XIIIRootWindow");
-        vm.set_prop(root, "fTextureScaleFactorForConsole", Value::Float(1.0));
-        let class = vm.class("XIIIMenuVideoClientWindow").expect("XIIIMenuVideoClientWindow");
-        let page = vm.exec_new(None, None, 0, Some(class)).0.expect("new XIIIMenuVideoClientWindow");
-        vm.set_prop(page, "myRoot", Value::Object(Some(root)));
-        let _ = vm.call_named(page, "Created", Vec::new());
-        let graphics = vm.improved.video_menu.graphics.expect("Graphics line");
-        vm.set_video_settings(&VideoSettings::default());
-        vm.fullscreen = true;
-        let mut seen = Vec::new();
-        for (from, to) in [(true, false), (false, true)] {
-            vm.set_graphics_setting(from);
-            vm.pending_display_mode = None;
-            vm.video_menu_show();
-            vm.combo_select(graphics, i32::from(to));
-            vm.video_menu_graphics_sync();
-            vm.video_menu_apply();
-            seen.push((vm.video_settings().fullscreen_mode, vm.current_fullscreen_mode()));
-        }
-        vm.video_menu_show();
-        let res = vm.improved.video_menu.res.expect("Resolution line");
-        let greyed = vm.propr(res, "bNeverFocus").as_bool() || !vm.propr(res, "bAcceptsInput").as_bool();
-        crate::video_settings::set_graphics_enhanced(false);
-        let _ = std::fs::remove_dir_all(&player);
-        assert!(seen.iter().all(|(key, _)| *key != Some(FullscreenMode::Borderless)), "no Borderless key: {seen:?}");
-        assert_eq!(seen.last().map(|s| s.1), Some(FullscreenMode::Exclusive), "Enhanced again: exclusive {seen:?}");
-        assert!(!greyed, "the Resolution line is offered");
-    }
-
-    /// Graphics: Enhanced with the Display mode line on Borderless: the Resolution line is greyed
-    /// on the desktop's size, live as the line changes; another mode gives its choice back;
-    /// Original never greys it (its fullscreen is exclusive, at the original's 4:3 size); Enter in
-    /// Borderless keeps the saved sizes (the page's SETRES resizes nothing). The Display mode line
-    /// reads Fullscreen, Borderless, Window. Needs OXIII_GAME.
-    #[test]
-    fn borderless_greys_the_resolution_line() {
-        let Some(game) = openxiii_package::env::var_os("OXIII_GAME").map(std::path::PathBuf::from).filter(|g| g.join("System").is_dir()) else {
-            eprintln!("OXIII_GAME not set: nothing to check");
-            return;
-        };
-        let player = std::env::temp_dir().join(format!("oxiii-video-res-borderless-{}", std::process::id()));
-        let mut vm = Vm::new();
-        vm.ipdrv.offline = true;
-        vm.load_dir(&game.join("System")).unwrap();
-        vm.config = Some(crate::config::ConfigCache::with_user_dir(game.join("System"), Some(player.clone())));
-        // A 1920 x 1200 monitor, the game in a 1280 x 720 window.
-        let sizes = [(640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 1024), (1440, 1080), (1600, 1200), (1680, 1050), (1920, 1080), (1920, 1200)];
-        vm.display_modes = sizes.iter().map(|&(w, h)| (w, h, 32)).collect();
-        vm.screen_native = Some((1920, 1200));
-        vm.engine.client.window_open = true;
-        vm.viewport = (1280, 720);
-        vm.fullscreen = false;
-        vm.set_video_settings(&VideoSettings { fullscreen_mode: Some(FullscreenMode::Windowed), ..VideoSettings::default() });
-        vm.set_graphics_setting(true);
-        let c = vm.config.as_mut().unwrap();
-        c.set_string("WinDrv.WindowsClient", "FullscreenViewportX", "1600", "System");
-        c.set_string("WinDrv.WindowsClient", "FullscreenViewportY", "1200", "System");
-        let root_class = vm.class("XIIIRootWindow").expect("XIIIRootWindow");
-        let root = vm.exec_new(None, None, 0, Some(root_class)).0.expect("new XIIIRootWindow");
-        vm.set_prop(root, "fTextureScaleFactorForConsole", Value::Float(1.0));
-        let class = vm.class("XIIIMenuVideoClientWindow").expect("XIIIMenuVideoClientWindow");
-        let page = vm.exec_new(None, None, 0, Some(class)).0.expect("new XIIIMenuVideoClientWindow");
-        vm.set_prop(page, "myRoot", Value::Object(Some(root)));
-        let _ = vm.call_named(page, "Created", Vec::new());
-        vm.video_menu_show();
-        let m = vm.improved.video_menu.clone();
-        let (graphics, mode_line, res) = (m.graphics.expect("Graphics line"), m.mode.expect("Display mode line"), m.res.expect("Resolution line"));
-        let labels: Vec<String> = [FullscreenMode::Exclusive, FullscreenMode::Borderless, FullscreenMode::Windowed]
-            .iter()
-            .map(|&m| vm.added_text(mode_label(m)).to_string())
-            .collect();
-        assert_eq!(vm.combo_items(mode_line), labels, "Fullscreen, Borderless, Window");
-        let set_mode = |vm: &mut Vm, mode: FullscreenMode| {
-            vm.combo_select(mode_line, FullscreenMode::ALL.iter().position(|&x| x == mode).unwrap() as i32);
-            vm.video_menu_graphics_sync();
-        };
-        let set_graphics = |vm: &mut Vm, enhanced: bool| {
-            vm.combo_select(graphics, i32::from(enhanced));
-            vm.video_menu_graphics_sync();
-        };
-        let shown = |vm: &Vm| vm.combo_items(res).get(vm.propr(res, "Index").as_int().max(0) as usize).cloned().unwrap_or_default();
-        let greyed = |vm: &Vm| (vm.propr(res, "bNeverFocus").as_bool(), vm.propr(res, "bAcceptsInput").as_bool(), vm.propr(res, "bShowLeftArrow").as_bool() || vm.propr(res, "bShowRightArrow").as_bool());
-        let mut seen = Vec::new();
-        seen.push(("window", shown(&vm), greyed(&vm)));
-        set_mode(&mut vm, FullscreenMode::Borderless);
-        seen.push(("borderless", shown(&vm), greyed(&vm)));
-        let grey_color = vm.prop(res, "TextColor");
-        set_mode(&mut vm, FullscreenMode::Exclusive);
-        seen.push(("fullscreen", shown(&vm), greyed(&vm)));
-        set_mode(&mut vm, FullscreenMode::Borderless);
-        set_graphics(&mut vm, false);
-        seen.push(("original", shown(&vm), greyed(&vm)));
-        set_graphics(&mut vm, true);
-        seen.push(("enhanced again", shown(&vm), greyed(&vm)));
-        // Enter in Borderless, then the page's own SETRES with the line's value.
-        vm.video_menu_apply();
-        let _ = vm.windows_viewport_exec(&format!("SETRES {}", shown(&vm)));
-        let resized = vm.pending_resize.take();
-        let mode_asked = vm.pending_display_mode.take();
-        let c = vm.config.as_mut().unwrap();
-        let keys = ["FullscreenViewportX", "FullscreenViewportY", "WindowedViewportX"].map(|k| c.get_string("WinDrv.WindowsClient", k, "System").unwrap_or_default());
-        vm.improved.video_menu.keep_sizes = false;
-        crate::video_settings::set_graphics_enhanced(false);
-        let _ = std::fs::remove_dir_all(&player);
-        let free = (false, true, true);
-        assert_eq!(seen[0], ("window", "1280x720".to_string(), free));
-        assert_eq!(seen[1], ("borderless", "1920x1200".to_string(), (true, false, false)), "Borderless: greyed on the desktop's size");
-        assert_eq!(grey_color, crate::canvas::color_value(GREYED_TEXT));
-        assert_eq!(seen[2], ("fullscreen", "1280x720".to_string(), free), "another mode: the choice back");
-        assert_eq!(seen[3].0, "original");
-        assert_eq!((seen[3].1.as_str(), seen[3].2 .0, seen[3].2 .1), ("1600x1200", false, true), "Original: the original's size, never greyed");
-        assert_eq!(seen[4].2, (true, false, false), "Enhanced again on Borderless: greyed");
-        assert_eq!(mode_asked, Some(FullscreenMode::Borderless));
-        assert_eq!(resized, None, "Enter in Borderless: no resize");
-        assert_eq!(keys[..2], ["1600".to_string(), "1200".to_string()], "the saved fullscreen size stays");
-    }
-
-    #[test]
-    fn vsync_order() {
-        // Off, then On; each index reads back its mode.
-        assert_eq!(VsyncMode::ALL, [VsyncMode::Off, VsyncMode::Classic]);
-        for m in VsyncMode::ALL {
-            assert_eq!(VsyncMode::from_index(m.index() as i32), m);
-        }
-        assert_eq!(crate::added_text::text(crate::added_text::LANGUAGES[1], vsync_label(VsyncMode::Classic)), "Activée");
-    }
-
-    #[test]
-    fn labels() {
-        assert_eq!(factor_label(1, "Off"), "Off");
-        assert_eq!(factor_label(4, "Off"), "4x");
-        assert_eq!(factor_label(16, "Aucun"), "16x");
-        for m in FullscreenMode::ALL {
-            for l in crate::added_text::LANGUAGES {
-                assert!(!crate::added_text::text(l, mode_label(m)).is_empty());
-            }
-        }
-        let shadow_texts = vs::shadow_quality_choices().into_iter().map(shadow_label);
-        for t in [Text::VideoDisplayMode, Text::VideoVsync, Text::VideoVsyncShort, Text::VideoVsyncOn, Text::VideoVsyncOff, Text::VideoGraphics, Text::VideoGraphicsOriginal, Text::VideoGraphicsEnhanced, Text::VideoRenderScale, Text::VideoAntialiasing, Text::VideoTextureFilter, Text::VideoOff, Text::VideoShadows, Text::VideoUiScale].into_iter().chain(shadow_texts) {
-            for l in crate::added_text::LANGUAGES {
-                assert!(!crate::added_text::text(l, t).is_empty(), "{t:?} {l}");
-            }
-        }
-    }
-}
+#[path = "../../tests/unit/gui/video_menu_test.rs"]
+mod tests;

@@ -5,6 +5,13 @@ impl crate::App {
 
     /// Once a frame: a reason waiting to be told (`lockstep_fail`), shown once the menus allow it.
     pub(crate) fn lockstep_notice_frame(&mut self) {
+        if self.viewer.lockstep_back_to_coop {
+            if let Some(g) = self.game.as_mut() {
+                if g.vm.lockstep_reopen_coop_page() {
+                    self.viewer.lockstep_back_to_coop = false;
+                }
+            }
+        }
         let Some(reason) = self.viewer.lockstep_notice else { return };
         if let Some(g) = self.game.as_mut() {
             if g.vm.lockstep_show_notice(reason) {
@@ -21,7 +28,8 @@ impl crate::App {
         // A difference between the two games is a tool for us, not a message for the players.
         let differ = crate::lockstep_play::differ_shown() && self.lockstep.as_ref().is_some_and(|r| r.reported);
         let Some(g) = self.game.as_mut() else { return Vec::new() };
-        let lang = g.vm.text_language().to_string();
+        // This machine's own language (in a session the game's texts are the host's).
+        let lang = g.vm.session.local_text_language.clone().unwrap_or_else(|| g.vm.text_language().to_string());
         let line = match meeting {
             Some((true, _)) => text(&lang, Text::LockstepJoining).to_string(),
             Some((false, (got, total))) if total > 0 => format!("{} {}%", text(&lang, Text::LockstepWaiting), got * 100 / total),
@@ -34,7 +42,26 @@ impl crate::App {
         let dots = (self.started.elapsed().as_millis() / 300 % 4) as usize;
         let line = format!("{}{}", line.trim_end_matches('.'), ".".repeat(dots));
         let scale = (h / 540.0).max(1.0);
-        sign_box(g, &line, w, h * 0.08, scale)
+        let (mut out, bottom) = sign_box(g, &line, w, h * 0.08, scale);
+        // While meeting, how to give it up (Escape, the gamepad's back or Android's back).
+        if meeting.is_some() {
+            out.extend(sign_box(g, text(&lang, Text::LockstepCancelHint), w, bottom + 4.0 * scale, scale).0);
+        }
+        // The Wait / Quit choice Escape opened during the wait (lockstep_gone_key): the question,
+        // then both answers, the chosen one between arrows.
+        if let Some(choice) = self.lockstep_gone_choice {
+            let mut y = bottom + 12.0 * scale;
+            let (q, b) = sign_box(g, text(&lang, Text::LockstepGoneQuestion), w, y, scale);
+            out.extend(q);
+            y = b + 4.0 * scale;
+            for (i, t) in [Text::LockstepKeepWaiting, Text::LockstepLeave].into_iter().enumerate() {
+                let label = if i == choice { format!("> {} <", text(&lang, t)) } else { text(&lang, t).to_string() };
+                let (o, b) = sign_box(g, &label, w, y, scale);
+                out.extend(o);
+                y = b + 4.0 * scale;
+            }
+        }
+        out
     }
 
     /// The gamepad buttons down now (skipping the New game video of a met session).
@@ -46,11 +73,16 @@ impl crate::App {
         if by.is_some() && local.is_some() && by != local {
             self.viewer.lockstep_notice = Some(openxiii_vm::added_text::Text::LockstepOtherLeft);
         }
+        // This player's own choice: back on the Co-op page, without a message, as after a
+        // split-screen game (local_play.rs, reopen_coop_after_split_screen).
+        if by.is_some() && by == local {
+            self.viewer.lockstep_back_to_coop = true;
+        }
     }
 }
 
-/// The waiting sign: the text on a dark box, centred across `w`, from height `y0`.
-fn sign_box(g: &mut game::Game, line: &str, w: f32, y0: f32, scale: f32) -> Vec<openxiii_vm::canvas::HudDraw> {
+/// The waiting sign: the text on a dark box, centred across `w`, from height `y0`; its bottom.
+fn sign_box(g: &mut game::Game, line: &str, w: f32, y0: f32, scale: f32) -> (Vec<openxiii_vm::canvas::HudDraw>, f32) {
     let (mut glyphs, tw, th) = g.vm.free_text("XIIIFonts.PoliceF16", 0.0, 0.0, line, [255, 255, 255, 255]);
     let (bw, bh) = (tw * scale + 24.0, th * scale + 16.0);
     let x0 = (w - bw) * 0.5;
@@ -76,7 +108,7 @@ fn sign_box(g: &mut game::Game, line: &str, w: f32, y0: f32, scale: f32) -> Vec<
         }
     }
     out.extend(glyphs);
-    out
+    (out, y0 + bh)
 }
 
 /// The on-screen reason for the session's own reasons (Meeting, lockstep_travel, lockstep_steps).
@@ -120,6 +152,11 @@ fn character_selection_travel(url: &mut openxiii_vm::travel::Url) -> bool {
     }
 
     false
+}
+
+/// This machine's Enhancements, as a lockstep profile entry (profile/Enhancements).
+fn local_enhancements_profile_value() -> String {
+    openxiii_vm::enhancements::profile_text(&openxiii_vm::enhancements::local())
 }
 
 fn local_graphics_profile_value() -> &'static str {

@@ -1064,30 +1064,13 @@ pub fn even_loop(points: &[[f32; 2]], even: Even, solid: impl Fn(f32, f32) -> bo
     now
 }
 
-/// Rows of `out` (each `stride` long) filled on up to 4 threads, each row by `f(row, line)`.
+/// Rows of `out` (each `stride` long) filled on the free cores, each row by `f(row, line)`.
 fn par_lines<T: Send>(out: &mut [T], stride: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    let rows = out.len() / stride.max(1);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(rows.max(1));
-    if threads <= 1 {
-        for (y, line) in out.chunks_mut(stride).enumerate() {
-            f(y, line);
-        }
-        return;
-    }
-    let per = rows.div_ceil(threads);
-    let f = &f;
-    let priority = openxiii_package::background::current();
-    std::thread::scope(|sc| {
-        for (n, part) in out.chunks_mut(per * stride).enumerate() {
-            let math = openxiii_math::Mode::current();
-            sc.spawn(move || {
-                let _math = math.enter();
-                openxiii_package::background::take(priority);
-                for (y, line) in part.chunks_mut(stride).enumerate() {
-                    f(n * per + y, line);
-                }
-            });
-        }
+    let lines: Vec<Mutex<&mut [T]>> = out.chunks_mut(stride.max(1)).map(Mutex::new).collect();
+    let math = openxiii_math::Mode::current();
+    openxiii_package::background::par_map(lines.len(), |y| {
+        let _math = math.enter();
+        f(y, &mut lines[y].lock().unwrap_or_else(|e| e.into_inner()));
     });
 }
 
@@ -1580,6 +1563,35 @@ mod tests {
         let same = smooth_edge(&img, SCALE_ONE, false, &[]);
         assert_eq!((same.w, same.h), (w, h));
         assert_eq!(get(&same, 20, 12), [200, 100, 50, 255]);
+    }
+
+    /// The rows spread over the free cores give the same picture, byte for byte, as one thread.
+    #[test]
+    fn smooth_edge_is_the_same_on_one_thread() {
+        // A blob with ragged edges, holes and colours changing across it.
+        let (w, h) = (150u32, 110u32);
+        let mut img = Image::new(w, h);
+        let mut seed = 0x2545_f491u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let (dx, dy) = (x as f32 - 75.0, (y as f32 - 55.0) * 1.3);
+                let r = (dx * dx + dy * dy).sqrt() + (seed % 5) as f32 - (x as f32 * 0.3).sin() * 6.0;
+                if r < 48.0 && !(r < 14.0 && x > 70) {
+                    let i = at(&img, x, y);
+                    img.rgba[i..i + 4].copy_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, (seed >> 8) as u8, 255]);
+                }
+            }
+        }
+        for (scale, plain, zones) in [(3 * SCALE_ONE, false, &[][..]), (223, false, &[[30, 20, 60, 50]][..]), (2 * SCALE_ONE, true, &[][..]), (4 * SCALE_ONE, false, &[[0, 0, 40, 110], [100, 60, 150, 110]][..])] {
+            let many = smooth_edge(&img, scale, plain, zones);
+            let one = openxiii_package::background::one_thread(|| smooth_edge(&img, scale, plain, zones));
+            assert_eq!((many.w, many.h), (one.w, one.h));
+            assert!(many.rgba == one.rgba, "scale {scale}, plain {plain}: not the same picture");
+            assert!(many.rgba.iter().skip(3).step_by(4).any(|&a| a > 0 && a < 255), "no soft edge");
+        }
     }
 
     fn solid(w: u32, h: u32, c: [u8; 3]) -> Image {

@@ -1,0 +1,19 @@
+[package]
+name = "openxiii-soundbank"
+description = "Makes a level sound bank (.hxc) and a sound package (.uax) of XIII from WAV and OGG files, for maps made with XIIIEd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "XIIISoundBank"
+path = "src/main.rs"
+
+[dependencies]
+openxiii-assets = { path = "../openxiii-assets" }
+hound = "3"
+lewton = "0.10"
+
+[dev-dependencies]
+openxiii-package = { path = "../openxiii-package" }
+openxiii-hx = { path = "../openxiii-hx" }

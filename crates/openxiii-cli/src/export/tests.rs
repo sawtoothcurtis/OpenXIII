@@ -258,3 +258,48 @@ fn ase_faces_have_the_game_corner_order() {
     assert!(f0.contains("A: 0	B: 2	C: 1"), "{f0}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// One bone on track 0: keys at times 0 and 2 of a movement lasting 4, played over 8 frames.
+fn turning_movement() -> (Vec<openxiii_assets::skeletal::Bone>, openxiii_assets::animation::Move) {
+    use openxiii_assets::animation::{Move, Track};
+    use openxiii_assets::skeletal::Bone;
+    let bone = |flags| Bone { name: 0, flags, orientation: [0.0, 0.0, 0.0, 1.0], position: [1.0, 2.0, 3.0], parent: 0 };
+    let half = (0.5f32.sqrt() * 32767.0) as i16;
+    let raw_quats = vec![[0, 0, 0, 32767], [0, 0, half, half]];
+    let movement = Move {
+        root_speed: [0.0; 3],
+        track_time: 4.0,
+        start_bone: 0,
+        flags: 0,
+        bone_indices: vec![0],
+        tracks: vec![Track { pos_start: 0, quat_start: 0, quat_count: 2, pos_count: 2 }],
+        quats: raw_quats.iter().map(|q| q.map(|v| v as f32 / 32767.0)).collect(),
+        raw_quats,
+        positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        times: vec![0.0, 2.0],
+    };
+    (vec![bone(0), bone(1), bone(0)], movement)
+}
+
+#[test]
+fn animation_frames_are_read_as_the_engine_reads_them() {
+    let (bones, movement) = turning_movement();
+    // Bones 0 and 1 follow track 0, bone 2 has no track.
+    let link = [Some(0), Some(0), None];
+    let at = |frame: f32| anim::movement_locals(&bones, &link, Some(&movement), 8, frame);
+    // Frame 2 of 8 is time 1 of 4: half-way between the two keys (22.5 degrees about Z).
+    let pose = at(2.0);
+    let (sin, cos) = (22.5f32.to_radians().sin(), 22.5f32.to_radians().cos());
+    assert!((pose[0].0[2] - sin).abs() < 1e-3 && (pose[0].0[3] - cos).abs() < 1e-3, "{:?}", pose[0].0);
+    assert!((pose[0].1[0] - 5.0).abs() < 1e-3, "{:?}", pose[0].1);
+    // A bone flagged so keeps its reference position, and still turns.
+    assert_eq!(pose[1].1, [1.0, 2.0, 3.0]);
+    assert_eq!(pose[1].0, pose[0].0);
+    // A bone without a track keeps its reference pose.
+    assert_eq!(pose[2], ([0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 3.0]));
+    // Frame 4 of 8 is time 2: the second key, not a frame number taken for a time.
+    let pose = at(4.0);
+    assert!((pose[0].0[2] - 0.5f32.sqrt()).abs() < 1e-3 && (pose[0].1[0] - 10.0).abs() < 1e-3, "{:?}", pose[0]);
+    // No movement: the reference pose everywhere.
+    assert_eq!(anim::movement_locals(&bones, &link, None, 8, 2.0)[0], ([0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 3.0]));
+}

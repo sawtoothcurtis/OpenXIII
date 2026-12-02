@@ -95,13 +95,27 @@ impl Vm {
                 continue;
             }
             let (lo, hi) = self.effect_box(a);
-            let Some(model) = self.level_bsp.as_ref() else { return };
-            let mut leaves = model.box_leaves(lo, hi);
-            if self.pb(a, "bVisibleOnlyOwnZone") {
-                let zone = self.region_zone_number(a);
-                let zones = &self.level_bsp.as_ref().unwrap().leaf_zones;
-                leaves.retain(|&l| zones.get(l as usize).copied() == Some(zone));
-            }
+            // Never fewer places than the game: an actor without leaves is drawn by the game
+            // wherever its box is seen in the main volume (no-leaf list), so it keeps none here
+            // either; otherwise the game's own leaves are kept with those of the corrected box.
+            let game_leaves = self.actor_leaves(a);
+            let leaves = if game_leaves.is_empty() {
+                game_leaves
+            } else {
+                let Some(model) = self.level_bsp.as_ref() else { return };
+                let mut leaves = model.box_leaves(lo, hi);
+                if self.pb(a, "bVisibleOnlyOwnZone") {
+                    let zone = self.region_zone_number(a);
+                    let zones = &self.level_bsp.as_ref().unwrap().leaf_zones;
+                    leaves.retain(|&l| zones.get(l as usize).copied() == Some(zone));
+                }
+                for l in game_leaves {
+                    if !leaves.contains(&l) {
+                        leaves.push(l);
+                    }
+                }
+                leaves
+            };
             self.display.effects.insert(a, ((lo, hi), leaves));
         }
     }
@@ -120,8 +134,10 @@ pub mod halos {
     /// Intensity at the edge of the view (1 at the center).
     const EDGE: f32 = 0.5;
 
+    /// The Enhancements page's Smooth flares, with Effects at all angles.
     pub fn active_value(graphics: crate::video_settings::SessionGraphics) -> bool {
-        super::active_value(graphics)
+        let flares = cfg!(test) || graphics.enhancements().smooth_flares;
+        return flares && super::active_value(graphics);
     }
 
     fn sub(a: V, b: V) -> V {

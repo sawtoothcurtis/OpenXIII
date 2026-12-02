@@ -11,6 +11,8 @@
 //! window, which asks `mod_wave_pcm` for a mod wave before the game's banks. The game's own
 //! timing of a replaced sound (its original length) is kept.
 
+#[allow(unused_imports)]
+use openxiii_math::SimMath as _;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,6 +34,21 @@ pub struct OwnLoaded {
     pub resource: Cuuid,
     pub wave: Cuuid,
 }
+
+/// A looped or quieter version of an own sound ("Mod.<Name>#loop#vol<percent>").
+#[derive(Debug, Clone)]
+pub struct OwnVariant {
+    /// The full name asked by the script.
+    pub key: String,
+    /// Resource of the plain sound, and of this version.
+    pub base: Cuuid,
+    pub resource: Cuuid,
+    pub looped: bool,
+    /// Volume change, in dB.
+    pub gain_db: f32,
+}
+
+const PREFIX_LEN: usize = openxiii_mods::own_sounds::PREFIX.len();
 
 static OWN: OnceLock<Arc<Vec<OwnLoaded>>> = OnceLock::new();
 /// Samples of the mods' waves (their own, and the replaced waves of game sounds), by wave.
@@ -100,8 +117,60 @@ impl Vm {
         problems
     }
 
+    /// DynamicLoadObject hook for a mod's script package (such as OXKit, compiled by the original
+    /// UCC): "Mod.<Name>" is a mod's own sound, "Mod.<Name>#loop#vol<percent>" the same samples
+    /// played looped and/or at a lower volume (a resource of its own, made like the plain one).
+    /// True when the name is such a sound.
+    pub(crate) fn mod_own_sound_object(&mut self, path: &str) -> bool {
+        let Some(rest) = path.get(..PREFIX_LEN).filter(|p| p.eq_ignore_ascii_case(openxiii_mods::own_sounds::PREFIX)).and(path.get(PREFIX_LEN..)) else { return false };
+        let mut parts = rest.split('#');
+        let name = parts.next().unwrap_or_default();
+        let Some(base) = self.mods.own_sounds.as_ref().and_then(|own| own.iter().find(|o| o.def.name.eq_ignore_ascii_case(name))).map(|o| o.resource) else { return false };
+        let (mut looped, mut volume) = (false, 100u32);
+        for p in parts {
+            if p.eq_ignore_ascii_case("loop") {
+                looped = true;
+            } else if let Some(v) = p.get(..3).filter(|k| k.eq_ignore_ascii_case("vol")).and(p.get(3..)).and_then(|v| v.parse::<u32>().ok()) {
+                volume = v.min(100);
+            } else {
+                return false;
+            }
+        }
+        if !looped && volume == 100 || self.mods.own_variants.iter().any(|v| v.key.eq_ignore_ascii_case(path)) {
+            return true;
+        }
+        let gain_db = if volume == 0 { -100.0 } else { (20.0 * (volume as f64 / 100.0).dlog10()) as f32 };
+        let n = self.mods.own_variants.len() as u32;
+        self.mods.own_variants.push(OwnVariant { key: path.to_string(), base, resource: Cuuid(0xFEEE_0000 | n, 0x4D4F_4453), looped, gain_db });
+        self.mod_register_own_variants();
+        true
+    }
+
+    /// The variants of own sounds become resources of the level's audio engine (once their plain
+    /// sound is one): a copy of it, with the loop flag (1) and its volume lowered.
+    fn mod_register_own_variants(&mut self) {
+        let Some(hx) = self.audio.as_mut() else { return };
+        for v in &self.mods.own_variants {
+            if hx.engine.registry.contains_key(&v.resource) {
+                continue;
+            }
+            let Some(ResData::Wav(w)) = hx.engine.registry.get(&v.base) else { continue };
+            let mut w = (**w).clone();
+            w.cuuid = v.resource;
+            w.name = v.key.clone();
+            if v.looped {
+                w.flags |= 1;
+            }
+            w.volume += v.gain_db;
+            hx.engine.registry.insert(v.resource, ResData::Wav(Rc::new(w)));
+        }
+    }
+
     /// audio_sound_ref hook: a mod sound "Mod.<Name>".
     pub(crate) fn mod_sound_ref(&self, path: &str) -> Option<SoundRef> {
+        if let Some(v) = self.mods.own_variants.iter().find(|v| v.key.eq_ignore_ascii_case(path)) {
+            return Some(SoundRef { path: path.to_string(), name: v.key[PREFIX_LEN..].to_string(), cuuid: v.resource, handler: false });
+        }
         let name = path.strip_prefix(openxiii_mods::own_sounds::PREFIX)?;
         let own = self.mods.own_sounds.as_ref()?;
         let s = own.iter().find(|o| o.def.name.eq_ignore_ascii_case(name))?;
@@ -164,5 +233,6 @@ impl Vm {
                 self.mod_report(format!("{} plays instead of {game} ({} wave(s)) ({})", o.def.sound_name(), waves.len(), o.def.source));
             }
         }
+        self.mod_register_own_variants();
     }
 }

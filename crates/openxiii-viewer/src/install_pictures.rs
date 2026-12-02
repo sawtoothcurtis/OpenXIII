@@ -15,6 +15,10 @@ use std::sync::Arc;
 
 use openxiii_vm::menu_boxes::Image;
 
+/// The longest the first launch waits for the video frames of the menus (all of them): their
+/// decoding takes a few seconds on a free PC.
+const FRAMES_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Every mode of the primary screen (width, height, bits), as the game window lists them.
 #[cfg(windows)]
 fn screen_modes() -> Vec<(u32, u32, u32)> {
@@ -63,37 +67,51 @@ impl Plan {
         self.frames.len() as u32 + if self.masters { 6 } else { 0 } + u32::from(self.onomatopoeias)
     }
 
-    /// Makes everything, `step` called after each step.
-    fn run(&self, step: &dyn Fn()) {
+    /// Makes everything, `step` called after each step (from any thread).
+    fn run(&self, step: &(dyn Fn() + Sync)) {
         let started = std::time::Instant::now();
         let mark = |what: &str, t: &mut std::time::Instant| {
             crate::renderer::diag(&format!("Loading: {what} in {:.2} s", t.elapsed().as_secs_f64()));
             *t = std::time::Instant::now();
         };
-        let mut t = std::time::Instant::now();
-        // The video frames decoded by ffmpeg (one core each) while the other pictures are made.
+        // The video frames decoded by ffmpeg (one core each) while the other pictures are made, at
+        // the pictures' priority: the longest video is not left waiting for the end.
         for (video, index) in &self.frames {
-            openxiii_vm::still_frames::request(video, *index);
+            openxiii_vm::still_frames::request_now(video, *index);
         }
-        if self.onomatopoeias {
-            crate::onomatopoeias::prepare(&self.game);
-            step();
-            mark("onomatopoeias", &mut t);
-        }
-        if self.masters {
-            if let Ok(mut library) = openxiii_package::library::Library::new(&self.game) {
-                let read = |path: &str| {
-                    let (loaded, index) = library.resolve(path)?;
-                    let t = openxiii_assets::texture::Texture::read(&loaded.package, &loaded.data, index).ok()?;
-                    let (w, h, rgba) = t.d3d_mips().into_iter().next()?;
-                    Some(Image { w, h, rgba })
-                };
-                openxiii_vm::menu_figures::make_files(&self.cache, self.k, read, step);
+        // The onomatopoeias and the characters made at the same time, each spreading over the
+        // cores the other leaves free.
+        let math = openxiii_math::Mode::current();
+        openxiii_package::background::par_map(2, |n| {
+            let _math = math.enter();
+            let mut t = std::time::Instant::now();
+            if n == 0 && self.onomatopoeias {
+                crate::onomatopoeias::prepare(&self.game);
+                step();
+                mark("onomatopoeias", &mut t);
             }
-            mark(&format!("characters and Jones (scale {})", self.k), &mut t);
-        }
+            if n == 1 && self.masters {
+                if let Ok(mut library) = openxiii_package::library::Library::new(&self.game) {
+                    let read = |path: &str| {
+                        let (loaded, index) = library.resolve(path)?;
+                        let t = openxiii_assets::texture::Texture::read(&loaded.package, &loaded.data, index).ok()?;
+                        let (w, h, rgba) = t.d3d_mips().into_iter().next()?;
+                        Some(Image { w, h, rgba })
+                    };
+                    openxiii_vm::menu_figures::make_files(&self.cache, self.k, read, step);
+                }
+                mark(&format!("characters and Jones (scale {})", self.k), &mut t);
+            }
+        });
+        let mut t = std::time::Instant::now();
+        // The video frames are waited for at most FRAMES_WAIT in all: on a PC kept busy by other
+        // programs ffmpeg may get almost no time (seen, when it ran below normal priority:
+        // every decoder at 0 % for minutes, the game held on this window). Past it the game
+        // starts; the frames go on in the background (the menus show their placeholder until
+        // then, still_frames.rs) and are kept for the next launch.
+        let frames_until = std::time::Instant::now() + FRAMES_WAIT;
         for (video, index) in &self.frames {
-            let _ = openxiii_vm::still_frames::wait(video, *index, std::time::Duration::from_secs(600));
+            let _ = openxiii_vm::still_frames::wait(video, *index, frames_until.saturating_duration_since(std::time::Instant::now()));
             step();
             mark(&format!("video frame {}", video.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()), &mut t);
         }
@@ -106,7 +124,7 @@ impl Plan {
 #[cfg(windows)]
 pub fn prepare(game: &Path, cache: &Path) {
     let Some(plan) = Plan::new(game, &game.join("Video"), cache, &screen_modes()) else { return };
-    crate::desktop_shortcut::with_progress(crate::launcher::MARK, "Loading...", plan.steps(), |step: &dyn Fn(&str)| plan.run(&|| step("")));
+    crate::desktop_shortcut::with_progress(crate::launcher::MARK, "Loading...", plan.steps(), |step: &(dyn Fn(&str) + Sync)| plan.run(&|| step("")));
 }
 
 /// The making going on behind the game window's "Loading..." screen (Android).

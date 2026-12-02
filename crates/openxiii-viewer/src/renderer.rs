@@ -103,9 +103,9 @@ pub const DELAYED: u8 = 1;
 /// bDelayDisplay and bSpecialDelayFov actor: 50° projection.
 pub const DELAYED_FOV: u8 = 2;
 /// `DELAYED_FOV` model that reaches the eye (character::REACHES_EYE): same projection, with the
-/// near plane at `NEAR_PLANE_EYE` when the view is widened past 4:3 (`view_widen`).
+/// near plane at `NEAR_PLANE_EYE` when a split-screen view is wider than `overlay_aspect_cap`.
 pub const DELAYED_FOV_EYE: u8 = 3;
-/// Near plane of `DELAYED_FOV_EYE` in a widened view. Only the depth row of the projection
+/// Near plane of `DELAYED_FOV_EYE` in such a view. Only the depth row of the projection
 /// changes: x, y and w (what lands where on the screen) stay bit for bit those of `NEAR_PLANE`,
 /// so the 4:3 picture is untouched and the wider sides show the part that was cut away.
 const NEAR_PLANE_EYE: f32 = 0.5;
@@ -2040,6 +2040,10 @@ pub struct Renderer {
     hud: Hud,
     /// Horizontal field of view (degrees) imposed by the game (FovAngle), in play mode.
     pub fov: Option<f32>,
+    /// The Enhancements page's field of view for the view being drawn
+    /// (openxiii_vm::display_format::world_widen): factor on the world's horizontal tangent, on
+    /// top of Hor+; first-person models keep the game's angle. None: nothing changes.
+    pub world_widen: Option<f32>,
     /// Off-centre projection of the view (improved build: the character screen's live view moved
     /// in its panel): the picture moved by this in normalised device units (x right, y up).
     pub lens: [f32; 2],
@@ -2057,7 +2061,7 @@ pub struct Renderer {
     /// the simulated one they stay where the game put them on the screen.
     pub overlay_camera: Option<Camera>,
     /// The first-person projection of the view being drawn shows more on the sides than a 4:3
-    /// window (Hor+, or a split-screen view wider than `overlay_aspect_cap`): `DELAYED_FOV_EYE`
+    /// window (a split-screen view wider than `overlay_aspect_cap`): `DELAYED_FOV_EYE`
     /// models get the closer near plane (set by `update_uniforms_with`).
     eye_view: std::cell::Cell<bool>,
     /// Split screen: size of the viewport being drawn (the weather's projection is that of its own view).
@@ -2072,6 +2076,10 @@ pub struct Renderer {
     /// The next frame is drawn off screen and not presented (faithful build, the warm-up frame
     /// after a travel, like the original's precache frame).
     pub hide_next_frame: bool,
+    /// Improved build: frames drawn off screen and not presented while a level settles without
+    /// a held loading picture (App::level_settle_step); the screen keeps the last one shown.
+    pub draw_hidden: bool,
+    hidden_target: Option<(wgpu::Texture, (u32, u32))>,
     /// Data objects named by the level's VM objects (Game::precache_roots), prepared with the
     /// scenery prewarm: their materials' textures and texture groups.
     precache_roots: Vec<String>,
@@ -3176,6 +3184,7 @@ impl Renderer {
             sampler,
             hud,
             fov: None,
+            world_widen: None,
             lens: [0.0; 2],
             in_panel: false,
             in_camera_view: false,
@@ -3187,6 +3196,8 @@ impl Renderer {
             hold_capture: false,
             warming: false,
             hide_next_frame: false,
+            draw_hidden: false,
+            hidden_target: None,
             precache_roots: Vec::new(),
             precache_textures: Vec::new(),
             cartoon_warmed: false,
@@ -3744,6 +3755,12 @@ impl Renderer {
     /// so far is done (at most `limit`), so the presenting thread is never held back for the
     /// whole wait (a blocking poll kept it from presenting: the picture's longest gap was the
     /// wait itself, 40 to 80 ms after a level's warm-up).
+    /// The level has settled (`draw_hidden` frames over): their target is given back.
+    pub fn end_hidden_frames(&mut self) {
+        self.draw_hidden = false;
+        self.hidden_target = None;
+    }
+
     pub fn wait_idle_sharing(&self, limit: std::time::Duration) {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = done.clone();
@@ -3919,7 +3936,7 @@ impl Renderer {
             let half = (job.usize / 2).max(1) as f32;
             let k = 1.907_348_6e-6f32;
             let proj: Mat = [[1.0 / half, 0.0, 0.0, 0.0], [0.0, 1.0 / half, 0.0, 0.0], [0.0, 0.0, -k, 0.0], [0.0, 0.0, 0.5, 1.0]];
-            let u = FrameUniform { view_proj: mul(&proj, &view), view: d3d_view(&camera), fog: [0.0; 4], fog_color: [0.0; 4], ambient: [0.0; 4] };
+            let u = FrameUniform { view_proj: mul(&proj, &view), view: d3d_view(&camera), fog: [0.0; 4], fog_color: [0.0; 4], ambient: [0.0; 4], origin: [0.0; 4] };
             let (frame_buffer, frame_group) = match n {
                 0 => (&self.shadow_frame_buffer, &self.shadow_frame_group),
                 _ => (&self.shadow_frames_extra[n - 1].0, &self.shadow_frames_extra[n - 1].1),
@@ -4782,6 +4799,9 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        if self.frame_box.window != (width, height) {
+            diag(&format!("window surface {width} x {height} (frame wanted {:?})", self.frame_box.wanted));
+        }
         self.frame_box.window = (width, height);
         if let Some((surface, config)) = &mut self.surface {
             config.width = width;
@@ -5023,11 +5043,17 @@ impl Renderer {
     /// views' angle comes from coop::split_view_fov, not widened a second time).
     /// Also `None` while a render texture or a portal is drawn: their projection uses the camera's
     /// own ViewFOV, so the outline thickness must use it as well.
+    /// The field of view chosen on the Enhancements page (`world_widen`) multiplies it, in local
+    /// split screen too (each view's own angle widened alike).
     fn view_widen(&self) -> Option<f32> {
-        if self.overlay_aspect_cap.is_some() || self.in_panel || self.in_camera_view {
+        if self.in_panel || self.in_camera_view {
             return None;
         }
-        openxiii_vm::display_format::hor_plus(self.width, self.height, self.session_graphics)
+        let hor = if self.overlay_aspect_cap.is_some() { None } else { openxiii_vm::display_format::hor_plus(self.width, self.height, self.session_graphics) };
+        match (hor, self.world_widen) {
+            (Some(k), Some(u)) => Some(k * u),
+            (k, u) => k.or(u),
+        }
     }
 
     /// `fov_y` of a player's view on the screen (main view, split-screen view): on a window wider
@@ -5049,11 +5075,18 @@ impl Renderer {
             None => ([0.0; 4], [0.0; 4]),
         };
         let proj = perspective_rh(fov_y, aspect, near, far);
-        FrameUniform { view_proj: mul(&proj, &view), view: d3d_view(camera), fog, fog_color, ambient: [0.0; 4] }
+        FrameUniform {
+            view_proj: mul(&proj, &view),
+            view: d3d_view(camera),
+            fog,
+            fog_color,
+            ambient: [0.0; 4],
+            origin: [camera.position[0], camera.position[1], camera.position[2], 0.0],
+        }
     }
 
-    /// `widen`: Hor+ factor of a view on the screen (`view_widen`), also applied to the
-    /// bSpecialDelayFov projection; `None` for portals and render textures.
+    /// `widen`: Hor+ factor of a view on the screen (`view_widen`), applied to the scene only,
+    /// not to the first-person models; `None` for portals and render textures.
     fn update_uniforms_with(&self, camera: &Camera, fov_y: f32, aspect: f32, widen: Option<f32>, first_person: Option<&Camera>) -> (Mat, Option<Mat>) {
         // FCameraSceneNode::UpdateMatrices: planes at 5 and 65536.
         let mut uniforms = Self::frame_uniform(camera, fov_y, aspect, NEAR_PLANE, FAR_PLANE, self.fog);
@@ -5061,9 +5094,33 @@ impl Renderer {
         write_value(&self.queue, &self.frame_buffer, 0, bytemuck::bytes_of(&uniforms));
         // The first-person models' camera (`overlay_camera`): the scene's unless given.
         let camera = first_person.unwrap_or(camera);
-        if first_person.is_some() {
-            let mut delayed = Self::frame_uniform(camera, fov_y, aspect, NEAR_PLANE, FAR_PLANE, self.fog);
-            delayed.view_proj = lens_shifted(delayed.view_proj, self.lens);
+        // First-person models (bDelayDisplay) keep the original's framing on a wide window: the
+        // game projects them with the horizontal angle alone, so Hor+ would show
+        // the parts of the hands and of the held body that the original always leaves outside the
+        // picture. Only the scene is widened.
+        let delayed_fov_y = match widen {
+            Some(k) => 2.0 * ((fov_y / 2.0).tan() / k).atan(),
+            None => fov_y,
+        };
+        // Improved build, a view wider than 4:3: first-person models drawn as on a 4:3 screen of
+        // the same height (display_format.rs, first_person_4_3): the angle the game gives across
+        // the width is kept across a 4:3 width, that picture centred on the view's crosshair.
+        let frame_4_3 = if self.in_panel || self.in_camera_view { None } else { openxiii_vm::display_format::first_person_4_3(aspect, self.session_graphics) };
+        // Where the 4:3 picture goes: centred in a local split-screen view (`overlay_aspect_cap`
+        // set), and alone on the screen too unless FIRST_PERSON_CENTRED_ALONE says otherwise.
+        let split_screen = self.overlay_aspect_cap.is_some();
+        let centred = openxiii_vm::display_format::first_person_4_3_centred(split_screen);
+        let fp_lens = match frame_4_3 {
+            Some(k) => [self.lens[0] + openxiii_vm::display_format::first_person_4_3_shift(k, split_screen), self.lens[1]],
+            None => self.lens,
+        };
+        let delayed_fov_y = match frame_4_3 {
+            Some(k) => 2.0 * ((delayed_fov_y / 2.0).tan() * k).atan(),
+            None => delayed_fov_y,
+        };
+        if first_person.is_some() || widen.is_some() || frame_4_3.is_some() {
+            let mut delayed = Self::frame_uniform(camera, delayed_fov_y, aspect, NEAR_PLANE, FAR_PLANE, self.fog);
+            delayed.view_proj = lens_shifted(delayed.view_proj, fp_lens);
             write_value(&self.queue, &self.delayed_frame_buffer, 0, bytemuck::bytes_of(&delayed));
         } else {
             write_value(&self.queue, &self.delayed_frame_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -5072,22 +5129,24 @@ impl Renderer {
         // of 0x3EDF65BE (25°) instead of FovAngle, same planes.
         // Local split screen: first-person models keep the height they have in the whole window
         // (the old co-op mod's 86° across a 32:9 half of a 16:9 window); never widened by Hor+
-        // there (`view_widen`).
-        let special_aspect = self.overlay_aspect_cap.map_or(aspect, |cap| aspect.min(cap));
-        let special = match widen {
-            Some(k) => 2.0 * (f32::from_bits(0x3edf_65be).tan() * k / special_aspect).atan(),
-            None => 2.0 * (f32::from_bits(0x3edf_65be).tan() / special_aspect).atan(),
+        // there (`view_widen`). On a wide window, never widened either (see `delayed_fov_y`).
+        let special_aspect = match frame_4_3 {
+            Some(_) => 4.0 / 3.0,
+            None => self.overlay_aspect_cap.map_or(aspect, |cap| aspect.min(cap)),
         };
+        let special = 2.0 * (f32::from_bits(0x3edf_65be).tan() / special_aspect).atan();
         let mut overlay = Self::frame_uniform(camera, special, aspect, NEAR_PLANE, FAR_PLANE, self.fog);
-        overlay.view_proj = lens_shifted(overlay.view_proj, self.lens);
+        overlay.view_proj = lens_shifted(overlay.view_proj, fp_lens);
         write_value(&self.queue, &self.overlay_frame_buffer, 0, bytemuck::bytes_of(&overlay));
         // Split screen (never widened by Hor+): a view wider than the cap shows the sides past
         // the 4:3 picture as well, where the bazooka's tube is cut by the usual near plane.
-        let eye = widen.is_some() || (!self.in_panel && !self.in_camera_view && aspect > special_aspect);
+        // With the 4:3 picture on the view's right edge, nothing past it shows: the usual planes.
+        // Centred on the crosshair, the sides past it show again: the eye's plane.
+        let eye = !self.in_panel && !self.in_camera_view && (frame_4_3.is_none() || centred) && aspect > special_aspect;
         self.eye_view.set(eye);
         if eye {
             let mut eye = Self::frame_uniform(camera, special, aspect, NEAR_PLANE_EYE, FAR_PLANE, self.fog);
-            eye.view_proj = lens_shifted(eye.view_proj, self.lens);
+            eye.view_proj = lens_shifted(eye.view_proj, fp_lens);
             write_value(&self.queue, &self.overlay_eye_frame_buffer, 0, bytemuck::bytes_of(&eye));
         } else {
             write_value(&self.queue, &self.overlay_eye_frame_buffer, 0, bytemuck::bytes_of(&overlay));
@@ -6327,7 +6386,12 @@ impl Renderer {
         // Outline thickness from the player's own FovAngle, never the Hor+ angle:
         // Hor+ keeps the objects' size tied to the height of the window, so a widened angle would
         // thicken the outline relative to them on a wide screen (`outline_tan_half`).
-        let tan_half_fov = outline_tan_half(self.fov, fov_x);
+        // The field of view chosen on the Enhancements page draws the world as a wider FovAngle
+        // would: the outline follows that angle, as it follows the game's own (a zoom).
+        let tan_half_fov = match self.world_widen.filter(|_| self.fov.is_some() && !self.in_panel && !self.in_camera_view) {
+            Some(u) => outline_tan_half(self.fov, fov_x) * u,
+            None => outline_tan_half(self.fov, fov_x),
+        };
         let actors = std::mem::take(&mut self.actors);
         let jobs: Vec<_> = actors.iter().flat_map(|actor| self.light_passes_for_name(actor.owner.as_deref()).iter().copied().map(move |p| (actor, p))).collect();
         for (actor, light_pass) in jobs {
@@ -8523,6 +8587,27 @@ impl Renderer {
             self.wait_idle_sharing(std::time::Duration::from_secs(2));
             return Ok(());
         }
+        if self.draw_hidden {
+            let size = (self.width.max(1), self.height.max(1));
+            if self.hidden_target.as_ref().is_none_or(|(_, s)| *s != size) {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("settling frame"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.color_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                self.hidden_target = Some((texture, size));
+            }
+            let view = self.hidden_target.as_ref().map(|(t, _)| t.create_view(&wgpu::TextureViewDescriptor::default()));
+            if let Some(view) = view {
+                self.draw(&view, camera, library);
+            }
+            return Ok(());
+        }
         if self.surface.is_none() && self.warming {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("warm-up frame"),
@@ -9171,8 +9256,10 @@ mod dynamic_lights;
 /// wgpu (vendor/wgpu-hal/src/dx11). If no adapter allows it (feature level 11_0 and D3D 11.1
 /// required), if opening fails, or if an earlier windowed attempt's process stopped before the end
 /// of initialisation (see `test_d3d11`, d3d11_marker.rs), the usual choice resumes without Direct3D 11 (OpenGL,
-/// Vulkan). WGPU_BACKEND forces the API as before; OXIII_RENDERER=gl excludes Direct3D 11,
-/// OXIII_RENDERER=dx11 retries it after a recorded failure. WGPU_ADAPTER_NAME picks the adapter by name.
+/// Vulkan). WGPU_BACKEND limits the APIs wgpu opens; OXIII_RENDERER asks for one API (`gl`,
+/// `vulkan`, `dx12`, `metal`: see `renderer_choice`), the usual choice resuming, logged, when it has
+/// no adapter or refuses to open; OXIII_RENDERER=dx11 retries Direct3D 11 after a recorded failure.
+/// WGPU_ADAPTER_NAME picks the adapter by name.
 async fn open_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
@@ -9221,11 +9308,27 @@ async fn open_adapter(
         }
     }
 
+    let render = openxiii_package::env::var("OXIII_RENDERER").unwrap_or_default().trim().to_ascii_lowercase();
+    let choice = renderer_choice(&render, cfg!(all(windows, feature = "dx11")));
+    match choice {
+        RendererChoice::Api(backend) => {
+            if let Some(a) = maps_list(&|b| b == backend) {
+                match open_flag(a).await {
+                    Ok(r) => return Ok(r),
+                    Err(e) => diag(&format!("OXIII_RENDERER={render}: {backend:?} refused when opening ({e}): usual choice")),
+                }
+            } else {
+                diag(&format!("OXIII_RENDERER={render}: no {backend:?} adapter: usual choice"));
+            }
+        }
+        RendererChoice::Unavailable(why) => diag(&format!("OXIII_RENDERER={render}: {why}: usual choice")),
+        RendererChoice::Usual | RendererChoice::RetryD3d11 => {}
+    }
+
     let d3d11 = cfg!(all(windows, feature = "dx11")) && openxiii_package::env::var_os("WGPU_BACKEND").is_none();
-    let render = openxiii_package::env::var("OXIII_RENDERER").unwrap_or_default();
-    let mut without_d3d11 = render == "gl";
-    if d3d11 && !without_d3d11 {
-        if let Some(why) = (window_value && render != "dx11").then(test_d3d11_skip).flatten() {
+    let mut without_d3d11 = false;
+    if d3d11 {
+        if let Some(why) = (window_value && choice != RendererChoice::RetryD3d11).then(test_d3d11_skip).flatten() {
             diag(&format!("Direct3D 11 skipped: {why}"));
         } else if let Some(a) = maps_list(&|b| b == wgpu::Backend::Dx12) {
             if window_value {
@@ -9259,6 +9362,56 @@ async fn open_adapter(
         .await
         .map_err(|e| e.to_string())?;
     open_flag(a).await.map_err(|e| e.to_string())
+}
+
+/// What OXIII_RENDERER asks of `open_adapter`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RendererChoice {
+    /// No value: the usual choice (Direct3D 11 first in a `dx11` build, then wgpu's).
+    Usual,
+    /// `dx11`: the usual choice, Direct3D 11 tried again after a recorded failure.
+    RetryD3d11,
+    /// That API only, while it has an adapter that opens.
+    Api(wgpu::Backend),
+    /// A value this build cannot honour: the usual choice, with the reason logged.
+    Unavailable(&'static str),
+}
+
+/// OXIII_RENDERER's value (trimmed, lower case) read for a build with (`dx11_build`) or without
+/// Direct3D 11. In a `dx11` build Direct3D 11 takes wgpu's Dx12 slot, so DirectX 12 is not there.
+fn renderer_choice(value: &str, dx11_build: bool) -> RendererChoice {
+    match value {
+        "" => RendererChoice::Usual,
+        "dx11" | "d3d11" if dx11_build => RendererChoice::RetryD3d11,
+        "dx11" | "d3d11" => RendererChoice::Unavailable("Direct3D 11 is not in this build"),
+        "dx12" | "d3d12" if dx11_build => RendererChoice::Unavailable("DirectX 12 is replaced by Direct3D 11 in this build"),
+        "dx12" | "d3d12" => RendererChoice::Api(wgpu::Backend::Dx12),
+        "gl" | "opengl" | "gles" => RendererChoice::Api(wgpu::Backend::Gl),
+        "vulkan" | "vk" => RendererChoice::Api(wgpu::Backend::Vulkan),
+        "metal" => RendererChoice::Api(wgpu::Backend::Metal),
+        _ => RendererChoice::Unavailable("unknown value (gl, vulkan, dx12, dx11, metal)"),
+    }
+}
+
+#[cfg(test)]
+mod renderer_choice_tests {
+    use super::{renderer_choice, RendererChoice};
+
+    #[test]
+    fn each_value_asks_for_its_api() {
+        for dx11 in [false, true] {
+            assert_eq!(renderer_choice("", dx11), RendererChoice::Usual);
+            assert_eq!(renderer_choice("gl", dx11), RendererChoice::Api(wgpu::Backend::Gl));
+            assert_eq!(renderer_choice("opengl", dx11), RendererChoice::Api(wgpu::Backend::Gl));
+            assert_eq!(renderer_choice("vulkan", dx11), RendererChoice::Api(wgpu::Backend::Vulkan));
+            assert_eq!(renderer_choice("metal", dx11), RendererChoice::Api(wgpu::Backend::Metal));
+            assert!(matches!(renderer_choice("glide", dx11), RendererChoice::Unavailable(_)));
+        }
+        assert_eq!(renderer_choice("dx12", false), RendererChoice::Api(wgpu::Backend::Dx12));
+        assert!(matches!(renderer_choice("dx12", true), RendererChoice::Unavailable(_)));
+        assert_eq!(renderer_choice("dx11", true), RendererChoice::RetryD3d11);
+        assert!(matches!(renderer_choice("dx11", false), RendererChoice::Unavailable(_)));
+    }
 }
 
 /// Direct3D 11 is skipped in a window: an earlier attempt's process ended before its window's
@@ -9758,7 +9911,11 @@ impl FrameBox {
 /// graphics card driving the panel) the screen showed frames still being drawn, as bands of
 /// small squares from the frame before, in fullscreen and borderless, V-sync on or off.
 fn finish_before_present(adapter: &wgpu::AdapterInfo) -> bool {
-    cfg!(target_os = "linux") && adapter.vendor == 0x10de && adapter.backend == wgpu::Backend::Vulkan
+    match None::<String>.as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(target_os = "linux") && adapter.vendor == 0x10de && adapter.backend == wgpu::Backend::Vulkan,
+    }
 }
 
 fn present_mode(vsync: openxiii_vm::video_settings::VsyncMode) -> wgpu::PresentMode {

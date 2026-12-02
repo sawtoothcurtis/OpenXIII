@@ -244,19 +244,35 @@ pub fn graphics_enhanced_local() -> bool {
 /// The host's graphics preference for the simulation, including menus between steps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionGraphics {
+    /// The host's Graphics is not Original.
     pub(crate) host: Option<bool>,
+    /// The host's Enhancements (packed, enhancements::Enhancements::pack); None from an older
+    /// machine (its Graphics alone then says Original or Enhanced).
+    pub(crate) host_enhancements: Option<u64>,
     pub(crate) in_step: bool,
 }
 
 impl SessionGraphics {
+    /// Graphics is not Original (wide-screen display and the improved menus).
     pub fn enhanced(self) -> bool {
         graphics::effective(self)
     }
+
+    /// The values of each line of the Enhancements page in use.
+    pub fn enhancements(self) -> crate::enhancements::Enhancements {
+        graphics::effective_enhancements(self)
+    }
 }
 
-/// Sets what [`graphics_enhanced`] returns (Vm::refresh_graphics, the Video menu, tests).
+/// Sets what [`graphics_enhanced`] returns, with Enhanced's or Original's values (tests, and
+/// callers that only know the two looks).
 pub fn set_graphics_enhanced(on: bool) {
     ENHANCED.store(on, std::sync::atomic::Ordering::Relaxed);
+    crate::enhancements::store_local(if on { crate::enhancements::Enhancements::enhanced() } else { crate::enhancements::Enhancements::ORIGINAL });
+}
+
+pub(crate) fn graphics_mode_override() -> Option<crate::enhancements::GraphicsMode> {
+    graphics_override().map(|on| if on { crate::enhancements::GraphicsMode::Enhanced } else { crate::enhancements::GraphicsMode::Original })
 }
 
 pub(crate) fn graphics_override() -> Option<bool> {
@@ -594,6 +610,37 @@ pub fn resolutions_with_current(mut list: Vec<(u32, u32)>, current: (u32, u32)) 
     list
 }
 
+thread_local! {
+    static JOURNAL_GRAPHICS: std::cell::RefCell<Option<(crate::enhancements::GraphicsMode, crate::enhancements::Enhancements)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Log line of the video settings (the run's log file): what the player changed and when, so
+/// that a display problem reported later can be traced to the change before it.
+pub(crate) fn journal(line: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    eprintln!("video [{t:.1} s] {line}");
+}
+
+/// Graphics and the Enhancements in use, logged when they change: the lines that changed, old
+/// value then new, with the window's size.
+fn journal_graphics(mode: crate::enhancements::GraphicsMode, values: crate::enhancements::Enhancements, window: (i32, i32)) {
+    let old = JOURNAL_GRAPHICS.with(|j| j.replace(Some((mode, values))));
+    if old == Some((mode, values)) {
+        return;
+    }
+    let new = crate::enhancements::to_texts(&values);
+    let text = match old {
+        None => new.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "),
+        Some((_, o)) => {
+            let before = crate::enhancements::to_texts(&o);
+            new.iter().zip(&before).filter(|(n, b)| n.1 != b.1).map(|(n, b)| format!("{}: {} -> {}", n.0, b.1, n.1)).collect::<Vec<_>>().join(", ")
+        }
+    };
+    let was = old.map(|(m, _)| format!("{m:?} -> ")).unwrap_or_default();
+    journal(&format!("Graphics {was}{mode:?}, window {}x{}: {text}", window.0, window.1));
+}
+
 impl Vm {
     fn video_ini(&mut self, key: &str) -> Option<String> {
         self.config.as_mut()?.get_string(SECTION, key, FILE)
@@ -636,30 +683,54 @@ impl Vm {
         }
     }
 
-    /// Graphics of [OpenXIII.Video]: Enhanced (true) or Original (false, the default for a new
-    /// profile; a profile with older Video keys and no Graphics key is Enhanced, graphics_of_profile).
-    pub fn graphics_setting(&mut self) -> bool {
-        if let Some(on) = graphics_override() {
-            return on;
-        }
-        let graphics = self.video_ini(KEY_GRAPHICS);
-        let older = graphics.is_none() && ENHANCED_KEYS.iter().any(|k| self.video_ini(k).is_some());
-        graphics_of_profile(graphics.as_deref(), older)
+    /// The Graphics key as written (None: absent).
+    pub(crate) fn stored_graphics(&mut self) -> Option<String> {
+        self.video_ini(KEY_GRAPHICS)
     }
 
-    /// Writes Graphics (to disk at the next flush) and applies it at once.
-    pub fn set_graphics_setting(&mut self, enhanced: bool) {
+    /// Writes the Graphics key (to disk at the next flush).
+    pub(crate) fn store_graphics(&mut self, mode: crate::enhancements::GraphicsMode) {
         if let Some(c) = self.config.as_mut() {
-            c.set_string(SECTION, KEY_GRAPHICS, graphics_text(enhanced), FILE);
+            c.set_string(SECTION, KEY_GRAPHICS, mode.text(), FILE);
         }
-        set_graphics_enhanced(enhanced);
-        self.refresh_vsync();
     }
 
-    /// [`graphics_enhanced`] brought to the ini's Graphics (read by the display before each frame).
+    /// Writes FullscreenMode and StartupFullscreen of [WinDrv.WindowsClient] (to disk at the next
+    /// flush).
+    pub fn set_fullscreen_mode_key(&mut self, m: FullscreenMode) {
+        let Some(c) = self.config.as_mut() else { return };
+        c.set_string(SECTION, KEY_FULLSCREEN_MODE, m.as_str(), FILE);
+        c.set_string("WinDrv.WindowsClient", "StartupFullscreen", if m.is_fullscreen() { "True" } else { "False" }, FILE);
+    }
+
+    /// Graphics of [OpenXIII.Video] is not Original (Enhanced or Custom; Original is the default
+    /// for a new profile; a profile with older Video keys and no Graphics key is Enhanced,
+    /// enhancements.rs graphics_mode).
+    pub fn graphics_setting(&mut self) -> bool {
+        self.graphics_mode().improved()
+    }
+
+    /// Writes Graphics, Enhanced or Original (to disk at the next flush), and applies it at once.
+    pub fn set_graphics_setting(&mut self, enhanced: bool) {
+        let mode = if enhanced { crate::enhancements::GraphicsMode::Enhanced } else { crate::enhancements::GraphicsMode::Original };
+        self.set_graphics_mode(mode, None);
+    }
+
+    /// [`graphics_enhanced`] and the Enhancements in use brought to the ini (read by the display
+    /// before each frame).
     pub fn refresh_graphics(&mut self) {
-        let on = self.graphics_setting();
-        graphics::refresh(on, self.engine.client.session_graphics);
+        let mode = self.graphics_mode();
+        let mut values = self.graphics_enhancements();
+        let mut improved = mode.improved();
+        // While the Video page (or its Enhancements page) is open, the menus keep the layout they
+        // were opened with: a page measures its boxes once, when it is made.
+        if let Some((held_improved, held_scaled)) = self.video_layout_hold() {
+            improved = held_improved;
+            values.menus_scaled = held_scaled;
+        }
+        graphics::refresh(improved, values);
+        self.angle_effects_follow();
+        journal_graphics(mode, values, self.window_size_x_y());
     }
 
     /// Presentation follows this display's graphics mode, including during a network session.
@@ -798,7 +869,7 @@ mod tests {
     fn session_graphics_is_the_hosts_between_steps() {
         let mine = ENHANCED.load(std::sync::atomic::Ordering::Relaxed);
         set_graphics_enhanced(false);
-        let shared = SessionGraphics { host: Some(true), in_step: false };
+        let shared = SessionGraphics { host: Some(true), host_enhancements: None, in_step: false };
         let (game, local) = (shared.enhanced(), graphics_enhanced_local());
         let after = graphics_enhanced();
         set_graphics_enhanced(mine);

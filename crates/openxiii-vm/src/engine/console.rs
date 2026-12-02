@@ -99,6 +99,10 @@ impl Vm {
     /// UViewport::Exec, then the window's commands (GETCURRENTRES…). True if a
     /// command took it; the written text.
     pub fn console_command_out(&mut self, pc: ObjId, command: &str) -> (bool, String) {
+        // Lockstep co-op: the player whose menu asked for a travel (Main menu ends the session).
+        if ["DISCONNECT", "OPEN", "START"].iter().any(|c| parse_command(command, c).is_some()) {
+            self.lockstep_note_travel_player(pc);
+        }
         // Mods build only: the modpos command (mod_placement.rs).
         #[cfg(feature = "mods")]
         if let Some(text) = self.mod_console(pc, command) {
@@ -930,12 +934,11 @@ impl Vm {
         }
         Some(match word.to_ascii_uppercase().as_str() {
             "GETCURRENTRES" => {
-                let (w, h) = self.viewport_size_x_y();
                 // Improved build, local split screen (coop.rs, split_versus.rs): the menus ask for
                 // the screen resolution (GUIPage.CheckResolution) to switch to 640x480 below it;
                 // the player's half (800x300 in an 800x600 window) is not the screen, and taking
                 // it shrank the window to 640x480 at the first pause.
-                let (w, h) = if self.local_split() && self.engine.client.window_open { self.client_size } else { (w, h) };
+                let (w, h) = self.window_size_x_y();
                 format!("{w}x{h}")
             }
             // ColorBytes (0: 2) × 8.

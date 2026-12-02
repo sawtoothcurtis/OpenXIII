@@ -168,6 +168,9 @@ pub mod mod_maps;
 /// Display settings added by OpenXIII ([OpenXIII.Video] of XIII.ini).
 #[path = "gui/video_settings.rs"]
 pub mod video_settings;
+/// The Graphics line's modes and the Enhancements page's values ([OpenXIII.Video] of XIII.ini).
+#[path = "gui/enhancements.rs"]
+pub mod enhancements;
 /// How the players in front of this screen want to play (co-op session, players on this screen).
 #[path = "coop/local_play.rs"]
 pub mod local_play;
@@ -921,6 +924,10 @@ pub struct Vm {
     /// List of translucent items of the last root scene, from farthest to
     /// closest: BSP nodes with a sorted material and translucent actors (draw order).
     pub translucent_order: Vec<crate::visibility::Translucent>,
+    /// Enhanced graphics: physics volume at the camera of each viewed pawn, taken at the start
+    /// of its root scene (Vm::camera_physics_volume) with the level time, used instead of its
+    /// HeadVolume for the view's fog, clear colour and water effect.
+    pub(crate) camera_volumes: types::HashMap<ObjId, (Option<ObjId>, f64)>,
     /// UMaterial::RequiresSorting of the material of each BSP surface (bsp_draw.rs).
     pub(crate) surf_sorting: Option<Vec<bool>>,
     /// Actors drawn by UCanvas::DrawActor during the last HUD.
@@ -1368,6 +1375,7 @@ impl Vm {
             render_place: types::HashMap::default(),
             light_selections: types::HashMap::default(),
             translucent_order: Vec::new(),
+            camera_volumes: types::HashMap::default(),
             surf_sorting: None,
             canvas_rendered: Vec::new(),
             canvas_actor_calls: Vec::new(),

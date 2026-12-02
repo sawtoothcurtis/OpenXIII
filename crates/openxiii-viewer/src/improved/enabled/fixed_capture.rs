@@ -25,14 +25,13 @@ fn draw_capture_mods_menu(g: &mut game::Game, w: u32, h: u32, quads: &mut Vec<op
 }
 
 fn use_menu_master_textures() -> bool {
-    openxiii_vm::video_settings::graphics_enhanced_local() && onomatopoeias::enabled()
+    openxiii_vm::enhancements::local().sharp_menus && onomatopoeias::enabled()
 }
 
-fn apply_configured_render_quality(r: &mut Renderer, config: &mut openxiii_vm::config::ConfigCache) {
-    let quality = if openxiii_vm::video_settings::graphics_enhanced_local() {
-        render_quality::RenderQuality::from_config(config)
-    } else {
-        render_quality::RenderQuality::original()
-    };
+/// The render quality of this machine's Graphics (Original: the original's; Enhanced: its
+/// values; Custom: the Enhancements page's).
+fn apply_configured_render_quality(r: &mut Renderer, _config: &mut openxiii_vm::config::ConfigCache) {
+    let e = openxiii_vm::enhancements::local();
+    let quality = render_quality::RenderQuality { render_scale: e.render_scale, msaa: e.msaa, anisotropy: e.anisotropy.min(u32::from(u16::MAX)) as u16 }.sanitized();
     r.set_render_quality(quality);
 }

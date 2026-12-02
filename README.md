@@ -15,7 +15,8 @@ Not affiliated with or endorsed by Ubisoft.
 ## Features
 
 - Modern resolutions and aspect ratios (widescreen, ultrawide).
-- New Enhanced graphics settings, with an Original mode to play the game as it was.
+- Graphics settings with three modes: Original (the 2003 PC game's look), Enhanced (every
+  improvement on) and Custom, where each improvement has its own line on the Enhancements page.
 - A split-screen co-op mod for the campaign, and multiplayer (split screen and LAN).
 - Controller support, with its own settings and the console versions' aim assist.
 - Android port, with touch controls or a controller.
@@ -26,7 +27,7 @@ Not affiliated with or endorsed by Ubisoft.
 **Windows**
 
 1. Download a Windows zip and unzip it anywhere:
-   - [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-windows.zip): Enhanced graphics settings, the co-op mod and mod support;
+   - [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-windows.zip): the graphics settings (Original, Enhanced or Custom), the co-op mod and mod support;
    - [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-windows.zip): the original game only, without enhancements or mods.
 2. Run `XIII.exe` and select your original game's folder (`XIII` or its `System` folder).
 
@@ -42,14 +43,29 @@ updates at startup.
 
 ## Modding tools
 
-**XIIIModels** browses the 3D models of your copy of XIII in your web browser (turn them, play
-the characters' animations) and exports them: static meshes, characters with their skeleton and
-animations, and textures, in OBJ, glTF/GLB, FBX, BVH, PSK/PSA (Unreal ActorX) or ASE (XIIIEd),
-at real size or in game units. It only reads the game's files; the models and textures belong to
-Ubisoft, so use them for personal projects and mods only.
+Two Windows tools come as separate downloads on the release page. Both work with your copy of
+the **original XIII** (Steam or GOG); you do not need OpenXIII to use them.
 
-Build it from source on Windows with `scripts\xiiimodels\build.ps1`. Documentation:
-[docs/model-export.md](docs/model-export.md).
+**XIIIModels** (`XIIIModels-windows.zip`) browses the 3D models of your copy of XIII in your web
+browser (turn them, play the characters' animations) and exports them: static meshes, characters
+with their skeleton and animations, and textures, in OBJ, glTF/GLB, FBX, BVH, PSK/PSA (Unreal
+ActorX) or ASE (XIIIEd), at real size or in game units. It only reads the game's files and never
+changes them; the models and textures belong to Ubisoft, so use them for personal projects and
+mods only. Documentation: [docs/model-export.md](docs/model-export.md); build it yourself with
+`scripts\xiiimodels\build.ps1`.
+
+**XIIIEd Kit** (`XIIIEd-Kit-windows.zip`) is for levels made with XIIIEd, the original game's
+level editor:
+- `OXKit.u` adds `OXSequence` (a list of steps: wait, trigger an event, show a message, play a
+  sound, make a character walk or play an animation, wait for an event, complete an objective)
+  and `OXSound` (a sound switched on and off). No code: you fill in fields.
+- `XIIISoundBank.exe` puts your own WAV or OGG sounds into your level's sound bank, so XIIIEd
+  picks them like the game's own sounds.
+
+A level made with the kit plays in the original XIII and in OpenXIII Enhanced. Only the
+`WaveFile` fields (a WAV/OGG straight from a mod's `sounds` folder) are OpenXIII-only; the
+original game ignores them and plays `GameSound`. Guide:
+[docs/modding/xiiied-kit.md](docs/modding/xiiied-kit.md).
 
 ## Build from source
 

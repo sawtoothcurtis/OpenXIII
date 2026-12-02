@@ -3,8 +3,8 @@
 A script can keep things on the screen: a text, a counter, a timer, a bar, a picture or a line.
 They stay until the script removes them, and a new map starts without them. Between two maps, a
 script can also draw its own loading screen and keep the next level waiting until a key is
-pressed: the example mod `xbox-recaps` brings back the comic bubbles of the Xbox version this
-way.
+pressed: the game's own story recaps (the console versions' comic bubbles, the Video page's
+Enhancements line Story recaps) are a script that does it this way.
 
 ## Things on the screen
 
@@ -78,15 +78,15 @@ end)
   prepared): write them in a script that runs on every map, as above.
 - A press before the level is ready can release the start too: the game then shows its usual
   loading screen and starts the level by itself once it is ready.
-- `text(section, key)` reads the game's own texts in the player's language: the Xbox recaps are
+- `text(section, key)` reads the game's own texts in the player's language: the story recaps are
   `text("EndMsgMap", map)`. `game().language` says which language that is.
 - The loading screen is not used for the co-op character screen, nor in a network co-op game (a
   player would wait for a key while the other one already plays).
 - `wait()` does not wait in these handlers: nothing runs while the next map loads.
 
-## The example: Xbox loading recaps
+## The example: the story recaps
 
-`examples/mods/xbox-recaps/scripts/recaps.lua` reads the recap of the map being loaded, splits it
+`crates/openxiii-vm/src/mods/story_recaps.lua` (built into the game) reads the recap of the map being loaded, splits it
 into bubbles (`@`) and lines (`|`), places up to three bubbles as the console did, draws their
 outlines with `hud_line` and their lines with `hud_text`, then holds the start. Once the level is
 ready it adds "Press to continue" (in the player's language) and a press starts the level. To

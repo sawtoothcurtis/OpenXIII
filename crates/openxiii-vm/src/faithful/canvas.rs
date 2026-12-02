@@ -8,6 +8,11 @@ impl Vm {
     }
 
     #[inline]
+    pub(crate) fn mirrored_tile_edges(&mut self, _material: &str, u: f32, u2: f32) -> (f32, f32) {
+        (u, u2)
+    }
+
+    #[inline]
     pub(crate) fn begin_message_bands(&self) {}
     #[inline]
     pub(crate) fn finish_message_bands(&mut self, _start: ()) {}
@@ -25,6 +30,9 @@ impl Vm {
     pub(crate) fn versus_view_separator(&mut self, _hud: ObjId, _canvas: ObjId) -> bool {
         false
     }
+
+    #[inline]
+    pub(crate) fn note_weapon_row(&mut self, _start: usize) {}
 
     #[inline]
     pub(crate) fn hud_scale_begin(&mut self, _canvas: ObjId) {}

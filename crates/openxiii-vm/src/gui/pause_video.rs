@@ -142,6 +142,19 @@ impl Vm {
         }
     }
 
+    /// The Video page opened over `root`'s menus (`from_pause`: as the in-game menu's Video line
+    /// opens it).
+    pub(crate) fn pause_video_open_page(&mut self, root: ObjId, from_pause: bool) {
+        self.improved.pause_video.opening = from_pause;
+        // In a level the root's OpenMenu only knows the in-game pages
+        // (XIIIMenuData.XIIIIngameMenuStackStrings): the page by its class.
+        let _ = match self.class(VIDEO_PAGE_CLASS) {
+            Some(class) => self.call_named(root, "OpenMenuWithClass", vec![Value::Class(Some(class))]),
+            None => self.call_named(root, "OpenMenu", vec![Value::Str(VIDEO_PAGE.to_string())]),
+        };
+        self.improved.pause_video.opening = false;
+    }
+
     /// Created of the Video page opened from the line: built on the PC platform (its Resolution
     /// line and video_menu.rs's), which it keeps while open (ShowWindow and Enter read it); the
     /// footer keeps the buttons of the menu's platform.
@@ -156,6 +169,7 @@ impl Vm {
             Err(args) => self.call_inner(f, page, args),
         };
         self.pause_video_page_help_bar(page);
+        self.improved.video_menu.from_pause = true;
         if pf > 0 {
             if let Value::Array(b) = self.prop(page, "tButton") {
                 let pick = |i: i32| b.get(i as usize).cloned();

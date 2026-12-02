@@ -1,8 +1,8 @@
 //! Skeleton and animations of a SkeletalMesh, in the export space of `skeletal_model`
 //! (right-handed, Y up, real size), for the glTF, FBX and BVH writers.
 
-use openxiii_assets::animation::MeshAnimation;
-use openxiii_assets::skeletal::SkeletalMesh;
+use openxiii_assets::animation::{MeshAnimation, Move};
+use openxiii_assets::skeletal::{Bone, SkeletalMesh};
 use openxiii_package::library::Library;
 use openxiii_package::{ObjectRef, Package};
 
@@ -171,8 +171,8 @@ fn read_animations(library: &mut Library, path: &str, default: bool) -> Option<A
     Some(Animations { animation, package: loaded.package.clone(), sequences, label, package_name: loaded.name.clone(), default })
 }
 
-/// The mesh's default animation, then (with `all`) every other MeshAnimation of its package and of
-/// the default animation's package that moves this skeleton's bones (the "Spe" sets of the
+/// The mesh's default animation, then (with `all`) every other MeshAnimation of its package, of
+/// the default animation's package and of the twin package that moves this skeleton's bones (the "Spe" sets of the
 /// scripted scenes, JonesSpeA, KKKspeA…).
 pub fn animation_sets(library: &mut Library, stem: &str, package: &Package, mesh: &SkeletalMesh, all: bool) -> Vec<Animations> {
     let mut sets = Vec::new();
@@ -185,6 +185,15 @@ pub fn animation_sets(library: &mut Library, stem: &str, package: &Package, mesh
     }
     if !all {
         return sets;
+    }
+    // The characters are split over two packages, "Name" and "NameG", and the sets of the scripted
+    // scenes sit in one of them only: both are searched.
+    let twin = match stem.strip_suffix(['G', 'g']) {
+        Some(short) => short.to_string(),
+        None => format!("{stem}G"),
+    };
+    if !packages.iter().any(|p| p.eq_ignore_ascii_case(&twin)) {
+        packages.push(twin);
     }
     let bones: std::collections::HashSet<String> = mesh.bones.iter().map(|b| package.name(b.name).to_ascii_lowercase()).collect();
     for name in packages {
@@ -266,6 +275,41 @@ impl Space {
     }
 }
 
+/// For each bone of the mesh, the track that moves it in this animation: the first animation bone
+/// with the same name (the engine's own matching), or none.
+pub fn link(bone_names: &[String], anims: &Animations) -> Vec<Option<usize>> {
+    let animated: Vec<String> = anims.animation.bones.iter().map(|b| anims.package.name(b.0).to_string()).collect();
+    bone_names.iter().map(|b| animated.iter().position(|a| a.eq_ignore_ascii_case(b))).collect()
+}
+
+/// Pose of every bone of the mesh at frame `frame` of sequence `s`, as the engine computes it
+/// (USkeletalMeshInstance::GetFrame): the movement of the first sequence with this name, each
+/// track read at frame / NumFrames × TrackTime, the reference pose for a bone without a track and
+/// the reference position for a bone whose flag asks for it. Rotations as the game stores them.
+pub fn engine_locals(mesh: &SkeletalMesh, link: &[Option<usize>], anims: &Animations, s: usize, frame: f32) -> Vec<([f32; 4], [f32; 3])> {
+    let s = anims.sequences.iter().position(|n| n.eq_ignore_ascii_case(&anims.sequences[s])).unwrap_or(s);
+    movement_locals(&mesh.bones, link, anims.animation.moves.get(s), anims.animation.sequences[s].num_frames, frame)
+}
+
+/// `engine_locals` for one movement of `frames` frames.
+pub fn movement_locals(bones: &[Bone], link: &[Option<usize>], movement: Option<&Move>, frames: i32, frame: f32) -> Vec<([f32; 4], [f32; 3])> {
+    let fraction = if frames > 0 { (frame / frames as f32).clamp(0.0, 1.0) } else { 0.0 };
+    bones
+        .iter()
+        .enumerate()
+        .map(|(b, bone)| {
+            let sampled = match (movement, link.get(b).copied().flatten()) {
+                (Some(m), Some(track)) if !m.tracks.is_empty() => openxiii_vm::skel::sample(m, track, fraction * m.track_time),
+                _ => None,
+            };
+            match sampled {
+                Some(p) => (p.rotation, if bone.flags & 1 == 0 { p.position } else { bone.position }),
+                None => (bone.orientation, bone.position),
+            }
+        })
+        .collect()
+}
+
 /// Frames of one sequence: 0, 1, … num_frames − 1 (at least one).
 pub fn sequence_frames(animation: &MeshAnimation, sequence: usize) -> (usize, f32) {
     let s = &animation.sequences[sequence];
@@ -312,15 +356,14 @@ pub fn rig(library: &mut Library, stem: &str, package: &Package, data: &[u8], in
 
     let mut clips = Vec::new();
     for anims in animation_sets(library, stem, package, &mesh, all_sets) {
-        let anim_name = |n: i32| anims.package.name(n).to_string();
-        let bone_name = |n: i32| package.name(n).to_string();
+        let link = link(&names, &anims);
         for s in 0..anims.sequences.len() {
             let name = anims.clip_name(s);
             if wanted.is_some_and(|w| !w.iter().any(|x| x.eq_ignore_ascii_case(&name))) || anims.animation.moves.get(s).is_none() {
                 continue;
             }
             let (count, rate) = sequence_frames(&anims.animation, s);
-            let frames = (0..count).map(|f| to_export(&mesh.local_transforms(Some((&anims.animation, &anim_name, &bone_name, s, f as f32))))).collect();
+            let frames = (0..count).map(|f| to_export(&mesh.composing_locals(&engine_locals(&mesh, &link, &anims, s, f as f32)))).collect();
             clips.push(Clip { name, rate, frames });
         }
     }
@@ -356,12 +399,12 @@ pub fn baked_frames(library: &mut Library, stem: &str, package: &Package, data: 
     let sets = animation_sets(library, stem, package, &mesh, true);
     let (anims, s) = sets.iter().find_map(|a| (0..a.sequences.len()).find(|&s| a.clip_name(s) == sequence).map(|s| (a, s))).ok_or("no such animation")?;
     let (count, rate) = sequence_frames(&anims.animation, s);
-    let anim_name = |n: i32| anims.package.name(n).to_string();
-    let bone_name = |n: i32| package.name(n).to_string();
+    let names: Vec<String> = mesh.bones.iter().map(|b| package.name(b.name).to_string()).collect();
+    let link = link(&names, anims);
     let m = openxiii_assets::level::rotation_matrix(mesh.rot_origin);
     let mut out = Vec::with_capacity(count * mesh.wedges.len() * 3);
     for f in 0..count {
-        let points = mesh.pose(&anims.animation, &anim_name, &bone_name, s, f as f32);
+        let points = mesh.pose_stored(&engine_locals(&mesh, &link, anims, s, f as f32));
         for w in &mesh.wedges {
             let v = mesh.transform_point_with(&m, points.get(w.point as usize).copied().unwrap_or_default());
             out.extend_from_slice(&[v[0], v[2], v[1]]);

@@ -72,6 +72,9 @@ struct Frame {
     fog_color: vec4<f32>,
     // D3DRS_AMBIENT.
     ambient: vec4<f32>,
+    // A point next to the camera (world, Unreal axes): positions are taken relative to it
+    // before the projection, as Direct3D applies World x View before the projection.
+    origin: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 
@@ -186,8 +189,13 @@ fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) co
         // Outline shader: position + normalized normal × c4.w (local frame).
         wp = wp + (pu.l2w * vec4<f32>(normalize(n) * pu.c4.w, 0.0)).xyz;
     }
-    // Unreal is left-handed: Y flipped for wgpu's right-handed projection.
-    o.pos = fr.view_proj * vec4<f32>(wp.x, -wp.y, wp.z, 1.0);
+    // Unreal is left-handed: Y flipped for wgpu's right-handed projection. The position is
+    // taken relative to `origin` first: with world coordinates of several thousand units the
+    // projection's depth loses the small gaps between surfaces lying against each other
+    // (Direct3D cancels the camera's position in World x View, before the projection).
+    let rel = wp - fr.origin.xyz;
+    let org = vec4<f32>(fr.origin.x, -fr.origin.y, fr.origin.z, 1.0);
+    o.pos = fr.view_proj * vec4<f32>(rel.x, -rel.y, rel.z, 0.0) + fr.view_proj * org;
     if ((bits & 512u) != 0u) {
         // FCanvasUtil: orthographic projection of the screen's pixels (z = 0).
         o.pos = vec4<f32>(p.x, p.y, 0.0, 1.0);
@@ -514,6 +522,9 @@ struct Frame {
     fog_color: vec4<f32>,
     // D3DRS_AMBIENT.
     ambient: vec4<f32>,
+    // A point next to the camera (world, Unreal axes): positions are taken relative to it
+    // before the projection, as Direct3D applies World x View before the projection.
+    origin: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 
@@ -661,8 +672,13 @@ fn vs_impacts(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2)
         // Outline shader: position + normalized normal × c4.w (local frame).
         wp = wp + (pu.l2w * vec4<f32>(normalize(n) * pu.c4.w, 0.0)).xyz;
     }
-    // Unreal is left-handed: Y flipped for wgpu's right-handed projection.
-    o.pos = fr.view_proj * vec4<f32>(wp.x, -wp.y, wp.z, 1.0);
+    // Unreal is left-handed: Y flipped for wgpu's right-handed projection. The position is
+    // taken relative to `origin` first: with world coordinates of several thousand units the
+    // projection's depth loses the small gaps between surfaces lying against each other
+    // (Direct3D cancels the camera's position in World x View, before the projection).
+    let rel = wp - fr.origin.xyz;
+    let org = vec4<f32>(fr.origin.x, -fr.origin.y, fr.origin.z, 1.0);
+    o.pos = fr.view_proj * vec4<f32>(rel.x, -rel.y, rel.z, 0.0) + fr.view_proj * org;
     if ((bits & 512u) != 0u) {
         // FCanvasUtil: orthographic projection of the screen's pixels (z = 0).
         o.pos = vec4<f32>(p.x, p.y, 0.0, 1.0);
@@ -917,6 +933,9 @@ pub struct FrameUniform {
     pub fog: [f32; 4],
     pub fog_color: [f32; 4],
     pub ambient: [f32; 4],
+    /// The point positions are taken relative to before the projection (the camera; zero keeps
+    /// world coordinates).
+    pub origin: [f32; 4],
 }
 
 #[repr(C)]

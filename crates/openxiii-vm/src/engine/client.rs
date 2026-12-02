@@ -452,9 +452,31 @@ impl Vm {
     /// `client`.
     pub fn viewport_rect_of(&self, pc: ObjId, client: (i32, i32)) -> [i32; 4] {
         match self.viewport_slot_of(pc) {
-            Some(s) => self.engine.client.viewport_rect(s, client),
+            Some(s) => self.slot_rect(s, client),
             None => [0, 0, client.0, client.1],
         }
+    }
+
+    /// Rectangle of viewport `slot` (`EngineClient::viewport_rect`). Lockstep co-op: while one
+    /// player's view is the whole picture on every machine (a cinematic, the map's end picture,
+    /// the team's defeat: `extended`, `coop_cine_shown_rank`), the other views have a zero size,
+    /// as split screen gives them: only their PlayerCalcView runs (`draw_viewport_frame`), not
+    /// their HUD, overlays or scene.
+    pub(crate) fn slot_rect(&self, slot: u8, client: (i32, i32)) -> [i32; 4] {
+        if self.lockstep_view_hidden(slot) {
+            return [0, 0, 0, 0];
+        }
+        let rect = self.engine.client.viewport_rect(slot, client);
+        rect
+    }
+
+    /// See [`Vm::slot_rect`].
+    fn lockstep_view_hidden(&self, slot: u8) -> bool {
+        if self.lockstep.is_none() {
+            return false;
+        }
+        let Some(shown) = self.coop_cine_shown_rank().and_then(|k| self.coop.players.get(k).copied()).and_then(|pc| self.viewport_slot_of(pc)) else { return false };
+        self.engine.client.extended == Some(shown) && slot != shown
     }
 
     /// Split-screen viewport commands (UWindowsViewport::Exec); `None` if `word` is not one of them.
@@ -543,7 +565,7 @@ impl Vm {
         if self.coop.on {
             self.coop_sync_intro();
         }
-        let rect = self.engine.client.viewport_rect(slot, client);
+        let rect = self.slot_rect(slot, client);
         // UGameEngine::Draw: PlayerCalcView happens before UViewport::Lock, which the zero size makes fail;
         // the frame is then lost: PrecacheOnFlip (RenDev+0x64) reset to 0 unless bSuspendPrecaching.
         let suspended = self.propr(viewport, "bSuspendPrecaching").as_bool();

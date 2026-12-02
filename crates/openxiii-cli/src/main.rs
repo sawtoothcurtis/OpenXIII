@@ -47,7 +47,7 @@ Usage:
   oxiii meshes <package|folder> [output]  Reads the StaticMeshes (and exports them as OBJ)
   oxiii skeletal <package|folder> [output]  Reads the SkeletalMeshes (reference pose as OBJ)
   oxiii anims <package|folder>  Reads the MeshAnimations (statistics)
-  oxiii pose <game> <Package.Mesh> <sequence> <frame> <output.obj>  Exports an animated pose
+  oxiii pose <game> <Package.Mesh> <sequence|Set.sequence> <frame> <output.obj>  Exports an animated pose
   oxiii level <game> <map.unr> <output.obj>  Assembles the StaticMeshes placed in a map
 {EXPORT}
   oxiii scriptscan <folder>  Reads the bytecode of every Function/State/Class
@@ -1696,6 +1696,14 @@ fn pose(game: &Path, mesh_path: &str, sequence: &str, frame: f32, out: &Path) ->
         let loaded = library.get(&mesh_pkg).ok_or("package")?;
         mesh.bones.iter().map(|b| loaded.package.name(b.name).to_string()).collect()
     };
+    // "Set.Sequence": a sequence of another animation set, in the default one's package or the mesh's.
+    let (anim_path, sequence) = match sequence.split_once('.') {
+        Some((set, s)) => {
+            let beside = format!("{}.{set}", anim_path.rsplit_once('.').map_or(mesh_pkg.as_str(), |x| x.0));
+            (if library.resolve(&beside).is_some() { beside } else { format!("{mesh_pkg}.{set}") }, s)
+        }
+        None => (anim_path, sequence),
+    };
     let (loaded, index) = library.resolve(&anim_path).ok_or_else(|| format!("animation not found: {anim_path}"))?;
     let anim = MeshAnimation::read(&loaded.package, &loaded.data, index).map_err(|e| e.to_string())?;
     let names: Vec<String> = anim.sequences.iter().map(|s| loaded.package.name(s.name).to_string()).collect();
@@ -1705,8 +1713,9 @@ fn pose(game: &Path, mesh_path: &str, sequence: &str, frame: f32, out: &Path) ->
         .or_else(|| sequence.parse().ok())
         .ok_or_else(|| format!("unknown sequence; available: {}", names.join(", ")))?;
     let pkg = &loaded.package;
-    let mesh_bone_name = |n: i32| bone_names.get(mesh.bones.iter().position(|b| b.name == n).unwrap_or(0)).cloned().unwrap_or_default();
-    let points = mesh.pose(&anim, &|n| pkg.name(n).to_string(), &mesh_bone_name, seq, frame);
+    // The pose the engine computes (the exports' sampling).
+    let set = export::anim::Animations { animation: anim.clone(), package: pkg.clone(), sequences: names.clone(), label: String::new(), package_name: String::new(), default: true };
+    let points = mesh.pose_stored(&export::anim::engine_locals(&mesh, &export::anim::link(&bone_names, &set), &set, seq, frame));
     let posed = mesh.with_points(points);
     let material = |r: i32| -> String {
         match ObjectRef::from(r) {

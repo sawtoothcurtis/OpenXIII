@@ -5,6 +5,10 @@ impl App {
         false
     }
 
+    fn settle_level_start(&self) -> bool {
+        false
+    }
+
     fn present_loading_frames(&mut self) {}
 
     fn begin_loading_recap(&mut self, _req: &openxiii_vm::travel::TravelRequest) -> bool {

@@ -13,6 +13,66 @@ pub(crate) struct HudScale {
 
 const HUD_SCALE_FIELDS: [&str; 4] = ["ClipX", "ClipY", "SizeX", "SizeY"];
 
+/// The weapons rows (AHUD::execDrawWeaponsList) drawn while the HUD is scaled: the primitives'
+/// ranges, made smaller after the scaling if they would reach the health block on their left.
+#[derive(Default)]
+pub(crate) struct HudRows {
+    pub(crate) scaling: bool,
+    pub(crate) ranges: Vec<(usize, usize)>,
+}
+
+/// Part of the view's width, from its left edge, where what stands in the weapons row's way is
+/// taken as the health block.
+const WEAPON_ROW_WALL: f32 = 0.4;
+
+/// Bounds (x0, y0, x1, y1) of a primitive; None for a portal.
+fn hud_bounds(d: &crate::canvas::HudDraw) -> Option<[f32; 4]> {
+    use crate::canvas::HudDraw;
+    let of = |pts: &[[f32; 2]]| {
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for p in pts {
+            b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+        }
+        b
+    };
+    match d {
+        HudDraw::Tile { x1, y1, x2, y2, .. } => Some([x1.min(*x2), y1.min(*y2), x1.max(*x2), y1.max(*y2)]),
+        HudDraw::Triangle { p, .. } => Some(of(p)),
+        HudDraw::Line { from, to, .. } => Some(of(&[*from, *to])),
+        HudDraw::Portal { .. } => None,
+    }
+}
+
+/// The weapons row `row` (primitives already on the viewport) made smaller about its bottom right
+/// corner when it would cover, or come within `gap` pixels of, a primitive of `others` on the
+/// left half of its band and wholly left of `left` (the health block, at the bottom left
+/// corner): with every weapon, the row of a HUD above 100 % is wider than the room the screen
+/// leaves it. What is drawn on the right over the row (the names of the weapons being chosen)
+/// is not such a wall.
+pub(crate) fn fit_weapon_row(row: &mut [crate::canvas::HudDraw], others: &[crate::canvas::HudDraw], gap: f32, left: f32) -> f32 {
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for d in row.iter() {
+        if let Some(r) = hud_bounds(d) {
+            b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
+        }
+    }
+    if b[0] >= b[2] {
+        return 1.0;
+    }
+    // What the row covers on its left half (the health block, at the bottom left corner).
+    let middle = (b[0] + b[2]) / 2.0;
+    let wall = others.iter().filter_map(hud_bounds).filter(|r| r[3] > b[1] && r[1] < b[3] && r[2] > b[0] && r[2] <= left && (r[0] + r[2]) / 2.0 < middle).map(|r| r[2]).fold(f32::MIN, f32::max);
+    if wall == f32::MIN || wall + gap <= b[0] {
+        return 1.0;
+    }
+    let k = ((b[2] - wall - gap) / (b[2] - b[0])).clamp(0.25, 1.0);
+    let (ax, ay) = (b[2], b[3]);
+    for d in row.iter_mut() {
+        crate::gui::place_scaled_in(d, [k, k], [ax * (1.0 - k), ay * (1.0 - k)], false);
+    }
+    k
+}
+
 impl Vm {
     pub(crate) fn menu_tile_style(&self, inner: &str, style: u8, xl: f32, yl: f32, ul: f32) -> u8 {
         // Improved build: the size a menu character's tile is shown at (menu_figures.rs).
@@ -29,6 +89,22 @@ impl Vm {
         } else {
             style
         }
+    }
+
+    /// A whole texture drawn mirrored (U from its width down to 0: the left arrow of the menus'
+    /// lines is the right arrow's picture turned over, XIIIComboControl.Paint) starts exactly on
+    /// the texture's far edge, where the filtered read wraps round to the first column: a thin
+    /// dark line beside the arrow once the menus are drawn larger than the texture. With
+    /// Enhanced or Custom graphics the two edges are read half a texel inside; Original keeps the
+    /// original's coordinates.
+    pub(crate) fn mirrored_tile_edges(&mut self, material: &str, u: f32, u2: f32) -> (f32, f32) {
+        if u2 != 0.0 || u <= 0.0 || !self.engine.client.session_graphics.enhanced() {
+            return (u, u2);
+        }
+        if self.material_u_size(material) as f32 != u {
+            return (u, u2);
+        }
+        (u - 0.5, 0.5)
     }
 
     pub(crate) fn begin_message_bands(&self) -> usize {
@@ -251,7 +327,12 @@ impl Vm {
         if self.improved.character_screen.on && !self.level.is_some_and(|l| self.propr(l, "LevelAction").as_int() == 1) {
             return None;
         }
-        let mut screen = crate::gui::HudScreen::of_viewport(self.viewport.0, self.viewport.1, self.ui_scale())?;
+        // The Enhancements page's HUD size: Original keeps the real pixels of the PC game.
+        let size = self.engine.client.session_graphics.enhancements().hud_size;
+        if size == 0 {
+            return None;
+        }
+        let mut screen = crate::gui::HudScreen::of_viewport(self.viewport.0, self.viewport.1, self.ui_scale() * size as f32 / 100.0)?;
         screen.bicubic = crate::gui::enlarged_text_bicubic(self.engine.client.session_graphics);
         let (w, h) = screen.virtual_size;
         let saved: Vec<Value> = HUD_SCALE_FIELDS.iter().map(|n| self.prop(c, n)).collect();
@@ -260,7 +341,17 @@ impl Vm {
         self.set_prop(c, "SizeX", Value::Int(w));
         self.set_prop(c, "SizeY", Value::Int(h));
         let viewport = std::mem::replace(&mut self.viewport, (w, h));
+        self.improved.hud_rows = HudRows { scaling: true, ..HudRows::default() };
         Some(HudScale { screen, saved, viewport, start: self.hud.len() })
+    }
+
+    /// The native weapons row drew the HUD's primitives from `start` (natives.rs): noted while
+    /// the HUD is scaled, for hud_scale_end.
+    pub(crate) fn note_weapon_row(&mut self, start: usize) {
+        if self.improved.hud_rows.scaling {
+            let end = self.hud.len();
+            self.improved.hud_rows.ranges.push((start, end));
+        }
     }
 
     pub(crate) fn hud_scale_end(&mut self, c: ObjId, scaled: Option<HudScale>) {
@@ -272,6 +363,17 @@ impl Vm {
         let start = start.min(self.hud.len());
         for d in &mut self.hud[start..] {
             screen.place(d);
+        }
+        // The weapons rows kept clear of the health block.
+        let rows = std::mem::take(&mut self.improved.hud_rows).ranges;
+        let gap = 4.0 * screen.scale[0];
+        for (a, b) in rows {
+            let (a, b) = (a.max(start), b.min(self.hud.len()));
+            if a >= b {
+                continue;
+            }
+            let others: Vec<crate::canvas::HudDraw> = self.hud[start..a].iter().chain(self.hud[b..].iter()).cloned().collect();
+            fit_weapon_row(&mut self.hud[a..b], &others, gap, self.viewport.0 as f32 * WEAPON_ROW_WALL);
         }
         // Lockstep co-op: the icons over a world point move by viewport pixels.
         for a in self.hud_anchors.iter_mut().filter(|a| a.start >= start) {
@@ -383,5 +485,40 @@ mod separator_tests {
 /// The loading animation in the Xbox version's 640 x 480 frame (loading_anim::xbox_frame): with
 /// Graphics Enhanced.
 pub(crate) fn loading_xbox_frame() -> bool {
-    crate::video_settings::graphics_enhanced()
+    // The Enhancements page's Loading screen: Console.
+    crate::enhancements::current().loading_console
+}
+
+#[cfg(test)]
+mod weapon_row_tests {
+    use super::*;
+    use crate::canvas::HudDraw;
+
+    fn tile(x1: f32, y1: f32, x2: f32, y2: f32) -> HudDraw {
+        HudDraw::Tile { x1, y1, x2, y2, uv: [0.0; 4], material: "".into(), color: [255; 4], point: false, enlarged: false, glyph: false }
+    }
+
+    /// A row reaching the health block is made smaller about its bottom right corner until it
+    /// clears it; one with room, or a block above it, is left as it is (negative controls).
+    #[test]
+    fn row_clears_the_health_block() {
+        let health = [tile(140.0, 820.0, 400.0, 1000.0)];
+        let mut row = vec![tile(0.0, 940.0, 100.0, 1000.0), tile(1650.0, 940.0, 1750.0, 1000.0)];
+        let k = fit_weapon_row(&mut row, &health, 8.0, 700.0);
+        assert!(k < 1.0);
+        let HudDraw::Tile { x1, x2, y2, .. } = row[0] else { unreachable!() };
+        assert!((x1 - 408.0).abs() < 0.01, "{x1}");
+        assert!(x2 > x1);
+        let HudDraw::Tile { x2: r, y2: b, .. } = row[1] else { unreachable!() };
+        assert_eq!((r, b, y2), (1750.0, 1000.0, 1000.0), "bottom right corner kept");
+        let mut roomy = vec![tile(500.0, 940.0, 1750.0, 1000.0)];
+        assert_eq!(fit_weapon_row(&mut roomy, &health, 8.0, 700.0), 1.0);
+        let above = [tile(140.0, 600.0, 900.0, 700.0)];
+        let mut row = vec![tile(0.0, 940.0, 1750.0, 1000.0)];
+        assert_eq!(fit_weapon_row(&mut row, &above, 8.0, 700.0), 1.0);
+        // A weapon's name drawn over the right of a short row is no wall.
+        let name = [tile(1615.0, 930.0, 1630.0, 972.0)];
+        let mut short = vec![tile(1490.0, 940.0, 1780.0, 1000.0)];
+        assert_eq!(fit_weapon_row(&mut short, &name, 8.0, 700.0), 1.0);
+    }
 }

@@ -137,9 +137,21 @@ impl Vm {
             .map_or(crate::force_feedback::CLIENT_PLAYER, |i| i.min(3) as i32)
     }
 
-    /// Motor strengths per gamepad from the strengths per force-feedback client: each
-    /// player's go to the gamepad that player holds (none for a player on the keyboard).
+    /// Motor strengths per gamepad from the strengths per force-feedback client: each player's
+    /// go to the gamepad that player holds (none for a player on the keyboard). Lockstep
+    /// co-op: one player per machine, every viewport but this machine's player's is another
+    /// machine's; this machine's gamepad (the first viewport's, AttribPadToViewport outside
+    /// split screen) gets this machine's player's strengths only, as that player's gamepad
+    /// does in split screen.
     pub fn coop_vibrations_by_pad(&self, forces: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
+        if let Some(rank) = self.lockstep.as_ref().and_then(|l| l.local_rank).filter(|_| true) {
+            let mut out = [[0.0; 2]; 4];
+            let first = self.engine.client.viewports.first().copied();
+            if let Some(pad) = first.and_then(|s| self.engine.client.viewport_pads.get(usize::from(s)).copied().flatten()).filter(|&p| p < 4) {
+                out[pad] = forces[rank.min(3)];
+            }
+            return out;
+        }
         if !self.local_split() {
             return forces;
         }
@@ -374,3 +386,4 @@ impl Vm {
     }
 
 }
+

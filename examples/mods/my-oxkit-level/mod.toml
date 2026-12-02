@@ -1,0 +1,6 @@
+[mod]
+name = "My OXKit level"
+version = "1.0.0"
+author = "Your name"
+description = "A level made in XIIIEd with OXKit, with its own sounds (sounds folder)."
+openxiii = "0.1.0"

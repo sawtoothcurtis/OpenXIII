@@ -16,14 +16,13 @@ pub(crate) fn offer_pause_video(vm: &mut Vm, page: ObjId, multiplayer: bool) {
 /// Menu cursor step of one mouse movement (UGUIController key event, IK_MouseX / IK_MouseY).
 /// The original floors it with FISTP(delta - 0.5), which rounds ties to even: +1 becomes 0 and
 /// -1 becomes -2, so with a mouse that reports many one-count moves (high polling rate, Wine)
-/// the cursor barely goes right or up and runs left and down. Enhanced graphics take the
-/// movement as it is (a whole count); Original keeps the original's step.
-pub(crate) fn menu_mouse_step(vm: &Vm, delta: f32) -> f32 {
-    if vm.engine.client.session_graphics.enhanced() {
-        crate::gui::fistp_dword(delta)
-    } else {
-        crate::gui::fistp_dword(delta - 0.5)
+/// the cursor barely goes right or up and runs left and down. The improved build takes the
+/// movement as it is (a whole count), whatever Graphics.
+pub(crate) fn menu_mouse_step(_vm: &Vm, delta: f32) -> f32 {
+    if crate::gui::original_menu_input() {
+        return crate::gui::fistp_dword(delta - 0.5);
     }
+    crate::gui::fistp_dword(delta)
 }
 
 pub(crate) fn character_screen_open(vm: &Vm) -> bool {
@@ -37,6 +36,35 @@ pub(crate) fn begin_wide_menu(vm: &mut Vm, frame: &MenuFrame, canvas_width: f32,
 
 pub(crate) fn end_wide_menu(vm: &mut Vm, start: usize) {
     vm.wide_menu_end(start);
+}
+
+/// Each frame of the menus, with the window's real size still in place: the Video page waiting to
+/// be made again (video_menu.rs; made inside the menus' scaled frame it would read the scaled
+/// size as the window's resolution).
+pub(crate) fn before_menu_frame(vm: &mut Vm, ctrl: ObjId) {
+    vm.video_page_reopen_step();
+    vm.video_pages_reopen_set_aside();
+    let page = vm.gof_pub(ctrl, "ActivePage");
+    // Each player's menus (split screen) noted apart: the page in front of each changes alone.
+    let changed = JOURNAL_PAGE.with(|j| {
+        let mut j = j.borrow_mut();
+        match j.iter_mut().find(|(c, _)| *c == ctrl) {
+            Some((_, p)) => std::mem::replace(p, page) != page,
+            None => {
+                j.push((ctrl, page));
+                true
+            }
+        }
+    });
+    if changed {
+        let name = match page {
+            Some(p) if vm.improved.enhancements_page.page == Some(p) => "Enhancements".to_string(),
+            Some(p) => vm.path_name(p),
+            None => "none".to_string(),
+        };
+        let (w, h) = vm.window_size_x_y();
+        crate::video_settings::journal(&format!("menu page in front: {name}, window {w}x{h}"));
+    }
 }
 
 pub(crate) fn prepare_menu_figures(vm: &mut Vm) {
@@ -122,6 +150,11 @@ fn escape_cancels_box(vm: &Vm, ctrl: ObjId) -> bool {
         _ => Vec::new(),
     };
     cancel.is_some() && buttons == [cancel]
+}
+
+thread_local! {
+    /// The menu page last logged as in front.
+    static JOURNAL_PAGE: std::cell::RefCell<Vec<(ObjId, Option<ObjId>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// On a scaled menu the raw mouse delta may land on a different control than the Windows cursor.

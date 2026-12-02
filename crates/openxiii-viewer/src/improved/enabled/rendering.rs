@@ -160,12 +160,10 @@ impl Renderer {
 
 }
 
-fn configured_shadow_target_size(world_h: u32, max_texture: u32, quality: u32) -> u32 {
-    if openxiii_vm::video_settings::graphics_enhanced_local() {
-        shadow_target_size(world_h, max_texture, quality)
-    } else {
-        SHADOW_TARGET_SIZE
-    }
+/// The Enhancements page's Shadow quality (Original: the original's 256, whatever the renderer
+/// was given).
+fn configured_shadow_target_size(world_h: u32, max_texture: u32, _quality: u32) -> u32 {
+    shadow_target_size(world_h, max_texture, openxiii_vm::enhancements::local().shadow_quality)
 }
 
 struct RenderTargetSizes {
@@ -197,12 +195,12 @@ impl RenderTargetSizes {
 
 /// Brightness, contrast and gamma in a window too (gamma.rs): Graphics Enhanced only; Graphics
 /// Original keeps the original's ramp, full screen only.
-pub(crate) fn gamma_in_window(graphics: openxiii_vm::video_settings::SessionGraphics) -> bool {
-    graphics.enhanced()
+pub(crate) fn gamma_in_window(_graphics: openxiii_vm::video_settings::SessionGraphics) -> bool {
+    true
 }
 
 /// Water drops on the screen while the weather is on (the Xbox version's Apply2DEffect,
-/// screen_drops.rs): with Enhanced graphics only.
+/// screen_drops.rs): the Enhancements page's Rain drops.
 fn screen_drops_allowed(graphics: openxiii_vm::video_settings::SessionGraphics) -> bool {
-    graphics.enhanced()
+    graphics.enhancements().rain_drops
 }

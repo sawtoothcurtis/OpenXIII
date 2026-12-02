@@ -396,7 +396,13 @@ impl Meeting {
                 self.last_send = f64::NEG_INFINITY;
             }
             KIND_REFUSE if self.role == Role::Guest && self.start.is_none() => {
-                self.refused = Some(r.bytes().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default());
+                let why = r.bytes().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                // A refusal is final (another build, other files or mods, another start): the
+                // guest is told at once instead of after its whole wait.
+                {
+                    return Some(format!("refused by the host: {why}"));
+                }
+                self.refused = Some(why);
             }
             KIND_BLOB if self.start.is_some() => {
                 let (Some(total), Some(count), Some(index), Some(sum)) = (r.u32(), r.u32(), r.u32(), r.u64()) else { return None };
@@ -568,10 +574,12 @@ mod tests {
         let other = Agreement { checksum: 7, start: String::new(), map_sum: 0, build: "2222bbbb+dirty|improved|release|x86_64-pc-windows-msvc|release".into() };
         let guest = Meeting::join(format!("127.0.0.1:{port}").parse().unwrap(), other, (800, 600), Vec::new(), Duration::from_secs(3)).unwrap();
         let h = std::thread::spawn(move || host.wait());
+        let t = Instant::now();
         let g = guest.wait();
+        assert!(t.elapsed() < Duration::from_millis(1500), "refusal told after {:?}", t.elapsed());
         let _ = h.join();
         let why = g.err().expect("refused");
-        assert!(why.contains("other game version"), "{why}");
+        assert!(why.contains("refused by the host") && why.contains("other game version"), "{why}");
         assert!(why.contains("1111aaaa") && why.contains("2222bbbb+dirty"), "{why}");
     }
 

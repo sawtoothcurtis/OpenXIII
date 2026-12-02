@@ -1,4 +1,5 @@
--- The Xbox version's loading recaps: comic bubbles on a black screen while the next level loads.
+-- The console versions' story recaps: comic bubbles on a black screen while the next level loads.
+-- Built into the improved build: the Enhancements page's Story recaps line (enhancements.rs).
 --
 -- The texts come from the game's language files: the [EndMsgMap] section of Engine.<language>
 -- has one entry per map being loaded, with lines from the level before it. "@" separates the

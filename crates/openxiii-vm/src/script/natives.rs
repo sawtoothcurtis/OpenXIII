@@ -1160,7 +1160,7 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
                         // Mods build only: a mod's own 3D model or texture ("Mod.<Name>", in no
                         // package) is found like the game's (a weapon attachment's StaticMeshName).
                         #[cfg(feature = "mods")]
-                        let (has_package, found_obj) = if openxiii_assets::mod_meshes::get(&path).is_some() || openxiii_assets::mod_skeletal::get(&path).is_some() || openxiii_assets::mod_textures::get(&path).is_some() {
+                        let (has_package, found_obj) = if openxiii_assets::mod_meshes::get(&path).is_some() || openxiii_assets::mod_skeletal::get(&path).is_some() || openxiii_assets::mod_textures::get(&path).is_some() || vm.mod_own_sound_object(&path) {
                             (true, true)
                         } else {
                             (has_package, found_obj)
@@ -1410,7 +1410,9 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
         }
         "DrawWeaponsList" => {
             if let Some(canvas) = args[0].as_object() {
+                let start = vm.hud.len();
                 vm.hud_draw_weapons_list(this, canvas);
+                vm.note_weapon_row(start);
             }
             Value::Void
         }
@@ -2062,6 +2064,7 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
                 if let Some(f) = vm.find_function(this, "PreClientTravel", false) {
                     vm.call(f, this, vec![])?;
                 }
+                vm.lockstep_note_travel_player(this);
                 if remote {
                     // Deliberate difference (net_send_static_to_client): the RPC goes to the client instead of the original's GError
                     // "Cast of TcpipConnection … to Viewport failed", which crashed here.

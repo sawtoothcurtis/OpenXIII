@@ -71,6 +71,10 @@ impl super::App {
         if vk == 0x1B && pressed && self.lockstep_meet_cancel() {
             return;
         }
+        // A session step waiting for the other machine: the Wait / Quit choice (lockstep_play.rs).
+        if self.lockstep_gone_key(vk, pressed) {
+            return;
+        }
         let Some(g) = &mut self.game else { return };
         let vks: &[u8] = match vk {
             0xA0 | 0xA1 => &[vk, 0x10],

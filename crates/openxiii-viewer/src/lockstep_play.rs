@@ -47,6 +47,9 @@ pub struct Runner {
     pub timeout: Duration,
     /// The step is waiting for the other machine (seconds), for the waiting sign.
     pub waiting: f64,
+    /// Seconds of waiting this machine's player chose to add to the timeout (Wait, on the choice
+    /// Escape opens during a wait: lockstep_gone_key).
+    pub patience: f64,
     /// Step whose own commands were already taken and sent (window, `poll`).
     prepared: Option<u64>,
     wait_from: std::time::Instant,
@@ -120,7 +123,7 @@ impl LookAhead {
 
 impl Runner {
     pub fn new(source: Source, sizes: Vec<(i32, i32)>) -> Runner {
-        Runner { session: None, source, sizes, step: 0, open: false, reported: false, full_reported: false, timeout: Duration::from_secs(20), waiting: 0.0, prepared: None, wait_from: std::time::Instant::now(), hashed: None, lost: false, profiles: Vec::new(), look: LookAhead::default() }
+        Runner { session: None, source, sizes, step: 0, open: false, reported: false, full_reported: false, timeout: Duration::from_secs(20), waiting: 0.0, patience: 0.0, prepared: None, wait_from: std::time::Instant::now(), hashed: None, lost: false, profiles: Vec::new(), look: LookAhead::default() }
     }
 
     /// This machine's player (0: player 1).
@@ -205,7 +208,7 @@ impl Runner {
             // still on its video or its loading picture keeps sending its keep-alive).
             // While the other machine says it is in the background (Android's home screen), it
             // is waited for longer.
-            let timeout = s.timeout_now(self.timeout).as_secs_f64();
+            let timeout = s.timeout_now(self.timeout).as_secs_f64() + self.patience;
             if s.peer_left || self.waiting > timeout && s.silent_for() > timeout {
                 return None;
             }
@@ -217,11 +220,13 @@ impl Runner {
             let waited = self.wait_from.elapsed().as_secs_f64();
             if waited > 1.0 / f64::from(openxiii_vm::lockstep::STEP_HZ) {
                 s.stats.stalls += 1;
+                s.note_wait();
                 s.stats.stall_time += waited;
                 s.stats.longest_stall = s.stats.longest_stall.max(waited);
             }
         }
         self.waiting = 0.0;
+        self.patience = 0.0;
         vm.lockstep_begin_step(step, cmds);
         self.open = true;
         Some(true)
@@ -340,6 +345,7 @@ pub fn profile_entries(vm: &mut Vm, pads: &openxiii_vm::gamepad_config::GamepadC
         ("profile/User.ini".into(), user.into_bytes()),
         ("profile/Gamepad.ini".into(), own.to_text().into_bytes()),
         ("profile/Graphics".into(), graphics.as_bytes().to_vec()),
+        ("profile/Enhancements".into(), local_enhancements_profile_value().into_bytes()),
         ("profile/System.ini".into(), system.into_bytes()),
         // Its name in the co-op chat (the Co-op page's, else the multiplayer one).
         ("profile/CoopName".into(), name.into_bytes()),
@@ -351,6 +357,7 @@ pub fn profile_of(entries: &[(String, Vec<u8>)]) -> Option<Profile> {
     let get = |n: &str| entries.iter().find(|e| e.0 == n).map(|e| String::from_utf8_lossy(&e.1).into_owned());
     let mut p = Profile::from_texts(&get("profile/User.ini")?, &get("profile/Gamepad.ini").unwrap_or_default());
     p.enhanced = get("profile/Graphics").map(|g| g.trim() == "1");
+    p.enhancements = get("profile/Enhancements").and_then(|t| openxiii_vm::enhancements::from_profile_text(&t)).map(|e| e.pack());
     p.name = get("profile/CoopName").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
     Some(p)
 }
@@ -468,6 +475,9 @@ pub fn report(r: &Runner) -> String {
 pub const PORT: u16 = 7777;
 /// How long a host waits for its guest, and a guest for its host (seconds).
 const MEET_WAIT: u64 = 600;
+/// Seconds a step must have waited for the other machine before Escape opens the Wait / Quit
+/// choice (shorter waits are the network's rhythm; Escape then opens the in-game menu as usual).
+const GONE_CHOICE_AFTER: f64 = 0.5;
 /// Real time a late machine may owe the session, in steps (beyond it, the session slows down).
 const CATCH_UP: u32 = 8;
 /// Clock sync: steps of advance over the other machine left alone (the estimate's own noise),
@@ -805,7 +815,9 @@ impl crate::App {
                 }
             }
             let preview = match (f.player, f.view) {
-                (Some(pc), Some((actor, location, rotation))) if (look != (0, 0) || moved || other_output || interp.is_some()) && kept.is_some() && f.scene.is_none() && !g.vm.only_post_render && !no_preview => {
+                // This player's own field of view (Enhancements page): the step's scene was seen
+                // with the game's angle, the picture is wider.
+                (Some(pc), Some((actor, location, rotation))) if (look != (0, 0) || moved || other_output || interp.is_some() || g.vm.player_world_widen(Some(pc)).is_some()) && kept.is_some() && f.scene.is_none() && !g.vm.only_post_render && !no_preview => {
                     let step = g.vm.view_output();
                     g.vm.preview_scene(slot, pc, actor, location, rotation, f.fov);
                     LOCKSTEP_STEP_SCENE.with(|l| *l.borrow_mut() = Some(step));
@@ -913,7 +925,7 @@ impl crate::App {
                 // Back to the menus by a player's in-game menu: played on both machines; the
                 // machine of the other player tells its player who left.
                 let local = self.lockstep.as_ref().and_then(|r| r.local_player());
-                let by = self.game.as_ref().and_then(|g| g.vm.lockstep.as_ref()).and_then(|l| l.last_menu_player);
+                let by = self.game.as_ref().and_then(|g| g.vm.lockstep_leaving_player());
                 self.lockstep_end("");
                 self.note_departing_player(by, local);
             }
@@ -1114,6 +1126,8 @@ impl crate::App {
             g.vm.set_local_play(lp);
             g.vm.set_coop_extra_enemies(extra);
         }
+        // This machine's own text language, for its menus during the session.
+        let local_text_language = self.game.as_ref().and_then(|g| g.vm.config.as_ref()).map(|c| c.language.clone());
         let _math = openxiii_math::Mode::Portable.enter();
         let mut runner = Runner::new(Source::Net(session), sizes);
         runner.session = Some(openxiii_vm::lockstep::SessionContext {
@@ -1122,6 +1136,7 @@ impl crate::App {
             language,
             ini,
             host: !guest,
+            local_text_language,
             ..Default::default()
         });
         runner.profiles = vec![profile_of(host_entries), profile_of(guest_entries)];
@@ -1203,6 +1218,63 @@ impl crate::App {
         }
         if pressed {
             self.lockstep_intro_skip();
+        }
+        true
+    }
+
+    /// A key (Windows virtual-key code: the keyboard's, or the gamepad's as pad_keys.rs makes
+    /// them) while a session step waits for the other machine. Escape opens a choice over the
+    /// waiting sign: Wait (the wait starts again, its whole timeout ahead) or Quit (the session
+    /// ends here, the other machine is told, this machine goes back to the Co-op page, as when
+    /// its player leaves from the in-game menu). Up / Down choose, Enter confirms, Escape again
+    /// is Wait. True when the key was taken (it goes no further: no in-game menu after the wait).
+    pub(crate) fn lockstep_gone_key(&mut self, vk: u8, pressed: bool) -> bool {
+        const VK_ESCAPE: u8 = 0x1B;
+        const VK_RETURN: u8 = 0x0D;
+        const VK_UP: u8 = 0x26;
+        const VK_DOWN: u8 = 0x28;
+        let waiting = self.lockstep.as_ref().is_some_and(|r| r.waiting > GONE_CHOICE_AFTER);
+        if !waiting {
+            self.lockstep_gone_choice = None;
+            return false;
+        }
+        let Some(choice) = self.lockstep_gone_choice else {
+            if vk == VK_ESCAPE {
+                if pressed {
+                    self.lockstep_gone_choice = Some(0);
+                    eprintln!("lockstep: the wait's choice is shown (Wait / Quit)");
+                }
+                return true;
+            }
+            return false;
+        };
+        if !pressed {
+            return matches!(vk, VK_ESCAPE | VK_RETURN | VK_UP | VK_DOWN);
+        }
+        match vk {
+            VK_UP | VK_DOWN => self.lockstep_gone_choice = Some(1 - choice),
+            VK_ESCAPE | VK_RETURN if vk == VK_ESCAPE || choice == 0 => {
+                self.lockstep_gone_choice = None;
+                if let Some(r) = self.lockstep.as_mut() {
+                    // A whole new timeout from now (both the wait and the other machine's silence
+                    // are measured from before).
+                    let silent = match &r.source {
+                        Source::Net(s) => s.silent_for(),
+                        _ => 0.0,
+                    };
+                    r.patience = r.waiting.max(silent);
+                }
+                eprintln!("lockstep: this player chose to wait for the other machine");
+            }
+            VK_RETURN => {
+                self.lockstep_gone_choice = None;
+                eprintln!("lockstep: this player chose to quit while waiting for the other machine");
+                let local = self.lockstep.as_ref().and_then(|r| r.local_player());
+                self.lockstep_end("");
+                self.lockstep_menus_back();
+                self.note_departing_player(local, local);
+            }
+            _ => return false,
         }
         true
     }
@@ -1311,12 +1383,18 @@ impl crate::App {
     /// The session is over (back to the menu, the other machine gone): this machine plays as
     /// before again.
     pub(crate) fn lockstep_end(&mut self, why: &str) {
+        self.lockstep_gone_choice = None;
         self.lockstep_reveal();
         if let Some(mut r) = self.lockstep.take() {
             r.finish();
             eprintln!("{}", report(&r));
         }
         if let Some(g) = &mut self.game {
+            // This machine's own settings as the session leaves them, kept after it (main.rs,
+            // finish_travel); read before the session's side of the VM goes.
+            if g.vm.lockstep_on() {
+                self.lockstep_kept_settings = g.vm.lockstep_own_settings();
+            }
             g.vm.lockstep_stop();
         }
         let _math = openxiii_math::Mode::default().enter();
@@ -1497,6 +1575,10 @@ impl crate::App {
             return;
         }
         let waiting = self.lockstep.as_ref().map_or(0.0, |r| r.waiting);
+        // The other machine is back: the Wait / Quit choice goes away by itself.
+        if waiting <= GONE_CHOICE_AFTER {
+            self.lockstep_gone_choice = None;
+        }
         if waiting > 0.25 {
             self.lockstep_title("waiting for the other player...");
         } else if self.lockstep_note.starts_with("waiting") {

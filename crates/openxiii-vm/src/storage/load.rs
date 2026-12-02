@@ -48,6 +48,10 @@ impl Vm {
             }
         }
         files.sort();
+        // Mods build only: the script packages a mod brings in its maps folder (compiled by the
+        // original UCC), after the game's own; a name the game already has is not taken.
+        #[cfg(feature = "mods")]
+        files.extend(openxiii_package::library::extra_script_packages());
         for path in files {
             let data = std::fs::read(&path)?;
             let Ok(package) = Package::parse(&data) else {

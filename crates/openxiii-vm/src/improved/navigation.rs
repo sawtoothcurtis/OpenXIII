@@ -50,9 +50,6 @@ pub(crate) fn menu_sound(vm: &mut Vm, native: &str, sound: String) -> Option<Str
 /// swept down onto the floor instead; with no floor within reach it stays where it was placed.
 pub(crate) fn checkpoint_cine_to_floor(vm: &mut Vm, a: ObjId) {
     use crate::NativeField as Field;
-    if !vm.engine.client.session_graphics.enhanced() {
-        return;
-    }
     // The native itself is on top of the script stack, its caller just below.
     let Some(&caller) = vm.stack.len().checked_sub(2).and_then(|i| vm.stack.get(i)) else { return };
     let func = &vm.functions[caller];

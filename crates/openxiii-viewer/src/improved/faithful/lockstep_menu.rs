@@ -24,5 +24,9 @@ fn local_graphics_profile_value() -> &'static str {
     "0"
 }
 
+fn local_enhancements_profile_value() -> String {
+    openxiii_vm::enhancements::profile_text(&openxiii_vm::enhancements::Enhancements::ORIGINAL)
+}
+
 /// The faithful build's host is not listed on the Join page (it has none).
 fn list_coop_host(_meeting: &mut Meeting, _vm: &mut Vm, _map: &str) {}

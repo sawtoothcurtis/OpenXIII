@@ -166,6 +166,10 @@ pub struct DisplayList {
     pub canvas_source_draws: Vec<SceneLightDraw>,
     /// effects_angle fix: visibility box and leaves of the movable Emitters and sprites.
     pub(crate) effects: crate::types::HashMap<ObjId, ((V, V), Vec<i32>)>,
+    /// Actors that entered or left the list since the level was loaded (drawing only, never
+    /// game state): the improved build keeps the loading picture while a level's start-up
+    /// still shows or hides actors.
+    pub changes: u64,
 }
 
 /// FConvexVolume (0x204 bytes, at most 0x20 planes).
@@ -604,7 +608,9 @@ impl Vm {
     /// Actor stored with the fixed ones: bStatic, !bMovable or bForceInUniverse.
     fn static_display(&self, a: ObjId) -> bool {
         // effects_angle fix: Emitters and sprites stored with the movable ones (box rebuilt every frame).
-        if crate::effects_angle::active_value(self.engine.client.session_graphics) && self.effect_angle(a) {
+        // Not the bForceInUniverse ones: the game draws them wherever the camera is, and a box
+        // test would hide them (a torch's fire, light sprites).
+        if crate::effects_angle::active_value(self.engine.client.session_graphics) && self.effect_angle(a) && !self.pb(a, "bForceInUniverse") {
             return false;
         }
         self.native_prop(a, Field::Static).as_bool() || !self.pb(a, "bMovable") || self.pb(a, "bForceInUniverse")
@@ -838,6 +844,12 @@ impl Vm {
     /// fixed actors, then the movable ones; leaf lists of the fixed ones.
     pub fn refresh_displayable(&mut self) {
         let actors: Vec<ObjId> = self.actors.iter().copied().filter(|&a| self.alive(a) && self.displayable(a)).collect();
+        self.refresh_displayable_with(actors);
+    }
+
+    /// The lists made again from `actors` (displayable, in the level's order), as
+    /// `refresh_displayable` makes them.
+    pub(crate) fn refresh_displayable_with(&mut self, actors: Vec<ObjId>) {
         // Fixed or movable, read once: the slots are counted from it (an actor read again
         // after the Init of the ones before it could change side and overflow the list).
         let fixed: Vec<bool> = actors.iter().map(|&a| self.static_display(a)).collect();
@@ -871,6 +883,7 @@ impl Vm {
             if let Some(i) = (0..self.display.num_static).find(|&i| self.display.entries[i].actor.is_none()) {
                 self.dyn_init(i, a);
                 self.link_static(i, a);
+                self.display.changes += 1;
                 return;
             }
         }
@@ -880,6 +893,7 @@ impl Vm {
             self.display.entries.len() - 1
         });
         self.dyn_init(i, a);
+        self.display.changes += 1;
     }
 
     /// ULevel::RemoveDynDisp: the slot is freed; a fixed actor leaves the lists of the
@@ -887,6 +901,7 @@ impl Vm {
     pub(crate) fn remove_dyn_disp(&mut self, a: ObjId, at: Option<usize>) {
         let Some(i) = at.or_else(|| self.display.entries.iter().position(|e| e.actor == Some(a))) else { return };
         self.display.entries[i].actor = None;
+        self.display.changes += 1;
         if i < self.display.num_static {
             let leaves = self.actor_leaves(a);
             if leaves.is_empty() {
@@ -901,6 +916,14 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// A player's pawn still falling (Physics PHYS_Falling), such as a co-op player placed just
+    /// above the floor at a level's start: the improved build keeps the loading picture until it lands.
+    pub fn a_player_falls(&self) -> bool {
+        self.actors.iter().any(|&a| {
+            self.alive(a) && self.is_a(a, "PlayerController") && self.native_object(a, crate::NativeField::Pawn).is_some_and(|p| self.propr(p, "Physics").as_byte() == crate::physics::PHYS_FALLING)
+        })
     }
 
     /// ULevel::RefreshDynDisp, called by SpawnActor and AActor::RefreshDisplaying.
@@ -1022,7 +1045,19 @@ impl Vm {
     pub fn camera_scene_view(&self, viewer: Option<ObjId>, view_actor: Option<ObjId>, origin: V, rotation: [i32; 3], fov: f32, size: (u32, u32)) -> SceneNode {
         let half = fov * 0.5 * 0.017_452_925;
         let half = crate::display_format::widen_half(half, self.view_widen_window(), self.engine.client.session_graphics);
+        let half = crate::display_format::widen_half_by(half, self.player_world_widen(viewer));
         self.scene_node(viewer, view_actor, origin, rotation, fov, half, size)
+    }
+
+    /// The Enhancements page's field of view for player controller `pc`'s view
+    /// (display_format::world_widen, from its own FovAngle and DefaultFOV, so that a split-screen
+    /// view's angle is widened alike): the factor on the world's horizontal tangent, None when
+    /// nothing changes.
+    pub fn player_world_widen(&self, pc: Option<ObjId>) -> Option<f32> {
+        let pc = pc.filter(|&p| self.objects.get(p).is_some_and(|o| o.is_some()) && self.is_a(p, "PlayerController"))?;
+        let fov = self.propr(pc, "FovAngle").as_float();
+        let default_fov = self.propr(pc, "DefaultFOV").as_float();
+        crate::display_format::world_widen(fov, default_fov, self.engine.client.session_graphics)
     }
 
     /// Window whose Hor+ factor widens the players' views (`camera_scene_view`): `display_window`,
@@ -1330,6 +1365,15 @@ impl Vm {
     /// For a viewpoint.
     fn render_level(&mut self, node: &SceneNode, depth: u32) {
         let state_only = self.view_state_only;
+        // Enhanced graphics: volume at this view's camera for a viewed pawn, before fog_end and
+        // the frame's fog read it (Vm::pawn_view_volume).
+        if !node.child && crate::improved::visual_effects::water_surface(self.engine.client.session_graphics) {
+            let target = node.viewer.and_then(|pc| self.po(pc, "ViewTarget")).filter(|&t| self.objects.get(t).is_some_and(|o| o.is_some()) && self.is_a(t, "Pawn"));
+            if let Some(pawn) = target {
+                let volume = self.camera_physics_volume(pawn, node.origin);
+                self.camera_volumes.insert(pawn, (volume, self.level_time));
+            }
+        }
         // Made in a view never drawn too: the lights' first update of the frame draws the game's
         // random numbers (flickering lights, lighting::init_light), on every machine in the same order.
         let (mut light_snapshot, light_chain, _) = self.prepare_scene_lights(node);
@@ -1469,8 +1513,11 @@ impl Vm {
                 self.display.entries[i].stamp = stamp;
             }
         }
+        if !node.child && crate::improved::visual_effects::water_surface(self.engine.client.session_graphics) {
+            self.sheets_first(node, &mut lists.translucent);
+        }
         // Drawing: opaque, translucent, actors outside the vignette, deferred.
-        let order = lists.opaque.into_iter().chain(lists.translucent.iter().filter_map(|t| match *t {
+        let order =lists.opaque.into_iter().chain(lists.translucent.iter().filter_map(|t| match *t {
             TItem::Actor(i, _) => Some(i),
             TItem::Node(_) => None,
         }));
@@ -1510,6 +1557,44 @@ impl Vm {
     /// `leaf_value`: call (actors of a leaf), which recomputes the distance of the
     /// actors already in the list as (Z² + Y²) + X²; 's loop
     /// recomputes them like its own, (X² + Y²) + Z², equal to the kept one.
+    /// Enhanced graphics: translucent actors on the far side of a flat translucent sheet (the sea
+    /// of Plage01, a static mesh whose pivot is far away) are drawn before it. The original sorts
+    /// actors by their pivot's distance, so the sea, sorted as the farthest, was drawn first and
+    /// the lamps, car park or foam beyond the surface came out over it in plain fog colour seen
+    /// from under the water. Only actors wholly on the other side move; those crossing the
+    /// surface keep the original's place.
+    fn sheets_first(&self, node: &SceneNode, list: &mut Vec<TItem>) {
+        // Sheet: at least 4096 units wide, thinner than 1/64 of its width.
+        let sheets: Vec<(usize, f32)> = list
+            .iter()
+            .filter_map(|t| match *t {
+                TItem::Actor(i, _) => {
+                    let (lo, hi) = self.display.entries[i].bbox;
+                    let width = (hi[0] - lo[0]).min(hi[1] - lo[1]);
+                    (width >= 4096.0 && (hi[2] - lo[2]) * 64.0 < width).then_some((i, (lo[2] + hi[2]) * 0.5))
+                }
+                TItem::Node(_) => None,
+            })
+            .collect();
+        for (sheet, z) in sheets {
+            let below = node.origin[2] < z;
+            let Some(at) = list.iter().position(|t| matches!(*t, TItem::Actor(i, _) if i == sheet)) else { continue };
+            let beyond = |i: usize| {
+                let (lo, hi) = self.display.entries[i].bbox;
+                if below { lo[2] > z } else { hi[2] < z }
+            };
+            let (moved, kept): (Vec<TItem>, Vec<TItem>) = list.drain(at + 1..).partition(|t| matches!(*t, TItem::Actor(i, _) if beyond(i)));
+            if moved.is_empty() {
+                list.extend(kept);
+                continue;
+            }
+            let sheet_item = list.pop().expect("the sheet is the last kept item");
+            list.extend(moved);
+            list.push(sheet_item);
+            list.extend(kept);
+        }
+    }
+
     fn push_list(&mut self, node: &SceneNode, i: usize, a: ObjId, lists: &mut Lists, leaf_value: bool) {
         if !self.display.entries[i].translucent {
             lists.opaque.insert(0, i);

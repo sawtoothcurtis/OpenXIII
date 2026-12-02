@@ -16,6 +16,7 @@ fn player_arms_mesh(vm: &Vm, actor: ObjId) -> Option<&str> {
     vm.arms_mesh_override(actor)
 }
 
+/// The Enhancements page's Shadow distance (further shadows, more than 8 at once).
 fn enhanced_shadow_settings(vm: &Vm) -> bool {
-    vm.engine.client.session_graphics.enhanced()
+    vm.engine.client.session_graphics.enhancements().shadow_distance
 }

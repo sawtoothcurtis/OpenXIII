@@ -118,3 +118,96 @@ fn own_sounds_new_and_replacing() {
     assert!(vm.mod_messages.iter().any(|m| m.contains("Mod.Pistol plays instead of")), "{:?}", vm.mod_messages);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A mod's script package (OXKit, compiled by the original UCC) names an own sound through
+/// DynamicLoadObject("Mod.<Name>[#loop][#vol<percent>]", class'Sound'): the plain sound, or a
+/// copy of its resource looped and/or quieter, which PlaySound plays.
+#[test]
+fn own_sound_variants_for_script_packages() {
+    let Some(game) = game() else {
+        eprintln!("OXIII_GAME not set: nothing to check");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxiii-own-variants-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    write_wav(&dir.join("beep.wav"), 22050, 4410, 300);
+    let own = vec![OwnSound { name: "Beep".into(), file: dir.join("beep.wav"), replace: None, source: source() }];
+    let (mut vm, _, pawn, _) = plage01(&game, own);
+    let wav = |vm: &Vm, id| match vm.audio.as_ref().unwrap().engine.registry.get(&id) {
+        Some(openxiii_hx::engine::ResData::Wav(w)) => Some((**w).clone()),
+        _ => None,
+    };
+    let plain = vm.audio_sound_ref("Mod.Beep").unwrap();
+    let plain_res = wav(&vm, plain.cuuid).unwrap();
+    // The plain name, and names that are not such sounds.
+    assert!(vm.mod_own_sound_object("Mod.Beep"));
+    assert!(vm.mod_own_sound_object("mod.beep#vol100"));
+    assert!(!vm.mod_own_sound_object("Mod.Nothing"));
+    assert!(!vm.mod_own_sound_object("Mod.Beep#fast"));
+    assert!(!vm.mod_own_sound_object("XIIIsound.Beep"));
+    assert!(vm.mods.own_variants.is_empty());
+    // Looped and quieter: a resource of its own, same wave.
+    assert!(vm.mod_own_sound_object("Mod.Beep#loop#vol50"));
+    assert!(vm.mod_own_sound_object("Mod.Beep#loop#vol50"));
+    assert_eq!(vm.mods.own_variants.len(), 1);
+    let v = vm.audio_sound_ref("Mod.Beep#loop#vol50").expect("variant");
+    assert_ne!(v.cuuid, plain.cuuid);
+    let res = wav(&vm, v.cuuid).expect("variant registered");
+    assert_eq!(res.wave, plain_res.wave);
+    assert_eq!(res.flags, plain_res.flags | 1);
+    assert!((res.volume - (plain_res.volume - 6.0206)).abs() < 0.01, "{} / {}", res.volume, plain_res.volume);
+    // Only quieter: not looped.
+    assert!(vm.mod_own_sound_object("Mod.Beep#vol25"));
+    let quiet = vm.audio_sound_ref("Mod.Beep#vol25").unwrap().cuuid;
+    let q = wav(&vm, quiet).unwrap();
+    assert_eq!(q.flags & 1, plain_res.flags & 1);
+    // The variant plays its wave.
+    let mut args = [Value::Asset("Mod.Beep#loop#vol50".into())];
+    crate::natives::call(&mut vm, "PlaySound", pawn, &mut args, &[true]).unwrap();
+    vm.audio_tick(0.05);
+    assert!(playing_waves(&vm).contains(&plain_res.wave), "{:?}", playing_waves(&vm));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The package's Sounds resolve to the bank's new resources, with their loop, placement and
+/// volume; PlaySound plays their waves, the looped one still after its length, the other one no
+/// more.
+#[test]
+fn sound_bank_made_for_xiiied_maps() {
+    let Some(game) = None::<std::ffi::OsString>.map(PathBuf::from) else {
+        eprintln!("no XIII folder with a XIIISoundBank test bank: nothing to check");
+        return;
+    };
+    let (mut vm, pc, pawn, _) = plage01(&game, Vec::new());
+    let wav = |vm: &Vm, id| match vm.audio.as_ref().unwrap().engine.registry.get(&id) {
+        Some(openxiii_hx::engine::ResData::Wav(w)) => Some((**w).clone()),
+        _ => None,
+    };
+    let mut waves = Vec::new();
+    for (name, looped, positioned, volume) in [("alarm", true, true, 80.0f32), ("radio", false, false, 50.0), ("beep", false, true, 100.0)] {
+        let s = vm.audio_sound_ref(&format!("OXBankTestSounds.{name}")).unwrap_or_else(|| panic!("{name} not resolved"));
+        assert_eq!(s.cuuid.0 >> 24, 0xD0, "{name}: {}", s.cuuid);
+        let r = wav(&vm, s.cuuid).unwrap_or_else(|| panic!("{name}: no resource in the level bank"));
+        assert_eq!((r.name.as_str(), r.flags & 1 != 0, r.flags & 8 != 0), (name, looped, positioned));
+        assert!(((0.15 * r.volume).exp() - volume / 100.0).abs() < 1e-4, "{name}: {} dB", r.volume);
+        waves.push(r.wave);
+    }
+    let playing = |vm: &Vm| -> Vec<openxiii_assets::hx::Cuuid> {
+        vm.audio.as_ref().map(|h| h.engine.voices.iter().flatten().filter(|v| v.playing).map(|v| v.wave).collect()).unwrap_or_default()
+    };
+    let mut a = [Value::Asset("OXBankTestSounds.alarm".into())];
+    crate::natives::call(&mut vm, "PlaySound", pawn, &mut a, &[true]).unwrap();
+    let mut b = [Value::Asset("OXBankTestSounds.radio".into())];
+    crate::natives::call(&mut vm, "PlaySound", pc, &mut b, &[true]).unwrap();
+    vm.audio_tick(0.05);
+    let now = playing(&vm);
+    assert!(now.contains(&waves[0]) && now.contains(&waves[1]), "{now:?} / {waves:?}");
+    for _ in 0..24 {
+        vm.audio_tick(0.05);
+    }
+    let later = playing(&vm);
+    assert!(later.contains(&waves[0]), "the looped sound stopped: {later:?}");
+    assert!(!later.contains(&waves[1]), "the 0.5 s sound still plays after 1.25 s: {later:?}");
+    // Negative check: a name the package does not hold is not resolved.
+    assert!(vm.audio_sound_ref("OXBankTestSounds.nothing").is_none());
+}

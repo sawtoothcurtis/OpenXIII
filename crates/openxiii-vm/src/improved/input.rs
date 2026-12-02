@@ -13,8 +13,9 @@ pub(crate) fn movement_keys(_: i32, _: i32) -> [bool; 4] {
     [false; 4]
 }
 
-fn mouse_navigation(graphics: crate::video_settings::SessionGraphics) -> bool {
-    !cfg!(target_os = "android") && graphics.enhanced()
+/// The menus follow the mouse: a comfort of the improved build, whatever Graphics (not on Android).
+fn mouse_navigation(_graphics: crate::video_settings::SessionGraphics) -> bool {
+    !cfg!(target_os = "android") && !crate::gui::original_menu_input()
 }
 
 pub(crate) fn menu_mouse_enabled(graphics: crate::video_settings::SessionGraphics) -> bool {

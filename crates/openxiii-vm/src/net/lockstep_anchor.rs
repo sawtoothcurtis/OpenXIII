@@ -39,6 +39,38 @@ pub struct HudAnchor {
     /// screen (HudDialog.DrawDlg: box, speaker's arrow, then the lines): the anchor ends at the
     /// first glyph, so that the text stays in its box as split screen draws it.
     pub(crate) text_stays: bool,
+    /// HudDialog.DrawDlg's arrow: what the script does with the projected point (`DialogArrow`).
+    pub(crate) arrow: Option<DialogArrow>,
+    /// Share of the point's move the primitives follow: HudCartoonFocus's state AppearZoom draws
+    /// its frame between the screen's margins and the point for `fAlpha` of the way
+    /// ((Level.TimeSeconds - StartOfLife) / TRANSITDELAY while not above 0.97), else 1.
+    pub(crate) weight: f32,
+}
+
+/// HudDialog.DrawDlg (xiii.u, PC bytecode 914..1158): the speaker's arrow goes right under the
+/// box (its y never follows the point), at the projected x kept inside the box
+/// (XP .. XP + fXSize - FlechDlg.USize), drawn mirrored when the point lies right of that.
+/// Canvas units, as the script placed it.
+#[derive(Debug, Clone, Copy)]
+pub struct DialogArrow {
+    lo: f32,
+    hi: f32,
+    /// The arrow's left side as the step drew it, and whether it was mirrored.
+    x: f32,
+    mirrored: bool,
+}
+
+impl DialogArrow {
+    /// The arrow's place and mirroring for a projected x (the script's clamp).
+    fn place(&self, vx: f32) -> (f32, bool) {
+        if vx < self.lo {
+            (self.lo, false)
+        } else if vx > self.hi {
+            (self.hi, true)
+        } else {
+            (vx, false)
+        }
+    }
 }
 
 /// A rotation's forward, right and up axes (Unreal's FRotationMatrix, roll included).
@@ -118,12 +150,46 @@ pub fn shift_hud(hud: &mut [HudDraw], anchors: &[HudAnchor], step: ([f32; 3], [i
     for a in anchors {
         let Some(by) = a.moved(step, drawn) else { continue };
         let end = a.end.min(hud.len());
-        for d in hud.get_mut(a.start.min(end)..end).into_iter().flatten() {
+        let start = a.start.min(end);
+        if let Some(arrow) = a.arrow.filter(|_| true) {
+            let (x, mirrored) = arrow.place(a.screen[0] + by[0] / a.scale[0].max(1e-6));
+            let by = [(x - arrow.x) * a.scale[0], 0.0];
+            for d in hud.get_mut(start..end).into_iter().flatten() {
+                shift(d, by);
+                if mirrored != arrow.mirrored {
+                    if let HudDraw::Tile { uv, .. } = d {
+                        uv[2] = 2.0 * uv[0] - uv[2];
+                    }
+                }
+                n += 1;
+            }
+            continue;
+        }
+        let w = a.weight;
+        let by = by.map(|v| v * w);
+        for d in hud.get_mut(start..end).into_iter().flatten() {
             shift(d, by);
             n += 1;
         }
     }
     n
+}
+
+/// The dialogue arrow `hud[start]` (HudDialog.DrawDlg) and its bounds, read from the box the
+/// script drew before it: the last FondDlg tile, the inner box at (XP - 3, width fXSize).
+/// None when the arrow or the box is not there, or the arrow is not where the script's rule
+/// puts it for the projected x `vx` (then the anchor moves it as any icon).
+fn dialog_arrow(hud: &[HudDraw], start: usize, vx: f32) -> Option<DialogArrow> {
+    let HudDraw::Tile { x1, x2, uv, .. } = hud.get(start)? else { return None };
+    let (bx1, bx2) = hud[..start].iter().rev().find_map(|d| match d {
+        HudDraw::Tile { x1, x2, material, glyph: false, .. } if material.to_ascii_lowercase().ends_with("fondialog") => Some((*x1, *x2)),
+        _ => None,
+    })?;
+    let lo = bx1 + 3.0;
+    let hi = bx2 + 3.0 - (x2 - x1);
+    let arrow = DialogArrow { lo, hi, x: *x1, mirrored: uv[2] > uv[0] };
+    let (x, mirrored) = arrow.place(vx);
+    ((x - x1).abs() < 0.01 && mirrored == arrow.mirrored && lo <= hi).then_some(arrow)
 }
 
 impl Vm {
@@ -142,7 +208,16 @@ impl Vm {
             return;
         }
         let text_stays = class.eq_ignore_ascii_case("HudDialog") && func.name.eq_ignore_ascii_case("DrawDlg");
-        self.hud_anchors.push(HudAnchor { start: self.hud.len(), end: usize::MAX, world, camera, world_to_screen: node.world_to_screen_matrix(), screen_to_canvas, screen, scale: [1.0, 1.0], text_stays });
+        // HudCartoonFocus, state AppearZoom: the frame goes from the margins to the point.
+        let weight = match self.this_stack.get(depth).copied() {
+            Some(o) if class.eq_ignore_ascii_case("HudCartoonFocus") && self.current_state(o).is_some_and(|(_, s)| s.name.eq_ignore_ascii_case("AppearZoom")) => {
+                let now = self.level.map_or(0.0, |l| self.pf(l, "TimeSeconds"));
+                let alpha = (now - self.pf(o, "StartOfLife")) / 0.35;
+                if alpha <= 0.97 { alpha } else { 1.0 }
+            }
+            _ => 1.0,
+        };
+        self.hud_anchors.push(HudAnchor { start: self.hud.len(), end: usize::MAX, world, camera, world_to_screen: node.world_to_screen_matrix(), screen_to_canvas, screen, scale: [1.0, 1.0], text_stays, arrow: None, weight });
         self.hud_anchor_depth = Some(depth + 1);
     }
 
@@ -157,6 +232,9 @@ impl Vm {
             } else {
                 len
             };
+            if a.text_stays {
+                a.arrow = dialog_arrow(&self.hud[..a.end.min(len)], a.start.min(len), a.screen[0]);
+            }
         }
     }
 
@@ -224,7 +302,7 @@ mod tests {
             id[i * 5] = 1.0;
         }
         let p = crate::visibility::project_with(&m, world);
-        HudAnchor { start: 0, end: 1, world, camera, world_to_screen: m, screen_to_canvas: id, screen: [p[0], p[1], p[2]], scale: [1.0, 1.0], text_stays: false }
+        HudAnchor { start: 0, end: 1, world, camera, world_to_screen: m, screen_to_canvas: id, screen: [p[0], p[1], p[2]], scale: [1.0, 1.0], text_stays: false, arrow: None, weight: 1.0 }
     }
 
     /// The icon moves with the point as the drawn camera sees it: a point straight ahead stays
@@ -254,5 +332,75 @@ mod tests {
         assert_eq!(n, 1);
         assert!((x(&hud[0]) - 495.0).abs() < 0.5, "{}", x(&hud[0]));
         assert_eq!(x(&hud[1]), 0.0, "a primitive outside the anchor stays");
+    }
+
+    /// A hint frame while it opens (HudCartoonFocus, state AppearZoom, PC bytecode: the frame
+    /// between the screen's margins and the point, fAlpha of the way): it follows fAlpha of the
+    /// point's move, as the script would place it with the drawn camera.
+    #[test]
+    fn opening_hint_frame_follows_its_share() {
+        let cam = ([0.0, 0.0, 0.0], [0, 0, 0]);
+        let mut a = pinhole(cam, [500.0, -100.0, 0.0]);
+        a.weight = 0.4;
+        let tile = HudDraw::Tile { x1: 395.0, y1: 10.0, x2: 403.0, y2: 18.0, uv: [0.0; 4], material: "m".into(), color: [255; 4], point: false, enlarged: false, glyph: false };
+        let mut hud = vec![tile];
+        let yaw = -((100.0f32 / 500.0).atan() * 32768.0 / std::f32::consts::PI).round() as i32;
+        shift_hud(&mut hud, std::slice::from_ref(&a), cam, ([0.0; 3], [0, yaw, 0]));
+        let HudDraw::Tile { x1, .. } = &hud[0] else { unreachable!() };
+        assert!((x1 - 435.0).abs() < 0.5, "{x1}: 40 % of the point's 100 px");
+    }
+
+    /// The dialogue's arrow as HudDialog.DrawDlg places it (PC bytecode 914..1158): under the box
+    /// whatever the point's height, its x following the point inside the box only, mirrored past
+    /// the box's right end. A small turn moves it with its point; a turn putting the point far
+    /// left keeps it at the box's left end; far right, at the right end and mirrored; the camera
+    /// rising (the point going down on the screen) leaves its y.
+    #[test]
+    fn dialog_arrow_stays_on_its_box() {
+        let cam = ([0.0, 0.0, 0.0], [0, 0, 0]);
+        let mut a = pinhole(cam, [500.0, -100.0, 0.0]);
+        let vx = a.screen[0];
+        assert!((vx - 400.0).abs() < 0.01, "{vx}");
+        let tile = |x1: f32, x2: f32, y1: f32, y2: f32, material: &str, u2: f32| HudDraw::Tile { x1, y1, x2, y2, uv: [0.0, 0.0, u2, 1.0], material: material.into(), color: [255; 4], point: false, enlarged: false, glyph: false };
+        // Outer box (XP - 5), inner box (XP - 3, width fXSize = 400) with XP = 203, then the
+        // arrow (32 wide) at the projected x, 4 above the inner box's bottom.
+        let mut hud = vec![tile(198.0, 602.0, 95.0, 200.0, "XIIIMenu.fondialog", 1.0), tile(200.0, 600.0, 97.0, 196.0, "XIIIMenu.fondialog", 1.0), tile(vx, vx + 32.0, 192.0, 224.0, "XIIIMenu.flechdialogA", -1.0)];
+        a.start = 2;
+        a.end = 3;
+        a.arrow = dialog_arrow(&hud, 2, vx);
+        assert!(a.arrow.is_some());
+        let arrow = |h: &[HudDraw]| if let HudDraw::Tile { x1, y1, uv, .. } = &h[2] { (*x1, *y1, uv[2] > uv[0]) } else { unreachable!() };
+        let yaw = |px: f32| -((px / 500.0).atan() * 32768.0 / std::f32::consts::PI).round() as i32;
+        // A small turn left: the point (and the arrow) 50 px to the right.
+        let mut h = hud.clone();
+        shift_hud(&mut h, std::slice::from_ref(&a), cam, ([0.0; 3], [0, yaw(50.0), 0]));
+        let (x, y, m) = arrow(&h);
+        assert!((x - 450.0).abs() < 2.0 && y == 192.0 && !m, "{x} {y} {m}");
+        // A big turn right: the point far left of the box, the arrow at the box's left end.
+        let mut h = hud.clone();
+        shift_hud(&mut h, std::slice::from_ref(&a), cam, ([0.0; 3], [0, yaw(-600.0), 0]));
+        assert_eq!(arrow(&h), (203.0, 192.0, false));
+        // A big turn left: past the right end (603 - 32), mirrored.
+        let mut h = hud.clone();
+        shift_hud(&mut h, std::slice::from_ref(&a), cam, ([0.0; 3], [0, yaw(400.0), 0]));
+        assert_eq!(arrow(&h), (571.0, 192.0, true));
+        // The camera looking down: the point goes up the screen, the arrow stays under the box.
+        let mut h = hud.clone();
+        shift_hud(&mut h, std::slice::from_ref(&a), cam, ([0.0; 3], [-3000, 0, 0]));
+        assert_eq!(arrow(&h).1, 192.0);
+        // Back from mirrored: an arrow drawn mirrored by the step loses its mirror on the left.
+        let mirrored = pinhole(cam, [500.0, 300.0, 0.0]);
+        if let HudDraw::Tile { x1, x2, uv, .. } = &mut hud[2] {
+            (*x1, *x2, uv[2]) = (571.0, 603.0, 1.0);
+        }
+        let mut b = mirrored.clone();
+        (b.start, b.end) = (2, 3);
+        b.arrow = dialog_arrow(&hud, 2, b.screen[0]);
+        assert!(b.arrow.is_some(), "{:?}", b.screen);
+        shift_hud(&mut hud, std::slice::from_ref(&b), cam, ([0.0; 3], [0, 8000, 0]));
+        let (x, _, m) = arrow(&hud);
+        assert!(x < 571.0 && !m, "{x} {m}");
+        // Not where the script's rule puts it: no rule kept.
+        assert!(dialog_arrow(&hud, 2, 10.0).is_none());
     }
 }

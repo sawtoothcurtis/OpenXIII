@@ -155,7 +155,22 @@ impl Vm {
     /// PhysicsVolume.
     pub fn view_volume(&self, controller: Option<ObjId>) -> Option<ObjId> {
         let target = controller.and_then(|c| self.propr(c, "ViewTarget").as_object()).filter(|&t| self.objects.get(t).is_some_and(|o| o.is_some()))?;
-        if self.is_a(target, "Pawn") { self.prop(target, "HeadVolume") } else { self.prop(target, "PhysicsVolume") }.as_object()
+        if self.is_a(target, "Pawn") { self.pawn_view_volume(target) } else { self.prop(target, "PhysicsVolume").as_object() }
+    }
+
+    /// Volume of a viewed pawn: its HeadVolume, or with enhanced graphics the volume at the
+    /// camera found when its scene was drawn (the head and the camera are not at the same
+    /// height: at the water's surface the water look came on or off with the camera on the
+    /// other side).
+    pub(crate) fn pawn_view_volume(&self, pawn: ObjId) -> Option<ObjId> {
+        if crate::improved::visual_effects::water_surface(self.engine.client.session_graphics) {
+            // Only this frame's (or the previous one's): a pawn viewed again uses its head
+            // until its scene is drawn.
+            if let Some(&(v, _)) = self.camera_volumes.get(&pawn).filter(|&&(_, t)| (self.level_time - t).abs() < 0.25) {
+                return v;
+            }
+        }
+        self.prop(pawn, "HeadVolume").as_object()
     }
 
     /// FLevelSceneNode::Render, scene without a parent (+8 null): if the PlayerController

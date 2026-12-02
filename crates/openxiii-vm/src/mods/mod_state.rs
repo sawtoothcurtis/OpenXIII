@@ -75,6 +75,8 @@ pub(crate) struct ModState {
     pub(crate) sound_swaps: HashMap<String, String>,
     /// The mods' own sounds, decoded (mod_own_sounds.rs).
     pub(crate) own_sounds: Option<Arc<Vec<mod_own_sounds::OwnLoaded>>>,
+    /// Looped or quieter versions of own sounds asked by a mod's script package (mod_own_sounds.rs).
+    pub(crate) own_variants: Vec<mod_own_sounds::OwnVariant>,
     /// The mods' new classes to register (mod_classes.rs).
     pub(crate) new_classes: Option<Arc<Vec<openxiii_mods::new_classes::NewClass>>>,
     /// Network identity of this Vm's mods, for tests (mod_net.rs).
@@ -139,6 +141,7 @@ impl ModState {
             loads: mod_sounds::global_mod_loads(),
             sound_swaps: HashMap::new(),
             own_sounds: mod_own_sounds::global_own_sounds(),
+            own_variants: Vec::new(),
             new_classes: mod_classes::global_mod_classes(),
             network: None,
             class_parents: HashMap::new(),

@@ -13,10 +13,10 @@ where it can be turned off and on again. To remove it, delete its copy in Mods.
   flamethrower      A flamethrower on every level, with fire that spreads (Lua scripts).
   guard-dogs        Guard dogs brought to life with Lua scripts only.
   medkit-crate      A 3D model made for the mod, standing on the beach as a med kit.
+  my-oxkit-level    The layout of a level made in XIIIEd with OXKit: OXKit.u, your map and
+                    your own sounds (see the guide, xiiied-kit.md).
   singing-soldier   Keys that make singing soldiers appear (characters, animation, sound).
   stronger-pistol   A 9mm pistol with a bigger magazine and more damage.
   tougher-soldiers  Soldiers with more health.
-  xbox-recaps       The Xbox version's comic bubbles on the loading screen between two levels
-                    (a Lua script: the game's own texts, a press to start).
 
 The modding guide, the names catalog and the lists of names are in _Guide, beside this folder.

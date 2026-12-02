@@ -14,6 +14,9 @@ mod install_pictures;
 struct ViewerState {
     /// Why a network game could not start or ended, to tell on the menus (lockstep_play.rs).
     lockstep_notice: Option<openxiii_vm::added_text::Text>,
+    /// This player ended the network game from their in-game menu: the menus come back on the
+    /// Co-op page, as after a split-screen game (lockstep_play.rs).
+    lockstep_back_to_coop: bool,
     /// Improved build: map loading behind the recap bubbles, until a new press.
     recap_wait: Option<RecapWait>,
     /// Improved build, Android and Linux: the menus' pictures still to make when the game is

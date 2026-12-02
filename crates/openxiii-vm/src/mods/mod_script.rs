@@ -1563,7 +1563,61 @@ impl std::fmt::Display for SpawnWhat {
     }
 }
 
+/// The story recaps of the console versions (the Enhancements page's Story recaps line), run as
+/// a script of its own beside the mods' (story_recaps.lua).
+const STORY_RECAPS: &str = include_str!("story_recaps.lua");
+const STORY_RECAPS_NAME: &str = "openxiii-story-recaps";
+const STORY_RECAPS_LABEL: &str = "story recaps";
+
 impl Vm {
+    /// The built-in story recaps run on this map: the line is on (the session's), and no mod
+    /// installed from the former example ("xbox-recaps") shows them already.
+    fn story_recaps_wanted(&self, files: &[openxiii_mods::scripts::ScriptFile]) -> bool {
+        self.story_recaps_on() && !files.iter().any(|f| f.mod_name.eq_ignore_ascii_case("xbox-recaps"))
+    }
+
+    /// The Story recaps line is on now (the session's); never in this crate's tests.
+    fn story_recaps_on(&self) -> bool {
+        !cfg!(test) && self.engine.client.session_graphics.enhancements().story_recaps
+    }
+
+    /// A map change begins (mod_loading_begin): the Story recaps line turned on since this map
+    /// started has its script now, beside the mods' (or alone), so that the recap of the very
+    /// next level is shown; turned off, its handlers are skipped (mod_scripts_fire_event).
+    pub(crate) fn story_recaps_ensure(&mut self) {
+        if !self.story_recaps_on() || self.mod_net_client() || crate::improved::local_play::character_preview_url(self) {
+            return;
+        }
+        let now = self.mod_level_time();
+        let mut rt = match self.mods.scripts.take() {
+            Some(rt) => rt,
+            None => {
+                let Ok(lua) = new_lua() else { return };
+                if let Some(mut st) = lua.app_data_mut::<State>() {
+                    st.now = now;
+                    st.objects_seen = self.objects.len();
+                }
+                Box::new(ScriptRuntime { lua, listeners: Vec::new(), envs: Vec::new() })
+            }
+        };
+        let there = rt.envs.iter().any(|(n, _)| n == STORY_RECAPS_NAME || n.eq_ignore_ascii_case("xbox-recaps"));
+        if !there {
+            let made = mod_env(&rt.lua).and_then(|env| {
+                env.raw_set("save", rt.lua.create_table()?)?;
+                let func = rt.lua.load(STORY_RECAPS.as_bytes()).set_name(format!("@{STORY_RECAPS_LABEL}")).set_mode(ChunkMode::Text).set_environment(env.clone()).into_function()?;
+                Ok((env, func))
+            });
+            if let Ok((env, func)) = made {
+                rt.envs.push((STORY_RECAPS_NAME.to_string(), env));
+                let jobs = vec![Job::Start { func, args: Vec::new(), label: STORY_RECAPS_LABEL.to_string(), origin: None, repeat: false }];
+                self.mod_script_run(&mut rt, jobs, now);
+            }
+        }
+        if self.mods.scripts.is_none() {
+            self.mods.scripts = Some(rt);
+        }
+    }
+
     /// The mods whose scripts this Vm runs (tests). Takes effect at the next map start.
     pub fn set_mod_scripts_here(&mut self, mods: Vec<ScriptMod>) {
         self.mods.script_sources = Some(Arc::new(mods)).filter(|m| !m.is_empty());
@@ -1627,9 +1681,14 @@ impl Vm {
         }
         let files: Vec<openxiii_mods::scripts::ScriptFile> =
             self.mods.script_sources.clone().map(|mods| mods.iter().flat_map(|m| openxiii_mods::scripts::find(&m.folder, &m.name)).collect()).unwrap_or_default();
+        // The scripts' texts: the mods' files, and the built-in story recaps.
+        let mut sources: Vec<(String, String, Option<std::path::PathBuf>)> = files.iter().map(|f| (f.label.clone(), f.mod_name.clone(), Some(f.path.clone()))).collect();
+        if self.story_recaps_wanted(&files) {
+            sources.push((STORY_RECAPS_LABEL.to_string(), STORY_RECAPS_NAME.to_string(), None));
+        }
         // The mods' "when ... then ..." rules of this map (mod_when.rs): run by the same engine.
         let rules = self.mod_when_here();
-        if files.is_empty() && rules.is_empty() {
+        if sources.is_empty() && rules.is_empty() {
             return;
         }
         let lua = match new_lua() {
@@ -1648,29 +1707,32 @@ impl Vm {
         let mut order: Vec<(String, Table)> = Vec::new();
         let mut jobs = Vec::new();
         let map = self.mod_map_name();
-        for f in &files {
-            let text = match std::fs::read(&f.path) {
-                Ok(t) => t,
-                Err(e) => {
-                    self.mod_report(format!("warning: script {}: cannot read the file: {e}", f.label));
-                    continue;
-                }
+        for (label, mod_name, path) in &sources {
+            let text = match path {
+                Some(path) => match std::fs::read(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.mod_report(format!("warning: script {label}: cannot read the file: {e}"));
+                        continue;
+                    }
+                },
+                None => STORY_RECAPS.as_bytes().to_vec(),
             };
-            let env = match self.mod_script_env(&lua, &mut envs, &mut order, &f.mod_name) {
+            let env = match self.mod_script_env(&lua, &mut envs, &mut order, mod_name) {
                 Ok(e) => e,
                 Err(e) => {
-                    self.mod_report(format!("warning: script {}: {e}", f.label));
+                    self.mod_report(format!("warning: script {label}: {e}"));
                     continue;
                 }
             };
             // Text only: a precompiled chunk is refused.
-            let chunk = lua.load(&text[..]).set_name(format!("@{}", f.label)).set_mode(ChunkMode::Text).set_environment(env);
+            let chunk = lua.load(&text[..]).set_name(format!("@{label}")).set_mode(ChunkMode::Text).set_environment(env);
             match chunk.into_function() {
                 Ok(func) => {
                     crate::mod_preload::script_names(&text, &mut self.mods.script_events.script_references);
-                    jobs.push(Job::Start { func, args: Vec::new(), label: f.label.clone(), origin: None, repeat: false });
+                    jobs.push(Job::Start { func, args: Vec::new(), label: label.clone(), origin: None, repeat: false });
                 }
-                Err(e) => self.mod_report(format!("warning: script {}", with_label(&error_text(&e), &f.label))),
+                Err(e) => self.mod_report(format!("warning: script {}", with_label(&error_text(&e), label))),
             }
         }
         self.mod_report(format!("{map}: {} script(s) started", jobs.len()));
@@ -1759,6 +1821,7 @@ impl Vm {
     /// `args` (strings; an empty one is nil). `loading`: the items they make are the loading
     /// screen's (mod_script_hud.rs).
     pub(crate) fn mod_scripts_fire_event(&mut self, event: &str, args: Vec<String>, loading: bool) {
+        let recaps = self.story_recaps_on();
         let Some(mut rt) = self.mods.scripts.take() else { return };
         let jobs: Vec<Job> = match rt.lua.app_data_ref::<State>() {
             Some(st) => st
@@ -1766,6 +1829,8 @@ impl Vm {
                 .iter()
                 .filter(|h| matches!(h.trigger, Trigger::Loading { event: e } if e == event))
                 .filter(|_| true)
+                // The built-in story recaps follow their line as it is now.
+                .filter(|h| recaps || !h.label.starts_with(STORY_RECAPS_LABEL))
                 .map(|h| Job::Start {
                     func: h.func.clone(),
                     args: args.iter().map(|a| if a.is_empty() { Arg::Nil } else { Arg::Str(a.clone()) }).collect(),

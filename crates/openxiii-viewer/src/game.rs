@@ -435,6 +435,11 @@ impl Game {
         Some(self.vm.propr(c, "FovAngle").as_float())
     }
 
+    /// The Enhancements page's field of view for the player's view (Vm::player_world_widen).
+    pub fn world_widen(&self) -> Option<f32> {
+        self.vm.player_world_widen(self.controller)
+    }
+
 }
 
 #[cfg(feature = "mods")]
@@ -1976,6 +1981,9 @@ impl Game {
         let [fwd, _, _] = camera.axes();
         let eye = camera.position;
         let fov = openxiii_vm::display_format::widen_fov(fov, self.vm.view_widen_window(), self.vm.engine.client.session_graphics);
+        // The field of view chosen on the Enhancements page widens the view cone alike.
+        let widen = self.vm.player_world_widen(self.controller);
+        let fov = if widen.is_some() { 2.0 * openxiii_vm::display_format::widen_half_by(fov.to_radians() * 0.5, widen).to_degrees() } else { fov };
         let half = ((fov.to_radians() * 0.5).tan() * 1.25).atan();
         let cos = half.cos();
         // Only draws the projectors of the nodes in the scene's draw lists

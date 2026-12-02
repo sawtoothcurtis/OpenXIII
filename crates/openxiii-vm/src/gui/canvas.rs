@@ -438,6 +438,14 @@ impl Vm {
         }
     }
 
+    /// Width DrawText gives `text` on one line in the canvas's font: each character advances by
+    /// ftol(USize + SpaceX), as WrappedPrint draws it (TextSize leaves SpaceX out).
+    pub(crate) fn canvas_drawn_width(&mut self, c: ObjId, text: &str) -> f32 {
+        let Some(f) = self.canvas_font(c).and_then(|p| self.font(&p)) else { return 0.0 };
+        let space_x = self.cf(c, "SpaceX");
+        ansi(text).iter().map(|&ch| ftol(char_size(&f, ch).0 as f32 + space_x)).sum::<i32>() as f32
+    }
+
     fn canvas_font(&self, c: ObjId) -> Option<String> {
         Self::font_path(self.propr(c, "Font"))
     }
@@ -531,6 +539,11 @@ impl Vm {
         n
     }
 
+    /// Width of material `key` in texels (0 when unknown).
+    pub(crate) fn material_u_size(&mut self, key: &str) -> i32 {
+        if key.is_empty() { 0 } else { self.key_size(key).0 }
+    }
+
     /// Texture coordinates divided by the material's size (FCanvasUtil::DrawTile).
     fn util_uv(&mut self, key: &str, mut uv: [f32; 4]) -> [f32; 4] {
         if !key.is_empty() {
@@ -592,6 +605,8 @@ impl Vm {
         let style = self.canvas_style(c);
         let inner = Self::material_key(material);
         let style = self.menu_tile_style(&inner, style, xl, yl, ul);
+        // Improved build: a whole texture drawn mirrored keeps off its wrapping edges.
+        let (u, u2) = self.mirrored_tile_edges(&inner, u, u + ul);
         let key = if style != 1 && style != 0 {
             // Static UFinalBlend: ZWrite, ZTest, AlphaTest and TwoSided cleared, then the style.
             let (fb, test) = match style {
@@ -607,7 +622,6 @@ impl Vm {
             inner
         };
         let v2 = v + vl;
-        let u2 = u + ul;
         let y2 = y + yl;
         let x2 = x + xl;
         let col = fcolor(color);
@@ -675,6 +689,25 @@ impl Vm {
     /// character. Returns the advance in pixels.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_string(&mut self, c: ObjId, font: &str, x: i32, y: i32, text: &[u8], color: [u8; 4], clip: bool, hotkey: bool) -> i32 {
+        // Lockstep co-op, this machine's player's own view: a menu text drawn in this machine's
+        // language (lockstep.rs, lockstep_menu_text). Only its letters change: the pen's advance
+        // and every size the script reads stay the session's text's, so the game stays the same
+        // on both machines. Nothing changes outside a session.
+        if self.lockstep.is_some() {
+            let shown: String = text.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+            if let Some(local) = self.lockstep_menu_text(&shown) {
+                let advance = self.draw_string_cells(c, font, x, y, text, color, clip, hotkey, false);
+                let local: Vec<u8> = local.chars().map(|ch| if (ch as u32) < 256 { ch as u32 as u8 } else { b'?' }).collect();
+                self.draw_string_cells(c, font, x, y, &local, color, clip, hotkey, true);
+                return advance;
+            }
+        }
+        self.draw_string_cells(c, font, x, y, text, color, clip, hotkey, true)
+    }
+
+    /// See [`Vm::draw_string`]; `emit`: the letters are drawn (else only the pen's advance).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_string_cells(&mut self, c: ObjId, font: &str, x: i32, y: i32, text: &[u8], color: [u8; 4], clip: bool, hotkey: bool, emit: bool) -> i32 {
         let Some(f) = self.font(font) else { return 0 };
         let (org_x, org_y) = (self.cf(c, "OrgX"), self.cf(c, "OrgY"));
         let (clip_x, clip_y) = (self.cf(c, "ClipX"), self.cf(c, "ClipY"));
@@ -738,7 +771,7 @@ impl Vm {
                     } else {
                         false
                     };
-                    if draw {
+                    if draw && emit {
                         let x1 = x0 as f32 + org_x;
                         let y1 = y0 as f32 + org_y;
                         let uv = [u as f32, v as f32, (wc + u) as f32, (h + v) as f32];

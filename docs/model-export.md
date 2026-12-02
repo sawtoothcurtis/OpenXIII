@@ -51,7 +51,37 @@ The browser plays each animation (play, pause, timeline) and exports all of them
 ones. Choices: model + skeleton + animations (default), skeleton + animations only
 (`--skeleton-only`), model only (`--mesh-only`); `--animations all|none|<name,name…>`.
 The poses are the game's: imported in Blender, the skinned mesh matches OpenXIII's own pose
-(`oxiii pose`) within a thousandth of a millimetre. In BVH only the root moves and the other
+(`oxiii pose`) within a thousandth of a millimetre. Each frame is sampled as the engine does
+(`USkeletalMeshInstance::GetFrame`): a bone follows the animation bone of its name, its track is
+read at frame / NumFrames × TrackTime, a bone without a track keeps its reference pose and a
+bone flagged for it keeps its reference position (a character playing another one's animation
+set keeps its own face). A PSA holds those keys in the ActorX form: an ActorX file is the
+mirror image, across the XZ plane, of what the engine holds (the Unreal editors mirror it back
+on import), so the PSK and the PSA are written mirrored, as the other Unreal exporters write
+them. A PSA therefore fits the armature of its own PSK and the armature of the same mesh's PSK
+made by another tool (import the PSK, then the PSA onto that armature), not the armature of a
+GLB or FBX import, whose axes and bone directions differ. The engine keeps some bones (the face: blink, jaw, lips, eyebrows) at
+the reference position of the mesh and takes only their rotation from the animation; a PSA key
+always carries a position, so a `.config` file is written next to each PSA (the UE Viewer
+layout, read by io_scene_psk_psa 6.2.1 and later) whose `[RemoveTracks]` section drops the
+position track of those bones: the PSA of one character then plays on the armature of another
+without pulling its face out of place. The rotations of those bones are another matter: each
+animation set holds them where the face it was made on has them, which is not always where the
+reference pose of the exported mesh has them (Jones's sets hold her jaw and lips 2.5° off her
+reference pose, the common sets hold the eyebrows of another face). The game shows only the
+animated face; beside the reference pose in an editor the difference reads as a defect. The PSA
+therefore holds the face as the reference pose does: per set, the rotation that three quarters
+of its sequences start from (failing that, the one nearest to the reference pose among those
+two sequences share) is taken as the set's face at rest, and every key of the bone is turned by
+what brings that rotation onto the reference one, so a blink or an open jaw stays as it is on
+top of the rest face. When this changes anything, `<name>-game.psa` holds the keys exactly as
+the game plays them. Those unchanged keys match the developers' own ActorX export of the beta
+(`MigA.psa`, 57 sequences with the same frame count: every bone within 0.2° and 0.01 unit on
+the median sequence). With `--all-animation-sets` the twin package is searched too
+(xiiipersos / xiiipersosG). Checked in Blender with
+io_scene_psk_psa 6.2.1, 7.1.0 and 9.1.3 and with the Befzz importer; io_scene_psk_psa 6.0.0 to
+6.2.0 mis-orient any root bone that is turned in its reference pose (fixed in 6.2.1, which still
+runs on Blender 4.0), whatever tool wrote the files. In BVH only the root moves and the other
 bones only rotate, so bones whose offsets are animated can be off by a centimetre or two.
 
 ## Command line

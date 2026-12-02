@@ -51,6 +51,15 @@ pub(crate) struct State {
     pub(crate) controls_entry: crate::controls_entry::ControlsEntry,
     /// Improved build only: the new lines of the Video options page (video_menu.rs).
     pub(crate) video_menu: crate::video_menu::VideoMenu,
+    /// Improved build only: Effects at all angles as last applied to the actors' lists (graphics.rs).
+    pub(crate) angle_effects_applied: Option<bool>,
+    /// Improved build only: the weapons rows drawn on the scaled HUD (canvas.rs, hud_scale_end).
+    pub(crate) hud_rows: crate::improved::canvas::HudRows,
+    /// Improved build only: the Enhancements page over the Video page (enhancements_page.rs).
+    pub(crate) enhancements_page: crate::enhancements_page::EnhPage,
+    /// Improved build only: the Video and Enhancements pages of the other split-screen players,
+    /// each player's set to the fore when one of its pages is called (video_menu.rs).
+    pub(crate) video_pages_set_aside: Vec<(crate::video_menu::VideoMenu, crate::enhancements_page::EnhPage)>,
     /// Improved build only: the in-game menus' Video line (pause_video.rs).
     pub(crate) pause_video: crate::pause_video::PauseVideo,
     /// Improved build only: the in-game menus' bands of the GUI frame being drawn (wide_menu.rs).

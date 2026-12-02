@@ -35,5 +35,7 @@ alone, in split screen, or on the host of a network game.
 Three example mods of the repository use scripts: `examples/mods/guard-dogs` (a whole enemy
 written in Lua: the dog the game's files hold but no level uses, with its animations and its
 sounds, on several levels), `examples/mods/flamethrower` (a weapon whose flames, fires and marks
-are a script) and `examples/mods/xbox-recaps` (the Xbox version's comic bubbles on the loading
-screen between two maps). The other examples are toml only: what a mod.toml alone can do.
+are a script). The story recaps of the console versions, comic bubbles on the loading screen
+between two maps, are a script too, built into the game (`crates/openxiii-vm/src/mods/story_recaps.lua`,
+the Video page's Enhancements line Story recaps). The other examples are toml only: what a
+mod.toml alone can do.

@@ -66,9 +66,9 @@ pub fn coop_enabled(folder: Option<&std::path::Path>) -> bool {
     folder.is_none_or(|f| !openxiii_mods::is_disabled(&openxiii_mods::read_disabled(f), COOP_ENTRY))
 }
 
-/// The lines earlier builds wrote for their built-in flamethrower and Xbox loading recaps rows
-/// (both are now example mods like the others): they turn nothing on or off, and go when the
-/// list is written.
+/// The lines earlier builds wrote for their built-in flamethrower and loading recaps rows (the
+/// flamethrower is an example mod, the recaps the Video page's Story recaps line): they turn
+/// nothing on or off, and go when the list is written.
 const OLD_BUILTIN_LINES: &[&str] = &["*flamethrower=on", "*xbox-recaps=on"];
 
 /// What the game read at startup: the folders of the mods it loaded, and whether Co-op was on.
@@ -995,7 +995,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&none);
     }
 
-    /// The Xbox loading recaps are an example mod now (examples/mods/xbox-recaps): the line an
+    /// The loading recaps are no longer a row (the Video page's Story recaps line): the line an
     /// earlier build wrote for its built-in row gives no row, turns no mod off, and goes when the
     /// list is written again (the mods' own lines and Co-op's are kept). Negative control: the
     /// list read before any writing still has it.
@@ -1277,7 +1277,7 @@ mod tests {
         // longest texts.
         let start = AtStart { mods: Vec::new(), coop: false };
         let mut p = ModsPage { open: true, list: ModList::read_with(Some(examples), Some(start)), ..Default::default() };
-        assert!(p.list.mods.len() >= 10, "the example mods are listed");
+        assert!(p.list.mods.len() >= 9, "the example mods are listed");
         assert!((0..p.list.mods.len()).all(|i| p.list.needs_restart(i)));
         // The original game's word for Back in each language, in capitals.
         let backs = ["BACK", "RETOUR", "ZURÜCK", "INDIETRO", "ATRÁS"];
@@ -1329,7 +1329,7 @@ mod tests {
         eprintln!("{cases} texts laid out; smallest size used: {smallest:.1} of the menus' own");
         // At least: every language, size and input, with the 9 example mods, Co-op and the text
         // after an error.
-        assert!(cases >= openxiii_vm::added_text::LANGUAGES.len() * 4 * 2 * (9 + 1 + 1), "{cases} texts laid out");
+        assert!(cases >= openxiii_vm::added_text::LANGUAGES.len() * 4 * 2 * (8 + 1 + 1), "{cases} texts laid out");
         // Readable everywhere: never under 0.7 of the menus' own size (the longest is an example mod
         // with its conflict lines at 854 × 480).
         assert!(smallest >= 0.7 - 1e-3, "a text needs a size under 0.7: shorten it");

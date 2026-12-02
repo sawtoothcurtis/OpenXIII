@@ -63,6 +63,16 @@ pub fn set_cache_dir(dir: Option<PathBuf>) {
 /// Starts making frame `index` of `video` in the background (nothing if it is already made or
 /// being made).
 pub fn request(video: &Path, index: u32) {
+    start(video, index, true);
+}
+
+/// `request`, the frame decoded at normal priority: the game is waiting for it (its first
+/// launch's "Loading..."), it does not take its time from a game running.
+pub fn request_now(video: &Path, index: u32) {
+    start(video, index, false);
+}
+
+fn start(video: &Path, index: u32, background: bool) {
     let key = (video.to_path_buf(), index);
     let cache_dir = {
         let Ok(mut s) = state().0.lock() else { return };
@@ -73,9 +83,11 @@ pub fn request(video: &Path, index: u32) {
         s.cache_dir.clone()
     };
     let spawned = std::thread::Builder::new().name("still-frame".into()).spawn(move || {
-        openxiii_package::background::lower_this_thread();
+        if background {
+            openxiii_package::background::lower_this_thread();
+        }
         let started = Instant::now();
-        let (frame, source) = make(&key.0, key.1, cache_dir.as_deref());
+        let (frame, source) = make(&key.0, key.1, cache_dir.as_deref(), background);
         let (lock, ready) = state();
         if let Ok(mut s) = lock.lock() {
             s.slots.insert(key, Slot::Done(frame.map(Arc::new), source, started.elapsed()));
@@ -150,13 +162,13 @@ fn cache_file(dir: &Path, video: &Path, index: u32) -> PathBuf {
     dir.join(format!("frame-{stem}-{index}.bin"))
 }
 
-fn make(video: &Path, index: u32, cache_dir: Option<&Path>) -> (Option<Frame>, Source) {
+fn make(video: &Path, index: u32, cache_dir: Option<&Path>, background: bool) -> (Option<Frame>, Source) {
     let Some(stamp) = stamp(video) else { return (None, Source::Decoded) };
     let file = cache_dir.map(|d| cache_file(d, video, index));
     if let Some(f) = file.as_deref().and_then(|f| cache_read(f, stamp, index)) {
         return (Some(f), Source::Cache);
     }
-    let frame = decode(video, index);
+    let frame = decode(video, index, background);
     if let (Some(path), Some(f)) = (file.as_deref(), frame.as_ref()) {
         cache_write(path, stamp, index, f);
     }
@@ -201,7 +213,7 @@ fn cache_write(path: &Path, (len, secs, nanos): (u64, u64, u32), index: u32, f: 
 }
 
 /// Frame `index` decoded by ffmpeg (YUV 4:2:0), converted to RGBA.
-fn decode(video: &Path, index: u32) -> Option<Frame> {
+fn decode(video: &Path, index: u32, background: bool) -> Option<Frame> {
     let header = crate::video::BinkHeader::read(&read_head(video)?)?;
     if index >= header.frames || header.width == 0 || header.height == 0 {
         return None;
@@ -227,8 +239,13 @@ fn decode(video: &Path, index: u32) -> Option<Frame> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW and BELOW_NORMAL_PRIORITY_CLASS: decoded in the time the game leaves.
-        command.creation_flags(0x0800_0000 | 0x0000_4000);
+        // CREATE_NO_WINDOW and, in the background, BELOW_NORMAL_PRIORITY_CLASS: decoded in the
+        // time the game leaves.
+        command.creation_flags(0x0800_0000 | if background { 0x0000_4000 } else { 0 });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = background;
     }
     let out = command.stdout(std::process::Stdio::piped()).output().ok()?;
     yuv420_to_rgba(header.width, header.height, &out.stdout)
@@ -340,7 +357,7 @@ mod tests {
                         let (video, cache) = (videos.join(format!("{f}.bik")), cache.clone());
                         scope.spawn(move || {
                             let t = Instant::now();
-                            let (frame, source) = make(&video, *n, Some(&cache));
+                            let (frame, source) = make(&video, *n, Some(&cache), true);
                             (frame, source, t.elapsed())
                         })
                     })

@@ -81,6 +81,8 @@ can go in other `.toml` files of the folder, read after `mod.toml` in name order
 - [make a keyboard shortcut](keyboard-shortcuts.md) (press K: a character appears…)
 - [make something happen when…](reactions.md) XIII comes near someone, a character dies, a few seconds have passed
 - [play my mod in multiplayer or co-op](multiplayer-and-coop.md)
+- [make a level in XIIIEd](xiiied-kit.md) that plays in OpenXIII and in the original game,
+  with scripted sequences and my own sounds (OXKit, XIIISoundBank)
 - [fix a mod that does not work](troubleshooting.md)
 
 Every detail of every feature is in the [expert pages](expert/loading-and-testing.md):

@@ -1376,24 +1376,29 @@ impl Vm {
             let track = (top * ry + oy, height * ry);
             self.improved.menu_boxes.select.scroll_rect = Some([SCROLL_X * rx + ox, track.0, SCROLL_W * rx, track.1]);
             let Some((from, shown)) = self.improved.menu_boxes.select.nav.as_ref().and_then(|n| n.scroll()) else { return };
-            // The bar in the rows' look (SCROLL_TRACK, SCROLL_THUMB): the styles are set here,
-            // the controls drawn just before may leave another one.
-            let style = self.prop(c, "Style");
-            self.set_prop(c, "Style", Value::Byte(5));
-            self.select_color(c, SCROLL_TRACK);
-            self.set_prop(c, "bUseBorder", Value::Bool(SCROLL_TRACK_BORDER));
-            self.select_draw_texture(page, c, [SCROLL_X * rx, top * ry, SCROLL_W * rx, height * ry], glass.clone());
-            self.set_prop(c, "bUseBorder", Value::Bool(false));
-            self.set_prop(c, "Style", Value::Byte(1));
-            self.select_color(c, SCROLL_THUMB);
-            self.set_prop(c, "bUseBorder", Value::Bool(SCROLL_THUMB_BORDER));
-            let thumb = (height * shown * ry).max(SCROLL_MIN_THUMB);
-            self.select_draw_texture(page, c, [SCROLL_X * rx, (top + height * from) * ry, SCROLL_W * rx, thumb], glass);
-            self.set_prop(c, "bUseBorder", Value::Bool(false));
-            self.set_prop(c, "Style", style);
+            self.menu_scroll_bar(page, c, [SCROLL_X * rx, top * ry, SCROLL_W * rx, height * ry], from, shown, glass);
         } else {
             self.improved.menu_boxes.select.scroll_rect = None;
         }
+    }
+
+    /// A list's scroll bar in the Select level rows' look (SCROLL_TRACK, SCROLL_THUMB): its track
+    /// `r` (pixels from the page's origin), the thumb at `from` of it, `shown` long (fractions).
+    /// The styles are set here: the controls drawn just before may leave another one.
+    pub(crate) fn menu_scroll_bar(&mut self, page: ObjId, c: ObjId, r: [f32; 4], from: f32, shown: f32, glass: Value) {
+        let style = self.prop(c, "Style");
+        self.set_prop(c, "Style", Value::Byte(5));
+        self.select_color(c, SCROLL_TRACK);
+        self.set_prop(c, "bUseBorder", Value::Bool(SCROLL_TRACK_BORDER));
+        self.select_draw_texture(page, c, r, glass.clone());
+        self.set_prop(c, "bUseBorder", Value::Bool(false));
+        self.set_prop(c, "Style", Value::Byte(1));
+        self.select_color(c, SCROLL_THUMB);
+        self.set_prop(c, "bUseBorder", Value::Bool(SCROLL_THUMB_BORDER));
+        let thumb = (r[3] * shown).max(SCROLL_MIN_THUMB);
+        self.select_draw_texture(page, c, [r[0], r[1] + r[3] * from, r[2], thumb], glass);
+        self.set_prop(c, "bUseBorder", Value::Bool(false));
+        self.set_prop(c, "Style", style);
     }
 }
 

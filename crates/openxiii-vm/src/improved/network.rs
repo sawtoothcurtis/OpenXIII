@@ -32,6 +32,19 @@ pub(crate) fn announced_rate(host: u32, clients: usize) -> u32 {
     host.min(share.max(LAN_RATE_MIN))
 }
 
+/// Lockstep menus' text map (net::lockstep::menu_text_map): OpenXIII's added texts in language
+/// `from` mapped to language `to`, for every text whose two values differ; existing keys kept.
+pub(crate) fn add_added_text_map(from: &str, to: &str, map: &mut std::collections::HashMap<String, String>) {
+    let lang = |l: &str| crate::added_text::LANGUAGES.iter().position(|x| x.eq_ignore_ascii_case(l));
+    if let (Some(i), Some(j)) = (lang(from), lang(to)) {
+        for (_, texts) in crate::added_text::TABLE {
+            if texts[i] != texts[j] {
+                map.entry(texts[i].to_string()).or_insert_with(|| texts[j].to_string());
+            }
+        }
+    }
+}
+
 /// The floor of PlayerController.ReplicateMove's time between two moves
 /// (`NetMoveDelta = FMax(64.0 / Player.CurrentNetSpeed, 0.011)`), 90 moves a second.
 pub(crate) const REPLICATE_MOVE_FLOOR: f32 = 0.011;
@@ -62,8 +75,10 @@ macro_rules! with_edition_fields {
 }
 pub(crate) use with_edition_fields;
 
-pub(crate) fn network_presentation_enhanced(graphics: crate::video_settings::SessionGraphics) -> bool {
-    graphics.enhanced()
+/// The improved build's networking (LAN tick rate, smoothing, reconnection): always on, whatever
+/// Graphics.
+pub(crate) fn network_presentation_enhanced(_graphics: crate::video_settings::SessionGraphics) -> bool {
+    true
 }
 
 impl Vm {
@@ -217,14 +232,7 @@ impl Vm {
     /// The profile page first shown on a new menu VM is left to the player before. True when
     /// shown (or nothing can be shown here).
     pub fn lockstep_show_notice(&mut self, reason: crate::added_text::Text) -> bool {
-        if !self.url.map.to_ascii_lowercase().starts_with("mapmenu") {
-            return false;
-        }
-        let Some(root) = self.gui_local() else { return false };
-        let Some(active) = self.propr(root, "ActivePage").as_object() else { return false };
-        if self.level_time < 1.5 || self.is_a(active, "XIIIMenuSelectProfile") {
-            return false;
-        }
+        let Some(root) = self.lockstep_menus_ready() else { return false };
         if !self.open_coop_page() {
             return true;
         }
@@ -240,6 +248,32 @@ impl Vm {
             None => self.log.push("Log: Network: no message box opened for the network game's end".into()),
         }
         true
+    }
+
+    /// Lockstep co-op: this player ended the network game from their in-game menu; once the
+    /// menu map is back (the profile page first shown on a new menu VM left to the player
+    /// before), the Co-op page is opened, as after a split-screen game. True when done (or
+    /// nothing can be done here).
+    pub fn lockstep_reopen_coop_page(&mut self) -> bool {
+        if self.lockstep_menus_ready().is_none() {
+            return false;
+        }
+        let _ = self.open_coop_page();
+        true
+    }
+
+    /// The menu map's root window once its menus can take a page: past its first moments and
+    /// the profile page.
+    fn lockstep_menus_ready(&mut self) -> Option<ObjId> {
+        if !self.url.map.to_ascii_lowercase().starts_with("mapmenu") {
+            return None;
+        }
+        let root = self.gui_local()?;
+        let active = self.propr(root, "ActivePage").as_object()?;
+        if self.level_time < 1.5 || self.is_a(active, "XIIIMenuSelectProfile") {
+            return None;
+        }
+        Some(root)
     }
 }
 
@@ -481,5 +515,21 @@ mod tests {
         assert!(!vm.receive_aim_update(0, "OXIIIAUTOAIM2 V=1"));
         assert!(vm.receive_aim_update(0, "oxiiiautoaim"));
         assert!(vm.receive_aim_update(0, "OXIIIAUTOAIM V=1"));
+    }
+
+    #[test]
+    fn added_text_map_translates_differing_texts_and_keeps_existing_keys() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("The host left the game.".to_string(), "kept".to_string());
+        super::add_added_text_map("INT", "frt", &mut map);
+        assert_eq!(map["The host left the game."], "kept");
+        let differing = crate::added_text::TABLE.iter().filter(|(_, t)| t[0] != t[1]).map(|(_, t)| t[0]).collect::<std::collections::HashSet<_>>();
+        assert_eq!(map.len(), differing.len());
+        for (_, t) in crate::added_text::TABLE.iter().filter(|(_, t)| t[0] != t[1] && t[0] != "The host left the game.") {
+            assert!(map.contains_key(t[0]));
+        }
+        let mut unknown = std::collections::HashMap::new();
+        super::add_added_text_map("int", "xyz", &mut unknown);
+        assert!(unknown.is_empty());
     }
 }

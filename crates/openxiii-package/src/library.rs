@@ -25,6 +25,11 @@ pub fn set_extra_files(files: Vec<(String, PathBuf)>) {
     let _ = EXTRA.set(files);
 }
 
+/// The script packages (`.u`) among the registered files: a mod's own classes.
+pub fn extra_script_packages() -> Vec<PathBuf> {
+    EXTRA.get().into_iter().flatten().map(|(_, p)| p).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("u"))).cloned().collect()
+}
+
 fn extra_file(name: &str) -> Option<&'static PathBuf> {
     EXTRA.get()?.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, p)| p)
 }

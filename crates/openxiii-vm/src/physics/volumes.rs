@@ -315,6 +315,23 @@ impl Vm {
         self.propr(v, "Priority").as_int()
     }
 
+    /// Enhanced graphics: the physics volume at the camera, chosen like the pawn's head volume
+    /// (APawn::SetZone's loop over the PhysicsVolumes it touches, highest priority, the level's
+    /// default volume otherwise) but at the viewpoint instead of Location + BaseEyeHeight. The
+    /// water look then switches exactly when the camera crosses the surface.
+    pub(crate) fn camera_physics_volume(&self, pawn: ObjId, camera: V) -> Option<ObjId> {
+        let mut best = self.level.and_then(|l| self.native_object(l, Field::PhysicsVolume)).or(self.default_volume);
+        for v in self.touching_of(pawn) {
+            if self.objects.get(v).is_none_or(|o| o.is_none()) || !self.is_a(v, "PhysicsVolume") {
+                continue;
+            }
+            if self.encompasses(v, camera) && best.is_none_or(|b| self.priority(v) > self.priority(b)) {
+                best = Some(v);
+            }
+        }
+        best
+    }
+
     /// SetZone (vt 0xEC): AActor::SetZone, APawn::SetZone,
     /// APhysicsVolume::SetZone or ALevelInfo::SetZone depending on the class.
     pub(crate) fn set_zone(&mut self, a: ObjId, test: bool, force_refresh: bool) {

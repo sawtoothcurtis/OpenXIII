@@ -38,6 +38,12 @@ pub enum FxTarget {
     Scene,
     Small,
     Back,
+    /// Xbox version (default.xbe): 256 × 256 texture +0x1494 (surface +0x14A0), the
+    /// shrunk scene of the zone flash's halo.
+    XboxSmall,
+    /// Xbox version: 512 × 512 texture +0x1490 (surface +0x149C), the scene's own
+    /// texture there, cleared and reused by the halo's blur.
+    XboxBig,
 }
 
 /// Stage 0 texture: none, the scene (+0x1494) or the small one (+0x1498).
@@ -46,6 +52,9 @@ pub enum FxTex {
     None,
     Scene,
     Small,
+    /// Xbox halo textures (see `FxTarget::XboxSmall`, `FxTarget::XboxBig`).
+    XboxSmall,
+    XboxBig,
 }
 
 /// Effect pass, in machine-code order. The `Clear`, `Quad` and `Mesh` passes read the
@@ -71,6 +80,15 @@ pub enum FxPass {
     /// no blending; stage 4 = DOTPRODUCT3 (texture, vertex), 8 = vertex colour and alpha,
     /// 0x80 = MODULATE2X (alpha MODULATE), otherwise MODULATE.
     Rect { verts: [FxVertex; 4], tex: FxTex, flags: u32 },
+    /// Xbox version, first halo layer (0x1C3AE8…0x1C3B1E): the scene drawn as a full quad into the
+    /// 256 × 256 target (bilinear, so each texel is the mean of the scene's texels under it), stage 0
+    /// DOTPRODUCT3 (texture, `color`), as the PC's grey copy.
+    XboxShrink { color: u32 },
+    /// Xbox version, with four taps and the 4-tap pixel shader of 0x420320: the top-left
+    /// 256 × 256 pixels of the current target get, texel for texel (pixel (x, y) reads `src` at
+    /// (x + d, y) or (x, y + d), clamped to `src`), sat(sat(w₁·T(+1) + w₃·T(+3)) + sat(w₁·T(−1) + w₃·T(−3)))
+    /// with the combiner constants w₁ = 85 / 255 and w₃ = 43 / 255 (1/3 and 1/6 through).
+    XboxBlur { src: FxTex, vertical: bool },
 }
 
 /// State of the effects of FD3DRenderInterface.
@@ -108,6 +126,9 @@ pub struct ScreenFx {
     water_grid: Option<(Vec<[f32; 2]>, Vec<FxVertex>, Vec<u16>)>,
     /// +0xD70 … +0xD9B: FlashEffectDesc of the view's zone.
     pub flash: FlashDesc,
+    /// Improved build, Enhanced graphics: the zone flash's halo drawn as the Xbox version draws it
+    /// (`xbox_flash_layers`).
+    pub xbox_flash: bool,
     /// Bit 0 of +0xD70 while the frame's scene is drawn (vtable +0x90 before
     /// FCameraSceneNode::Render, cleared): then takes LightCurve
     /// 0xFF40 for the cartoon characters' ramp.
@@ -317,6 +338,7 @@ impl crate::Vm {
 
     fn screen_fx_view(&mut self, controller: Option<crate::ObjId>, origin: Option<[f32; 3]>) -> Vec<FxPass> {
         self.view_effects(controller, origin);
+        self.screen_fx.xbox_flash = crate::improved::visual_effects::xbox_flashback(self.engine.client.session_graphics);
         self.screen_fx.cartoon_flash = self.screen_fx.flash.activated;
         if !self.screen_fx.redirected() {
             // Mods build only: a script's heat shimmer, alone.
@@ -341,15 +363,13 @@ impl crate::Vm {
         // FLevelSceneNode::Init (outside the editor): Viewport->Actor->ViewTarget, its
         // PhysicsVolume (+0xC8), or its HeadVolume (+0x2B0) if it is a pawn.
         let target = controller.and_then(|c| self.po(c, "ViewTarget"));
-        let volume = target.and_then(|t| if self.is_a(t, "Pawn") { self.po(t, "HeadVolume") } else { self.native_object(t, crate::NativeField::PhysicsVolume) });
+        let volume = target.and_then(|t| if self.is_a(t, "Pawn") { self.pawn_view_volume(t) } else { self.native_object(t, crate::NativeField::PhysicsVolume) });
         if let Some(v) = volume {
             if self.pb(v, "bWaterEffectIsOn") {
                 let intensity = self.pf(v, "WaterEffectIntensity");
                 self.screen_fx.set_water(true, intensity);
             }
         }
-        // Zone of the viewpoint (FCameraSceneNode +0x1D0), then ULevel::GetZoneActor
-        // Zones[i].ZoneActor, otherwise the LevelInfo.
         let Some(origin) = origin else { return };
         let zone = self.level_bsp.as_ref().map_or(0, |m| m.point_region(origin).2 as usize);
         let Some(z) = self.get_zone_actor(zone) else { return };
@@ -398,6 +418,43 @@ fn flash_desc(f: &[Value]) -> FlashDesc {
         }
     }
     d
+}
+
+/// The Xbox version's halo layers of the grey zone flash (default.xbe 0x1C3A81…0x1C3CA2, same loop
+/// as 's over the LayerSampling pairs). For each pair: on the first one only, the
+/// scene is shrunk into the 256 × 256 texture; the 512 × 512 one is cleared to black, then three passes of
+/// blur the picture in the top-left 256 × 256 pixels: vertical (kernel 0x420338) into the 512
+/// texture, horizontal (0x420368) back into the 256 one, horizontal again into the 512 one. The layer is
+/// then added (ONE / ONE, pixel shader 0x420328: texture × LayerColor) by a pretransformed quad of
+/// 1280 × 960 pixels from (0, 0) on the 640 × 480 screen, texture coordinates (a, b) to (2a + 1, 2b + 1)
+/// with a = 0.25 / (256 × s): the screen shows the blurred quarter, LayerSampling only shifting it
+/// by a fraction of a texel.
+///
+/// From the second pair on, the shrinking quad (−1, −1)…(1, 1) is drawn with the pretransformed
+/// vertex format th left set (0x404, SetVertexShader at 0x1C27F3, never reset): it covers the 256 texture's corner pixel only (not reproduced). Each further layer
+/// therefore blurs again the previous layer's horizontal pass, kept in the 256 texture.
+fn xbox_flash_layers(pairs: impl Iterator<Item = (f32, f32)>, copy: u32, tint: u32, out: &mut Vec<FxPass>) {
+    for (k, (s0, s1)) in pairs.enumerate() {
+        // fld 256; fmul s; fdivr 0.25; fstp (0x1C3AB7…0x1C3AE4).
+        let a = (0.25 / (256.0 * s0 as f64)) as f32;
+        let b = (0.25 / (256.0 * s1 as f64)) as f32;
+        if k == 0 {
+            out.push(FxPass::Target(FxTarget::XboxSmall));
+            out.push(FxPass::XboxShrink { color: copy });
+        }
+        // Clear(0, NULL, D3DCLEAR_TARGET, 0) of the 512 texture's surface (0x1C3B43).
+        out.push(FxPass::Target(FxTarget::XboxBig));
+        out.push(FxPass::Clear { color: 0 });
+        out.push(FxPass::XboxBlur { src: FxTex::XboxSmall, vertical: true });
+        out.push(FxPass::Target(FxTarget::XboxSmall));
+        out.push(FxPass::XboxBlur { src: FxTex::XboxBig, vertical: false });
+        out.push(FxPass::Target(FxTarget::XboxBig));
+        out.push(FxPass::XboxBlur { src: FxTex::XboxSmall, vertical: false });
+        out.push(FxPass::Target(FxTarget::Back));
+        // 2a + 1 at x = 1280: the screen's right edge (x = 640) is halfway.
+        let (u2, v2) = (a + a + 1.0, b + b + 1.0);
+        out.push(rect(-1.0, -1.0, 1.0, 1.0, a, b, a + (u2 - a) * 0.5, b + (v2 - b) * 0.5, FxTex::XboxBig, tint, 0x20));
+    }
 }
 
 impl ScreenFx {
@@ -502,7 +559,9 @@ impl ScreenFx {
             out.push(rect(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, FxTex::None, veil, 9));
             out.push(FxPass::Target(FxTarget::Back));
             out.push(rect(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, FxTex::Scene, copy, 4));
-            if lb != 0 {
+            if lb != 0 && self.xbox_flash {
+                xbox_flash_layers(pairs, copy, tint, out);
+            } else if lb != 0 {
                 for (s0, s1) in pairs {
                     // 0.25 / (128 × s), rounded to 24 bits; the shrunk image overflows by 2a, 2b.
                     let a = 0.25 / (128.0 * s0);
@@ -701,6 +760,38 @@ mod tests {
         assert_eq!(verts[3].uv0, [(a + a) + 0.4, (a + a) + 0.4]);
         // Next frame without a setting: nothing any more.
         assert!(!fx.redirected());
+    }
+
+    #[test]
+    fn xbox_flash_blurs_each_layer() {
+        let mut fx = ScreenFx { xbox_flash: true, ..Default::default() };
+        fx.set_flash(zone_default());
+        let passes = fx.apply_2d_effect(0.0);
+        // Veil and grey copy as on the PC, then the shrink once and 9 passes per layer.
+        assert_eq!(passes.len(), 3 + 2 + 3 * 9);
+        let FxPass::Rect { tex: FxTex::Scene, flags: 4, verts } = &passes[2] else { panic!() };
+        assert_eq!(passes[3], FxPass::Target(FxTarget::XboxSmall));
+        assert_eq!(passes[4], FxPass::XboxShrink { color: verts[0].color });
+        let layer = |k: usize| &passes[5 + 9 * k..5 + 9 * (k + 1)];
+        for k in 0..3 {
+            let l = layer(k);
+            assert_eq!(l[0], FxPass::Target(FxTarget::XboxBig));
+            assert_eq!(l[1], FxPass::Clear { color: 0 });
+            assert_eq!(l[2], FxPass::XboxBlur { src: FxTex::XboxSmall, vertical: true });
+            assert_eq!(l[4], FxPass::XboxBlur { src: FxTex::XboxBig, vertical: false });
+            assert_eq!(l[6], FxPass::XboxBlur { src: FxTex::XboxSmall, vertical: false });
+            assert_eq!(l[7], FxPass::Target(FxTarget::Back));
+        }
+        // First pair 0.4: a = 0.25 / 102.4; the screen shows (a, a) to a + (a + 1) / 2.
+        let FxPass::Rect { verts, tex: FxTex::XboxBig, flags: 0x20 } = &layer(0)[8] else { panic!() };
+        let a = (0.25f64 / 102.4) as f32;
+        assert_eq!(verts[0].uv0, [a, a]);
+        assert_eq!(verts[3].uv0[0], a + ((a + a + 1.0) - a) * 0.5);
+        assert_eq!(verts[0].color, 0xff66_66_80);
+        // Without layers nothing changes from the PC.
+        let mut fx = ScreenFx { xbox_flash: true, ..Default::default() };
+        fx.set_flash(FlashDesc { layer_brightness: 0, ..zone_default() });
+        assert_eq!(fx.apply_2d_effect(0.0).len(), 3);
     }
 
     #[test]

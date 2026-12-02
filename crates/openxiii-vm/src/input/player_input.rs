@@ -724,7 +724,9 @@ impl Vm {
         // Lockstep co-op: this machine's keys only act through its player's commands (lockstep.rs).
         // Keys that arrive while a step waits for the other machine stay queued for the next
         // command; run here, they acted on this machine only.
+        // The keys of the step's commands act here instead (lockstep_input_events).
         if self.lockstep.is_some() {
+            self.lockstep_input_events();
             return;
         }
         let Some(pc) = self.input_sys.as_ref().filter(|s| s.ready).map(|s| s.pc) else { return };
@@ -732,8 +734,7 @@ impl Vm {
             return;
         }
         let queue = self.input_sys.as_mut().map(|s| std::mem::take(&mut s.queue)).unwrap_or_default();
-        let keyboard = |key: u8, action: u8| matches!(action, IST_PRESS | IST_RELEASE) && !matches!(key, 0..=7 | 0xC8..=0xD7 | 0xE0..=0xEF);
-        let (now, devices): (Vec<_>, Vec<_>) = queue.into_iter().partition(|e| e.1 == IST_TYPE || keyboard(e.0, e.1));
+        let (now, devices): (Vec<_>, Vec<_>) = queue.into_iter().partition(|e| window_key_event(e.0, e.1));
         if let Some(s) = self.input_sys.as_mut() {
             s.queue = devices;
         }
@@ -742,6 +743,64 @@ impl Vm {
                 self.master_key_type(key);
             } else if self.objects[pc].is_some() {
                 self.input_process(pc, key, action, value);
+            }
+        }
+    }
+
+    /// Start of the frame, before ULevel::Tick (`player_input_events`): the keyboard presses and
+    /// releases and the typed characters of each player's command of this step act here, as a
+    /// split-screen or solo player's window keys do (CauseInputEvent at once: the bound commands,
+    /// exec Grab or Reload, act before the Tick of the frame's actors). A focus reset in the
+    /// command goes first, as the window's own does. The mouse, the gamepad and the rest of the
+    /// command stay for the player's UpdateInput (`lockstep_update_input`).
+    pub(crate) fn lockstep_input_events(&mut self) {
+        let players = self.lockstep.as_ref().map_or(0, |l| l.cmds.len());
+        for rank in 0..players {
+            let Some(&pc) = self.coop.players.get(rank) else { continue };
+            if self.objects.get(pc).is_none_or(|o| o.is_none()) {
+                continue;
+            }
+            // The player's own UInput, as their controller's Tick takes it.
+            let primary = self.input_sys.as_ref().is_some_and(|s| s.ready && s.pc == pc);
+            let other = if primary { None } else { self.other_inputs.iter().position(|s| s.ready && s.pc == pc) };
+            if !primary && other.is_none() {
+                continue;
+            }
+            let Some(cmd) = self.lockstep.as_mut().and_then(|l| l.cmds.get_mut(rank)).and_then(Option::as_mut) else { continue };
+            let reset = std::mem::take(&mut cmd.reset);
+            let (keys, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut cmd.events).into_iter().partition(|e| window_key_event(e.0, e.1));
+            cmd.events = rest;
+            if reset {
+                if let Some(slot) = self.viewport_slot_of(pc) {
+                    self.reset_slot_input(slot);
+                }
+            }
+            if keys.is_empty() {
+                continue;
+            }
+            let swapped = other.map(|i| {
+                let o = self.other_inputs.remove(i);
+                (i, std::mem::replace(&mut self.input_sys, Some(o)))
+            });
+            for (key, action, value) in keys {
+                if self.objects.get(pc).is_none_or(|o| o.is_none()) {
+                    break;
+                }
+                if key == 0x1B && action == IST_PRESS {
+                    if let Some(l) = self.lockstep.as_mut() {
+                        l.last_menu_player = Some(rank);
+                    }
+                }
+                if action == IST_TYPE {
+                    self.master_key_type(key);
+                } else {
+                    self.input_process(pc, key, action, value);
+                }
+            }
+            if let Some((i, primary)) = swapped {
+                if let Some(o) = std::mem::replace(&mut self.input_sys, primary) {
+                    self.other_inputs.insert(i.min(self.other_inputs.len()), o);
+                }
             }
         }
     }
@@ -828,6 +887,13 @@ impl Vm {
         let threshold = self.propr(input, "MouseSmoothThreshold").as_float();
         smooth_mouse(self.propr(input, "bMaxMouseSmoothing").as_bool(), threshold, a_mouse, delta_time, smooth, borrowed)
     }
+}
+
+/// A window message handled at the start of the frame (`player_input_events`): a typed character,
+/// or a keyboard press or release (not the mouse buttons, gamepad buttons or other devices, read
+/// by UpdateInput in the controller's Tick).
+pub(crate) fn window_key_event(key: u8, action: u8) -> bool {
+    action == IST_TYPE || matches!(action, IST_PRESS | IST_RELEASE) && !matches!(key, 0..=7 | 0xC8..=0xD7 | 0xE0..=0xEF)
 }
 
 /// UPlayerInput::SmoothMouse without the object: bMaxMouseSmoothing, MouseSmoothThreshold,
