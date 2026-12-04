@@ -1576,8 +1576,11 @@ impl Vm {
                 TItem::Node(_) => None,
             })
             .collect();
+        // A view in a water volume is under the sheets: Plage01's water volume goes up to 679
+        // while its sea is drawn at 672, and in between the lamps still came out over the sea.
+        let in_water = self.view_volume(node.viewer).is_some_and(|v| self.lb(v, crate::NativeField::WaterVolume, "bWaterVolume"));
         for (sheet, z) in sheets {
-            let below = node.origin[2] < z;
+            let below = in_water || node.origin[2] < z;
             let Some(at) = list.iter().position(|t| matches!(*t, TItem::Actor(i, _) if i == sheet)) else { continue };
             let beyond = |i: usize| {
                 let (lo, hi) = self.display.entries[i].bbox;
@@ -1817,9 +1820,16 @@ impl Vm {
         let mut snapshots = Vec::new();
         self.dyn_render(origin, a, 0, refresh, &mut snapshots);
         self.render_root.extend(snapshots.iter().map(|&(b, _)| (b, a)));
+        // FDynamicActor::Render draws by the DrawType the actor has at this moment: an actor whose
+        // script set DT_None for this scene only draws nothing in it (DrawPortal of a surveillance
+        // camera: CameraDeSurveillance.RenderOverlays hides the camera itself while its own view
+        // is drawn, then shows it again).
+        let shown = |vm: &Vm, b: ObjId| vm.native_prop(b, Field::DrawType).as_byte() != 0;
+        let first_shown = snapshots.first().is_some_and(|&(b, _)| shown(self, b));
+        snapshots.retain(|&(b, _)| shown(self, b));
         if let Some(pass) = self.display.scene_light_passes.last_mut() {
             if pass.leaves.as_ref().is_some_and(|leaves| std::rc::Rc::ptr_eq(leaves, treated)) {
-                pass.draws.extend(snapshots.into_iter().enumerate().map(|(draw_index, (actor, refresh))| SceneLightDraw { actor, refresh, cull_mode: cull_mode.filter(|_| draw_index == 0), light_owner: a, selection: Some(std::rc::Rc::clone(&selection)) }));
+                pass.draws.extend(snapshots.into_iter().enumerate().map(|(draw_index, (actor, refresh))| SceneLightDraw { actor, refresh, cull_mode: cull_mode.filter(|_| draw_index == 0 && first_shown), light_owner: a, selection: Some(std::rc::Rc::clone(&selection)) }));
             }
         }
     }

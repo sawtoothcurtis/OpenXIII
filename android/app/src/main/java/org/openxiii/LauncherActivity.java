@@ -34,7 +34,7 @@ import java.nio.charset.StandardCharsets;
  * Afterwards the game starts directly. The icon's "Game folder" shortcut chooses it again.
  */
 public class LauncherActivity extends Activity {
-    static final String BRAND = "OpenXIII 0.1";
+    static final String BRAND = "OpenXIII";
     private static final String ACTION_CHANGE = "org.openxiii.CHANGE_FOLDER";
     private static final int PICK_FOLDER = 1;
     private static final int ASK_STORAGE = 2;
@@ -78,7 +78,7 @@ public class LauncherActivity extends Activity {
         box.setGravity(Gravity.CENTER_HORIZONTAL);
 
         TextView title = new TextView(this);
-        title.setText(BRAND);
+        title.setText(brandWithVersion());
         title.setTextColor(Color.WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
@@ -405,6 +405,16 @@ public class LauncherActivity extends Activity {
         if (am == null || am.getRunningAppProcesses() == null) return;
         for (ActivityManager.RunningAppProcessInfo p : am.getRunningAppProcesses()) {
             if (p.processName.equals(getPackageName() + ":game")) android.os.Process.killProcess(p.pid);
+        }
+    }
+
+    /** "OpenXIII 0.1.4": the app's own version name, as the PC window title shows it. */
+    private String brandWithVersion() {
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            return v == null || v.isEmpty() ? BRAND : BRAND + " " + v;
+        } catch (PackageManager.NameNotFoundException e) {
+            return BRAND;
         }
     }
 }

@@ -66,11 +66,32 @@ pub struct Start {
     pub url: String,
 }
 
+impl Start {
+    /// A heading of the list (no URL): drawn as a separator, never focused nor chosen.
+    fn heading(title: &str) -> Start {
+        Start { name: title.to_string(), url: String::new() }
+    }
+
+    pub fn is_heading(&self) -> bool {
+        self.url.is_empty()
+    }
+}
+
 /// Every mission start and every checkpoint, one row each, in story order (each mission's start
 /// followed by its checkpoints).
 pub fn starts() -> Vec<Start> {
-    starts_of(&missions())
+    let mut out = starts_of(&missions());
+    // The cut levels (last in the list) under their heading.
+    let n = out.iter().filter(|s| crate::select_level::is_cut_map(s.url.split('#').next().unwrap_or(""))).count();
+    if n > 0 {
+        out.insert(out.len() - n, Start::heading(CUT_HEADING));
+    }
+    out
 }
+
+/// Title of the heading over the cut levels, in English in every language like the
+/// Extras page's CUT CONTENT tab.
+const CUT_HEADING: &str = "Cut content";
 
 fn starts_of(missions: &[Mission]) -> Vec<Start> {
     let mut out = Vec::new();
@@ -204,7 +225,9 @@ pub struct Nav {
 
 impl Nav {
     pub fn new(starts: Vec<Start>, visible: usize) -> Nav {
-        Nav { starts, focus: 0, top: 0, visible: visible.max(1), chosen: None, gear: Gear::Start, gear_shown: true, gear_column: 0, weapons: WEAPONS_DEFAULT }
+        let mut nav = Nav { starts, focus: 0, top: 0, visible: visible.max(1), chosen: None, gear: Gear::Start, gear_shown: true, gear_column: 0, weapons: WEAPONS_DEFAULT };
+        nav.off_heading(true);
+        nav
     }
 
     /// Rows `top`..`top + visible`.
@@ -221,6 +244,21 @@ impl Nav {
         self.starts.len()
     }
 
+    fn heading_at(&self, i: usize) -> bool {
+        self.starts.get(i).is_some_and(Start::is_heading)
+    }
+
+    /// The focus off a heading: one more row the way it went (`down`), round the list.
+    fn off_heading(&mut self, down: bool) {
+        let n = self.len();
+        for _ in 0..n {
+            if !self.heading_at(self.focus) {
+                return;
+            }
+            self.focus = if down { (self.focus + 1) % n } else { (self.focus + n - 1) % n };
+        }
+    }
+
     /// The focus stays visible.
     fn show_focus(&mut self) {
         let n = self.len();
@@ -235,7 +273,7 @@ impl Nav {
 
     /// The equipment page of row `i`, its Start level button focused.
     fn choose(&mut self, i: usize) {
-        if let Some(s) = self.starts.get(i) {
+        if let Some(s) = self.starts.get(i).filter(|s| !s.is_heading()) {
             self.chosen = Some((s.url.clone(), s.name.clone()));
             self.gear = Gear::Start;
             self.gear_shown = true;
@@ -306,37 +344,58 @@ impl Nav {
         let last = n.saturating_sub(1);
         match k {
             // Past the first row: the last one; past the last row: the first one.
-            NavKey::Up => self.focus = if self.focus == 0 { last } else { self.focus - 1 },
-            NavKey::Down => self.focus = if self.focus >= last { 0 } else { self.focus + 1 },
-            NavKey::PageUp => self.focus = self.focus.saturating_sub(self.visible),
-            NavKey::PageDown => self.focus = (self.focus + self.visible).min(last),
-            NavKey::Home => self.focus = 0,
-            NavKey::End => self.focus = last,
+            NavKey::Up => {
+                self.focus = if self.focus == 0 { last } else { self.focus - 1 };
+                self.off_heading(false);
+            }
+            NavKey::Down => {
+                self.focus = if self.focus >= last { 0 } else { self.focus + 1 };
+                self.off_heading(true);
+            }
+            NavKey::PageUp => {
+                self.focus = self.focus.saturating_sub(self.visible);
+                self.off_heading(self.focus == 0);
+            }
+            NavKey::PageDown => {
+                self.focus = (self.focus + self.visible).min(last);
+                self.off_heading(self.focus != last);
+            }
+            NavKey::Home => {
+                self.focus = 0;
+                self.off_heading(true);
+            }
+            NavKey::End => {
+                self.focus = last;
+                self.off_heading(false);
+            }
             NavKey::Wheel(steps) => {
                 let max_top = n.saturating_sub(self.visible) as i64;
                 // The wheel at the top of the list goes on to its bottom, and the other way round.
                 if steps < 0 && self.top == 0 && n > 0 {
                     self.top = max_top as usize;
                     self.focus = last;
+                    self.off_heading(false);
                     return Outcome::None;
                 }
                 if steps > 0 && self.top as i64 >= max_top && n > 0 {
                     self.top = 0;
                     self.focus = 0;
+                    self.off_heading(true);
                     return Outcome::None;
                 }
                 self.top = (self.top as i64 + steps as i64).clamp(0, max_top) as usize;
                 self.focus = self.focus.clamp(self.top, (self.top + self.visible).min(n).saturating_sub(1));
+                self.off_heading(self.focus == self.top);
                 return Outcome::None;
             }
             NavKey::Hover(v) => {
-                if v < self.visible && self.top + v < n {
+                if v < self.visible && self.top + v < n && !self.heading_at(self.top + v) {
                     self.focus = self.top + v;
                 }
                 return Outcome::None;
             }
             NavKey::Click(v) => {
-                if v < self.visible && self.top + v < n {
+                if v < self.visible && self.top + v < n && !self.heading_at(self.top + v) {
                     self.focus = self.top + v;
                     self.choose(self.focus);
                 }
@@ -1207,8 +1266,10 @@ impl Vm {
         let Some(nav) = self.improved.menu_boxes.select.nav.clone() else { return };
         let visible = nav.visible_rows();
         for (i, &row) in rows.iter().enumerate() {
-            let label = visible.get(i).map(|s| s.name.clone()).unwrap_or_default();
-            let shown = i < visible.len();
+            let heading = visible.get(i).is_some_and(Start::is_heading);
+            let label = visible.get(i).filter(|_| !heading).map(|s| s.name.clone()).unwrap_or_default();
+            // A heading is drawn after the rows (select_page_after_paint), not as a row.
+            let shown = i < visible.len() && !heading;
             self.set_prop(row, "bVisible", Value::Bool(shown));
             self.set_prop(row, "bNeverFocus", Value::Bool(!shown));
             self.set_prop(row, "Text", Value::Str(label));
@@ -1279,6 +1340,22 @@ impl Vm {
         self.select_color(c, rgba);
         self.select_draw_texture(page, c, r, glass);
         self.select_color(c, [255, 255, 255, 255]);
+    }
+
+    /// A heading in the place of row `i`: a line across the rows in the look of the menus' bands
+    /// (a white band outlined in black, as UCanvas::DrawMsgboxBackground draws them), its title
+    /// (if any) over it at the left in the game's label (XIIIWindow.DrawLabel: white box, black
+    /// border, black text in the menu font).
+    fn select_draw_heading(&mut self, page: ObjId, c: ObjId, i: usize, title: &str, (rx, ry): (f32, f32), scale: f32) {
+        let y = (ROW_Y + i as f32 * ROW_PITCH) * scale;
+        let mid = (y + ROW_H * scale / 2.0) * ry;
+        let band = [ROW_X * rx, mid - 3.0, ROW_W * rx, 6.0];
+        self.select_fill(page, c, band, [0, 0, 0, 255]);
+        self.select_fill(page, c, [band[0] + 2.0, mid - 1.0, band[2] - 4.0, 2.0], [255, 255, 255, 255]);
+        self.set_prop(c, "Style", Value::Byte(1));
+        if !title.is_empty() {
+            self.select_draw_label(page, c, [ROW_X + 12.0, y + 2.0 * scale, 0.0, (ROW_H - 4.0) * scale], title, (rx, ry), true);
+        }
     }
 
     /// The outline of `r` (pixels), `t` pixels thick, in `rgba`.
@@ -1369,6 +1446,11 @@ impl Vm {
         }
         let scale = self.page_scale_of(page);
         let (rx, ry) = (self.propr(page, "fRatioX").as_float(), self.propr(page, "fRatioY").as_float());
+        for (i, s) in nav.visible_rows().iter().enumerate() {
+            if s.is_heading() {
+                self.select_draw_heading(page, c, i, &s.name, (rx, ry), scale);
+            }
+        }
         if let (Some(_), Some(glass)) = (nav.scroll(), self.gui_local().map(|r| self.propr(r, "FondMenu").clone())) {
             let top = ROW_Y * scale;
             let height = ((ROWS - 1) as f32 * ROW_PITCH + ROW_H) * scale;
@@ -1438,6 +1520,38 @@ mod tests {
             checkpoints: (1..=cps).map(|i| (format!("{name} {i}"), format!("{name}#cp{i}"))).collect(),
         };
         starts_of(&[m("A", 0), m("B", 2), m("C", 3), m("D", 0), m("E", 1), m("F", 0), m("G", 0), m("H", 2), m("I", 0), m("J", 1)])
+    }
+
+    /// The Cut content heading is never focused nor chosen: the arrows, Home / End,
+    /// the pages, the wheel, the mouse and Enter go past it, round the list.
+    #[test]
+    fn the_cut_content_heading_is_skipped() {
+        // Bottom: the heading before the last row.
+        let mut rows = sample();
+        let n = rows.len();
+        rows.insert(n - 1, Start::heading(CUT_HEADING));
+        let last = rows.len() - 1;
+        let mut nav = Nav::new(rows.clone(), ROWS);
+        nav.key(NavKey::Up);
+        assert_eq!(nav.focus, last, "up from the first row: the cut level");
+        nav.key(NavKey::Up);
+        assert_eq!(nav.focus, last - 2, "up past the heading");
+        nav.key(NavKey::Down);
+        assert_eq!(nav.focus, last, "down past the heading");
+        nav.key(NavKey::Down);
+        assert_eq!(nav.focus, 0, "round to the first row");
+        nav.key(NavKey::End);
+        assert_eq!(nav.focus, last);
+        let at = last - 1 - nav.top;
+        nav.key(NavKey::Hover(at));
+        assert_eq!(nav.focus, last, "the mouse over the heading keeps the focus");
+        nav.key(NavKey::Click(at));
+        assert!(nav.chosen.is_none(), "a click on the heading chooses nothing");
+        nav.key(NavKey::Wheel(1));
+        assert_eq!(nav.focus, 0);
+        nav.focus = last - 2;
+        nav.key(NavKey::PageDown);
+        assert_eq!(nav.focus, last);
     }
 
     fn names(rows: &[Start]) -> Vec<&str> {

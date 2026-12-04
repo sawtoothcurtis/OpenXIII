@@ -41,12 +41,18 @@ fn packages(dir: &Path, extension: &str, classes: &[&str]) -> Vec<PathBuf> {
 
 fn files_of(game: &Path) -> Vec<Entry> {
     let system = openxiii_package::system_dir(game);
-    let pc = child_any_case(&system, "PC");
+    // The console prototypes keep their models in System/XBOX or System/PSX2, and the PS2
+    // builds name their folders StaticMeshesPSX2 and MapsPSX2.
+    let platform = ["PC", "XBOX", "PSX2"].iter().map(|d| child_any_case(&system, d)).find(|d| d.is_dir()).unwrap_or(system);
     let mut files = Vec::new();
     let mut add = |category, list: Vec<PathBuf>| files.extend(list.into_iter().map(|path| Entry { category, path }));
-    add("Objects", packages(&child_any_case(game, "StaticMeshes"), "usx", &[]));
-    add("Characters and weapons", packages(if pc.is_dir() { &pc } else { &system }, "u", &["SkeletalMesh", "StaticMesh"]));
-    add("Maps", packages(&child_any_case(game, "Maps"), "unr", &["StaticMesh", "SkeletalMesh"]));
+    for dir in ["StaticMeshes", "StaticMeshesPSX2"] {
+        add("Objects", packages(&child_any_case(game, dir), "usx", &[]));
+    }
+    add("Characters and weapons", packages(&platform, "u", &["SkeletalMesh", "StaticMesh"]));
+    for dir in ["Maps", "MapsPSX2"] {
+        add("Maps", packages(&child_any_case(game, dir), "unr", &["StaticMesh", "SkeletalMesh"]));
+    }
     files
 }
 
@@ -212,7 +218,16 @@ fn handle(state: &mut State, stream: &mut TcpStream, key: &str, host: &str) -> b
         "/open" => {
             // A package or a folder of packages anywhere on this computer (a modded map, another
             // copy of the game), listed under "Opened files".
-            let path = PathBuf::from(query(&q, "path").trim().trim_matches('"'));
+            let mut path = PathBuf::from(query(&q, "path").trim().trim_matches('"'));
+            // A console build's archive or disc image: unpacked next to the exports first.
+            if super::unpack::is_unpackable(&path) {
+                let folder = state.out.join("Unpacked").join(path.file_stem().unwrap_or_default());
+                if let Err(e) = super::unpack::unpack(&path, &folder) {
+                    respond(stream, "400 Bad Request", "text/plain", e.as_bytes());
+                    return true;
+                }
+                path = folder;
+            }
             match super::packages_of(&path) {
                 Ok(list) if !list.is_empty() => {
                     super::register_neighbours(&mut state.library, &path);
@@ -338,6 +353,14 @@ pub fn command(args: &[String]) -> Result<(), String> {
     };
     let out =
         out.unwrap_or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("Exports"))).unwrap_or_else(|| PathBuf::from("Exports")));
+    // A console archive or disc image (dropped on the tool): its packages are browsed unpacked.
+    let game = if super::unpack::is_unpackable(&game) {
+        let folder = out.join("Unpacked").join(game.file_stem().unwrap_or_default());
+        super::unpack::unpack(&game, &folder)?;
+        folder
+    } else {
+        game
+    };
     browse(&game, &out, open)
 }
 

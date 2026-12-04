@@ -327,6 +327,8 @@ pub struct HxAudio {
     /// Game folder and bank of the loaded map (LoadMapSounds).
     game_dir: std::path::PathBuf,
     map_bank: Option<String>,
+    /// The shared "Fix" bank was loaded from a replacement (a PS2 map's, see bank_file).
+    fix_replaced: bool,
     next_key: u64,
     /// Improved build's co-op: the waves each Unreal actor (a player who is not XIII) plays
     /// in place of XIII's voice, given to that actor's HX actors (`Engine::wave_swaps`).
@@ -435,6 +437,7 @@ impl HxAudio {
             str_sounds: HashMap::new(),
             game_dir: std::path::PathBuf::new(),
             map_bank: None,
+            fix_replaced: false,
             next_key: 1,
             actor_wave_swaps: HashMap::new(),
             effects: Vec::new(),
@@ -582,7 +585,22 @@ impl HxAudio {
     /// folder for the map banks.
     pub fn init_project(&mut self, game: &std::path::Path) -> Vec<String> {
         self.game_dir = game.to_path_buf();
+        self.fix_replaced = openxiii_package::bank_overrides_on();
         self.engine.load_banks(game, &["Fix"])
+    }
+
+    /// The shared "Fix" bank loaded again when a PS2 map's replacement starts or stops applying
+    /// (see bank_file): the PS2 map plays its own shared sounds, every other map and the menus
+    /// the game's.
+    pub fn follow_fix_replacement(&mut self) {
+        let on = openxiii_package::bank_overrides_on();
+        if on == self.fix_replaced || self.game_dir.as_os_str().is_empty() {
+            return;
+        }
+        self.fix_replaced = on;
+        self.engine.unload_bank("Fix");
+        let game = self.game_dir.clone();
+        self.engine.load_banks(&game, &["Fix"]);
     }
 
     /// Banks of a map without going through LoadSounds (tools): Fix then the map.
@@ -597,6 +615,7 @@ impl HxAudio {
     /// bank's spoken lines (+0x54, +0x88) become the names for PlayStrVoice.
     pub fn load_map_sounds(&mut self, title: &str) -> Vec<String> {
         self.unload_map_sounds();
+        self.follow_fix_replacement();
         // (language manager, GetLanguageId()) before loading.
         self.engine.language = language_id(&self.config.sound_language);
         let game = self.game_dir.clone();

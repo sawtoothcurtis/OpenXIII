@@ -10,7 +10,7 @@
 //!
 //! Custom's keys: RenderScale, MSAA, AnisotropicFiltering and ShadowQuality (the keys earlier
 //! versions wrote for Enhanced), and HudSize, ShadowDistance, EffectsAllAngles, SmoothFlares,
-//! RainDrops, Flashback, LoadingScreen, SharpMenus, SharpText, StoryRecaps, MenuSize, FieldOfView. A value missing or not
+//! RainDrops, Flashback, LoadingScreen, SharpMenus, SharpText, StoryRecaps, MenuSize, FieldOfView, SpeechBubbles. A value missing or not
 //! understood is Enhanced's.
 //!
 //! The faithful build has none of it: always Original.
@@ -92,6 +92,9 @@ pub struct Enhancements {
     /// Horizontal field of view of the world in degrees, one of [`FOV_CHOICES`]; [`FOV_ORIGINAL`]
     /// changes nothing. This machine's own choice, never the host's (display_format.rs).
     pub fov: u32,
+    /// A character's line drawn in a bubble over the speaker (speech_bubbles.rs). Off in every
+    /// mode unless the player chooses it in Custom.
+    pub speech_bubbles: bool,
 }
 
 /// The game's own field of view (the player controller's DefaultFOV, horizontal across 4:3).
@@ -107,6 +110,8 @@ impl Default for Enhancements {
 
 /// The boolean lines, in their bit order (packing).
 const BITS: usize = 10;
+/// Speech bubbles' bit (packing), after the field of view's.
+const SPEECH_BUBBLES_BIT: u32 = 56;
 
 impl Enhancements {
     /// The original game's look.
@@ -127,6 +132,7 @@ impl Enhancements {
         story_recaps: false,
         menus_scaled: false,
         fov: FOV_ORIGINAL,
+        speech_bubbles: false,
     };
 
     /// Graphics: Enhanced: every improvement on. The quality values are the ones earlier versions
@@ -149,6 +155,7 @@ impl Enhancements {
             story_recaps: true,
             menus_scaled: true,
             fov: FOV_ORIGINAL,
+            speech_bubbles: false,
         }
     }
 
@@ -189,6 +196,9 @@ impl Enhancements {
                 v |= 1 << (38 + i);
             }
         }
+        if self.speech_bubbles {
+            v |= 1 << SPEECH_BUBBLES_BIT;
+        }
         v
     }
 
@@ -215,6 +225,7 @@ impl Enhancements {
                 0 => FOV_ORIGINAL,
                 f => f,
             },
+            speech_bubbles: v & (1 << SPEECH_BUBBLES_BIT) != 0,
         }
     }
 
@@ -237,6 +248,7 @@ pub const KEY_SHARP_TEXT: &str = "SharpText";
 pub const KEY_STORY_RECAPS: &str = "StoryRecaps";
 pub const KEY_MENU_SIZE: &str = "MenuSize";
 pub const KEY_FIELD_OF_VIEW: &str = "FieldOfView";
+pub const KEY_SPEECH_BUBBLES: &str = "SpeechBubbles";
 
 /// Field of view of an ini text: one of [`FOV_CHOICES`] (a trailing degree sign allowed); anything
 /// else, `default`.
@@ -296,6 +308,7 @@ pub fn from_texts(get: &mut dyn FnMut(&str) -> Option<String>) -> Enhancements {
         shadow_quality: if shadow.is_some() { vs::shadow_quality_from_text(shadow.as_deref()) } else { d.shadow_quality },
         hud_size: hud_size_from_text(get(KEY_HUD_SIZE).as_deref(), d.hud_size),
         fov: fov_from_text(get(KEY_FIELD_OF_VIEW).as_deref(), d.fov),
+        speech_bubbles: toggle_from_text(get(KEY_SPEECH_BUBBLES).as_deref(), ["Off", "On"], d.speech_bubbles),
         ..d
     };
     let mut flags = d.flags();
@@ -319,6 +332,7 @@ pub fn to_texts(e: &Enhancements) -> Vec<(&'static str, String)> {
     for ((key, words), on) in TOGGLE_KEYS.iter().zip(e.flags()) {
         out.push((key, words[usize::from(on)].to_string()));
     }
+    out.push((KEY_SPEECH_BUBBLES, ["Off", "On"][usize::from(e.speech_bubbles)].to_string()));
     out
 }
 

@@ -1,9 +1,12 @@
 [package]
 name = "openxiii-update"
-description = "OpenXIII: tells the player at launch that a newer release exists"
+description = "OpenXIII: tells the player at launch that a newer release exists, and installs it on Windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+serde_json = "1"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security_Cryptography"] }

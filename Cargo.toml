@@ -6,7 +6,7 @@ exclude = ["crates/openxiii-android"]
 members = ["crates/openxiii-package", "crates/openxiii-assets", "crates/openxiii-script", "crates/openxiii-hx", "crates/openxiii-viewer", "crates/openxiii-vm", "crates/openxiii-cli", "crates/openxiii-mods", "crates/openxiii-update", "crates/openxiii-math", "crates/openxiii-soundbank"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/sawtoothcurtis/OpenXIII"

@@ -101,3 +101,25 @@ Example: every object of the game as FBX with TGA textures:
 ```
 oxiii export "C:\Games\XIII\StaticMeshes" Exports --format fbx --images tga
 ```
+
+## Prototype builds
+
+The browser and the exporter also read the prototype builds of XIII that were preserved: the
+Xbox builds from December 2002 to September 2003, the PlayStation 2 builds from May to
+September 2003, the PC multiplayer build of August 2003 and the PC level editor of July 2002.
+Each build writes its files in the format it had at the time (the format changed several times
+before the release): animations, objects and skeletons are read in every one of them, and the
+PlayStation 2 objects and characters are read from the display lists the PS2 draws, with the
+same points, faces, bones and weights as the Xbox builds of the same months.
+
+The console builds keep their files in one archive (`xboxgame.umd`, `PSX2GAME.UMD`) on the
+disc. Give that archive, or the disc image itself (`.iso`, `.bin`), to the browser (drop it on
+the program, or paste its path in **Open a file or folder**): it is unpacked into
+`Exports\Unpacked\<name>` and listed. From the command line:
+
+```
+oxiii unpack "<archive or disc image>" "<folder>"
+oxiii browse "<folder>"
+```
+
+In the browser, the Up and Down arrows go to the previous or next model of the list.

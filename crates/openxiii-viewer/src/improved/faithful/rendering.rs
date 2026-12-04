@@ -35,6 +35,12 @@ fn prepare_canvas_textures() {}
 
 fn resolve_canvas_textures(_pass: &mut openxiii_assets::material::Pass) {}
 
+fn canvas_single_copy(_uv: &[f32; 4]) -> bool {
+    false
+}
+
+fn clamp_single_copy_canvas(_pass: &mut openxiii_assets::material::Pass, _single_copy: bool) {}
+
 fn sample_enlarged_text(_point: bool, _glyph: bool, _enlarged: bool, _: openxiii_vm::video_settings::SessionGraphics) -> bool {
     false
 }
@@ -66,4 +72,9 @@ pub(crate) fn gamma_in_window(_graphics: openxiii_vm::video_settings::SessionGra
 
 fn screen_drops_allowed(_: openxiii_vm::video_settings::SessionGraphics) -> bool {
     false
+}
+
+/// The sea surface keeps the original's outer edge (see the improved build).
+fn sea_edge_reach(_mesh: &str, _in_water: bool, _: openxiii_vm::video_settings::SessionGraphics) -> Option<f32> {
+    None
 }

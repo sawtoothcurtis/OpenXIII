@@ -189,6 +189,10 @@ pub struct RenderView {
     pub serial: u64,
     /// DistanceFogColor (R, G, B, A) of CamLocation's zone if it has bForceClear.
     pub force_clear: Option<[u8; 4]>,
+    /// Ratio of the horizontal to the vertical tangent beyond the rectangle's own: 1 for every
+    /// Update of the game. Improved build: the opening comic panels' picture taken on a wide
+    /// window (improved/gui.rs, panel_shot_fov_begin) keeps a 4:3 window's height.
+    pub stretch: f32,
 }
 
 /// Path of the material, or "#n" for an object created by the script (render texture n).

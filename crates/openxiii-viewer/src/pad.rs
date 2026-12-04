@@ -233,6 +233,9 @@ impl Pads {
         let mut b = crate::choice_level::ButtonsMenu::default();
         for g in self.connected() {
             let y = g.axis_data(Axis::LeftStickY).map_or(0.0, |d| d.value());
+            let x = g.axis_data(Axis::LeftStickX).map_or(0.0, |d| d.value());
+            b.left |= g.is_pressed(Button::DPadLeft) || x < -0.5;
+            b.right |= g.is_pressed(Button::DPadRight) || x > 0.5;
             b.high |= g.is_pressed(Button::DPadUp) || y > 0.5;
             b.low_value |= g.is_pressed(Button::DPadDown) || y < -0.5;
             b.validate |= g.is_pressed(Button::South);

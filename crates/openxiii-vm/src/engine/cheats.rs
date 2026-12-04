@@ -1,4 +1,4 @@
-//! Cheats of the test builds (not in the original): Android's Edit panel and PC keys.
+//! Cheats of the test builds (not in the original): Android's Edit panel.
 //! Only the "cheats" build of oxiii-view (`cheats` feature) calls them; the normal build
 //! never touches these functions. Speed is `Vm::cheat_speed` (pawn_physics.rs).
 

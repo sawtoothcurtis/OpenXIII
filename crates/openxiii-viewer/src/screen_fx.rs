@@ -387,6 +387,14 @@ impl ScreenFxRenderer {
     /// Draws the passes: the starting surface is the scene texture, `target` is the
     /// screen buffer (width × height in pixels).
     pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, passes: &[FxPass], width: u32, height: u32) {
+        self.draw_with_halo(device, queue, encoder, target, passes, width, height, None);
+    }
+
+    /// As `draw`, but the passes that shrink the scene into the small halo textures read
+    /// `halo`'s scene texture (the same scene drawn smaller) instead of this one; the passes drawn
+    /// onto the scene texture are drawn onto both.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_halo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, passes: &[FxPass], width: u32, height: u32, halo: Option<&ScreenFxRenderer>) {
         use wgpu::util::DeviceExt;
         let mut current = FxTarget::Scene;
         let bytes = |verts: &[FxVertex], (w, h): (u32, u32)| -> Vec<u8> {
@@ -493,6 +501,11 @@ impl ScreenFxRenderer {
             };
             let view = view.clone();
             let pipeline = self.pipeline(device, key).clone();
+            let shrinking = matches!(current, FxTarget::Small | FxTarget::XboxSmall) && tex == 0;
+            // Halo source: its own scene texture (binding of its groups' first texture).
+            let halo_group = halo.filter(|_| shrinking).map(|h| &h.groups[key.0.min(MODES - 1) as usize][0]);
+            // A pass onto the scene texture is drawn onto the halo's too (the flash's grey veil).
+            let mirror = halo.filter(|_| current == FxTarget::Scene).map(|h| (h.view.clone(), bytes(&verts, (h.side, h.side))));
             // Vertices and indices go into the rings made at creation (a buffer is only created
             // if one pass alone is larger than its ring, which does not happen with the game's effects).
             let vertex_bytes = bytes(&verts, size);
@@ -529,7 +542,27 @@ impl ScreenFxRenderer {
                     }
                 }
             };
-            let group = &self.groups[key.0.min(MODES - 1) as usize][tex];
+            if let (Some((mview, mbytes)), None) = (&mirror, &index) {
+                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("effect: halo scene"), contents: mbytes, usage: wgpu::BufferUsages::VERTEX });
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("effect: halo scene"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: mview,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &self.groups[key.0.min(MODES - 1) as usize][tex], &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..verts.len() as u32, 0..1);
+            }
+            let group = halo_group.unwrap_or(&self.groups[key.0.min(MODES - 1) as usize][tex]);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("effect"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

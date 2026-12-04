@@ -9,7 +9,11 @@ pub fn configure() {
     const GAME_FEATURES: &[&str] = &["cheats", "improved", "mods"];
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&dir).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let commit = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "nogit".into());
+    // Sources without a repository (a `git archive` built elsewhere, such as the Linux package)
+    // take the commit from OXIII_SOURCE_COMMIT, so they meet the builds of the same commit.
+    println!("cargo:rerun-if-env-changed=OXIII_SOURCE_COMMIT");
+    let given = std::env::var("OXIII_SOURCE_COMMIT").ok().map(|c| c.trim().chars().take(12).collect::<String>()).filter(|c| c.len() == 12 && c.chars().all(|ch| ch.is_ascii_hexdigit()));
+    let commit = git(&["rev-parse", "--short=12", "HEAD"]).or(given).unwrap_or_else(|| "nogit".into());
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
     let mut features: Vec<String> = std::env::vars().filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(|f| f.to_ascii_lowercase())).filter(|f| GAME_FEATURES.contains(&f.as_str())).collect();
     features.sort();

@@ -992,6 +992,155 @@ impl Vm {
         }
     }
 
+    pub(crate) fn lockstep_dev_command(&mut self, rank: usize, command: &str) {
+        let (word, rest) = command.split_once(' ').unwrap_or((command, ""));
+        let rest = rest.trim();
+        let result = match word {
+            "endlevel" => match self.level {
+                Some(l) => format!("{:?}", self.call_named(l, "ServerTravel", vec![Value::Str(rest.to_string()), Value::Bool(true)]).map(|_| ())),
+                None => "no level".into(),
+            },
+            "kill" => {
+                let players = self.coop.players.clone();
+                players.iter().map(|&pc| format!("{:?}", self.call_named(pc, "Suicide", vec![]).map(|_| ()))).collect::<Vec<_>>().join(",")
+            }
+            // A save in slot N of each machine's own profile, at the last checkpoint.
+            "save" => format!("{}", self.engine.save.as_mut().is_some_and(|d| d.request_write_slot(rest.parse().unwrap_or(0), "Lockstep", true))),
+            // What the failure menu's Retry does: the last checkpoint loaded again.
+            "retry" => format!("{}", self.engine.save.as_mut().is_some_and(|d| d.launch_from_checkpoint(0, 3))),
+            "travel" => {
+                self.client_travel = Some((rest.to_string(), crate::travel::TRAVEL_ABSOLUTE, false));
+                "ok".into()
+            }
+            // A console command of this player, as their bindings or menus would run it.
+            "exec" => match self.coop.players.get(rank).copied() {
+                Some(pc) => {
+                    // As the player's own ConsoleCommand (the menus' path), not a typed cheat.
+                    let kept = std::mem::replace(&mut self.command_from_pc, true);
+                    let r = self.console_command_out(pc, rest);
+                    self.command_from_pc = kept;
+                    format!("{r:?}")
+                }
+                None => "no player".into(),
+            },
+            // A weapon given to this player ("give XIII.Beretta"), on every machine at this step.
+            "give" => match self.coop.players.get(rank).and_then(|&pc| self.prop(pc, "Pawn").as_object()) {
+                Some(pawn) => format!("{:?}", self.call_named(pawn, "GiveWeapon", vec![Value::Str(rest.to_string())]).map(|_| ())),
+                None => "no pawn".into(),
+            },
+            // "face DIST": this player's pawn put DIST units in front of the other player (the
+            // first and second players), at their height, turned to face them (comparison of
+            // how one player sees the other, split screen against LAN).
+            "face" => {
+                use openxiii_math::SimMath as _;
+                let dist: f32 = rest.parse().unwrap_or(300.0);
+                let other = usize::from(rank == 0);
+                let pawn = |vm: &Vm, r: usize| vm.coop.players.get(r).copied().and_then(|pc| vm.prop(pc, "Pawn").as_object().map(|p| (pc, p)));
+                match (pawn(self, rank), pawn(self, other)) {
+                    (Some((me, my_pawn)), Some((them, their_pawn))) => {
+                        let at = self.prop(their_pawn, "Location").as_vector();
+                        let yaw = self.prop(them, "Rotation").as_rotator()[1];
+                        let (s, c) = (yaw as f32 * std::f32::consts::PI / 32768.0).dsin_cos();
+                        let place = Value::vector(at[0] + c * dist, at[1] + s * dist, at[2]);
+                        let moved = self.call_named(my_pawn, "SetLocation", vec![place]).map(|v| v.as_bool());
+                        let face = Value::rotator(0, (yaw + 32768) & 0xffff, 0);
+                        self.set_prop(me, "Rotation", face.clone());
+                        self.set_prop(my_pawn, "Rotation", face);
+                        format!("{moved:?}")
+                    }
+                    _ => "no pawns".into(),
+                }
+            }
+            // "behind NAME DIST": this player's pawn put DIST units behind the actor NAME (a
+            // guard to take as a hostage, a body to carry), turned the way it faces.
+            "behind" => {
+                use openxiii_math::SimMath as _;
+                let (name, dist) = rest.split_once(' ').unwrap_or((rest, "60"));
+                let dist: f32 = dist.trim().parse().unwrap_or(60.0);
+                let target = self.actors.iter().copied().find(|&a| self.objects.get(a).and_then(|o| o.as_ref()).is_some_and(|o| o.name.eq_ignore_ascii_case(name)));
+                let me = self.coop.players.get(rank).copied().and_then(|pc| self.prop(pc, "Pawn").as_object().map(|p| (pc, p)));
+                match (target, me) {
+                    (Some(t), Some((pc, pawn))) => {
+                        let at = self.prop(t, "Location").as_vector();
+                        let yaw = self.prop(t, "Rotation").as_rotator()[1];
+                        let (s, c) = (yaw as f32 * std::f32::consts::PI / 32768.0).dsin_cos();
+                        let place = Value::vector(at[0] - c * dist, at[1] - s * dist, at[2]);
+                        let moved = self.call_named(pawn, "SetLocation", vec![place]).map(|v| v.as_bool());
+                        let face = Value::rotator(0, yaw & 0xffff, 0);
+                        self.set_prop(pc, "Rotation", face.clone());
+                        self.set_prop(pawn, "Rotation", face);
+                        format!("{moved:?}")
+                    }
+                    (None, _) => "no such actor".into(),
+                    _ => "no pawn".into(),
+                }
+            }
+            // "bring NAME DIST": the actor NAME (a guard) put DIST units in front of this player,
+            // its back turned to them (a hostage to take, someone to knock out from behind).
+            "bring" => {
+                use openxiii_math::SimMath as _;
+                let (name, dist) = rest.split_once(' ').unwrap_or((rest, "60"));
+                let dist: f32 = dist.trim().parse().unwrap_or(60.0);
+                let target = self.actors.iter().copied().find(|&a| self.objects.get(a).and_then(|o| o.as_ref()).is_some_and(|o| o.name.eq_ignore_ascii_case(name)));
+                let me = self.coop.players.get(rank).copied().and_then(|pc| self.prop(pc, "Pawn").as_object().map(|p| (pc, p)));
+                match (target, me) {
+                    (Some(t), Some((pc, pawn))) => {
+                        let at = self.prop(pawn, "Location").as_vector();
+                        let yaw = self.prop(pc, "Rotation").as_rotator()[1];
+                        let (s, c) = (yaw as f32 * std::f32::consts::PI / 32768.0).dsin_cos();
+                        let place = Value::vector(at[0] + c * dist, at[1] + s * dist, at[2]);
+                        let moved = self.call_named(t, "SetLocation", vec![place]).map(|v| v.as_bool());
+                        let away = Value::rotator(0, yaw & 0xffff, 0);
+                        self.set_prop(t, "Rotation", away.clone());
+                        if let Some(c) = self.prop(t, "Controller").as_object() {
+                            self.set_prop(c, "Rotation", away);
+                        }
+                        format!("{moved:?}")
+                    }
+                    (None, _) => "no such actor".into(),
+                    _ => "no pawn".into(),
+                }
+            }
+            // What the Video page's Enter does on its player's own machine (video_menu_apply):
+            // "graphics original|enhanced", "shadows N" (target side, 0 Auto).
+            "graphics" | "shadows" => {
+                if self.lockstep.as_ref().and_then(|l| l.local_rank) == Some(rank) {
+                    if word == "graphics" {
+                        let mode = crate::enhancements::GraphicsMode::parse(rest).unwrap_or(crate::enhancements::GraphicsMode::Original);
+                        self.set_graphics_mode(mode, None);
+                    } else {
+                        self.set_shadow_quality(rest.parse().unwrap_or(0));
+                    }
+                    "applied here".into()
+                } else {
+                    "the other machine's".into()
+                }
+            }
+            // "props CLASS PROP": that property of every live object of the class (read only), to
+            // see which player a setting reached.
+            "props" => {
+                let (class, prop) = rest.split_once(' ').unwrap_or((rest, ""));
+                let objects: Vec<ObjId> = (0..self.objects.len()).filter(|&o| self.objects[o].as_ref().is_some_and(|x| !x.name.starts_with("Default__")) && self.is_a(o, class)).collect();
+                objects.iter().map(|&o| format!("{}={:?}", self.objects[o].as_ref().map_or("", |x| x.name.as_str()), self.propr(o, prop.trim()))).collect::<Vec<_>>().join(" ")
+            }
+            // "ini SECTION KEY": this machine's settings value (User.ini, then System.ini).
+            "ini" => {
+                let (section, key) = rest.split_once(' ').unwrap_or((rest, ""));
+                let value = match self.config.as_mut() {
+                    Some(c) => match c.get_string(section, key.trim(), "User") {
+                        Some(v) => Some(v),
+                        None => c.get_string(section, key.trim(), "System"),
+                    },
+                    None => None,
+                };
+                format!("{value:?}")
+            }
+            _ => "unknown".into(),
+        };
+        let step = self.lockstep.as_ref().map_or(0, |l| l.step);
+        println!("lockstep: step {step}, player {} command \"{command}\": {result}", rank + 1);
+    }
+
     /// Each player's own settings on their objects, when those are new (a map's first step, a
     /// controller made again): their bindings in their UInput, their User.ini values on their
     /// controller, PlayerInput and HUD (the class defaults stay the host's on every machine).

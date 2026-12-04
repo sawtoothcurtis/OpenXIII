@@ -51,6 +51,10 @@ pub struct Coop {
     /// Gamepad buttons of each player held while their menu was open (bits): not given to the
     /// game until released, so the press that closes the menu does not also crouch or jump.
     pub(crate) pad_hold: Vec<u16>,
+    /// Lockstep co-op: the root windows (XIIIRootWindow) whose menu was opened as a gamepad
+    /// player's console menu (`coop_menu_platform`): as in split screen, that menu takes no mouse
+    /// (gui.rs gui_without_mouse). Written in the steps only, the same on every machine.
+    pub(crate) session_console_menus: Vec<ObjId>,
     /// A story gift is being repeated for the other players.
     pub(crate) sharing: bool,
     /// Intro sounds (coop_intro_sound): the actor that played the opening sound, and the
@@ -627,10 +631,15 @@ impl Vm {
         // Lockstep co-op: the player's own gamepad settings, on every machine.
         let settings = self.lockstep_pad_settings(slot).unwrap_or(self.gamepad_players[slot.min(crate::gamepad_config::PLAYERS - 1)]);
         // Their own aim assist (gamepad_config.rs). Lockstep co-op: the aim assist of the device
-        // each player uses comes in their own commands (aim_device.rs, `PlayerCmd::aim`), the
-        // gamepad's when they take it, the keyboard's when they leave it.
+        // each player uses also comes in their own commands (aim_device.rs, `PlayerCmd::aim`),
+        // the gamepad's when they take it, the keyboard's when they leave it. A player other than
+        // the first whose command carries their gamepad (only while they play with it,
+        // lockstep.rs `cmd_pad`) takes it here too, from their own gamepad settings, as the
+        // second player in split screen: after a reload of the configuration (a menu's Retry,
+        // aim_config_reloaded) it comes back in the same step on every machine, not two steps
+        // later with the next command (measured: USA01's mission-failure menu, steps 3004-3005).
         let lockstep = self.lockstep.is_some();
-        if !lockstep {
+        if !lockstep || true {
             self.other_pad_aim(pc, slot, settings.aim_assist);
         }
         if self.coop.pad_words.len() <= slot {
@@ -806,8 +815,27 @@ impl Vm {
     /// console Controls page (XIIIMenuInGame: XIIIMenuInGameControlsWindow when CurrentPF > 0), which
     /// the PC game does not ship: that one opens the PC Controls page instead (the page with the
     /// Gamepad entry). Some(result) when the call was redirected.
+    /// Lockstep co-op: the same menus as split screen. A player other than the first whose
+    /// device in use is the gamepad (their step command carries it, lockstep.rs `cmd_pad`: the
+    /// same on every machine) gets the console menu; on the keyboard and mouse they keep the PC
+    /// menu (with their own mouse, gui.rs gui_without_mouse).
     fn coop_menu_platform(&mut self, f: FuncId, this: ObjId, args: &[Option<Value>]) -> Option<Value> {
-        if self.functions[f].name != "OpenMenu" || !self.is_a(this, "XIIIRootWindow") || !self.gui_without_mouse(this) {
+        if self.functions[f].name != "OpenMenu" || !self.is_a(this, "XIIIRootWindow") {
+            return None;
+        }
+        let session = self.lockstep_console_menu(this);
+        match session {
+            Some(true) if !self.coop.session_console_menus.contains(&this) => self.coop.session_console_menus.push(this),
+            Some(false) => {
+                self.coop.session_console_menus.retain(|&r| r != this);
+                // Lockstep co-op: a player back on the keyboard and mouse gets the PC menu again.
+                if self.prop(this, "CurrentPF").as_int() == CONSOLE_PLATFORM {
+                    self.set_prop(this, "CurrentPF", Value::Int(0));
+                }
+            }
+            _ => {}
+        }
+        if !session.unwrap_or_else(|| self.gui_without_mouse(this)) {
             return None;
         }
         if self.prop(this, "CurrentPF").as_int() != CONSOLE_PLATFORM {
@@ -823,6 +851,19 @@ impl Vm {
         let mut pc_args = args.to_vec();
         pc_args[0] = Some(Value::Str(PC_CONTROLS_PAGE.into()));
         self.call(f, this, pc_args).ok().map(|(v, _)| v)
+    }
+
+    /// Lockstep co-op, during a step: whether the menu of root window `ctrl` is a gamepad
+    /// player's (not the first player's, as in split screen, and their command of this step
+    /// carries their gamepad: the simulation's gamepad of their rank, lockstep.rs
+    /// lockstep_begin_step). None outside a session or a step.
+    fn lockstep_console_menu(&self, ctrl: ObjId) -> Option<bool> {
+        if self.lockstep.is_none() || !self.engine.client.session_graphics.in_step {
+            return None;
+        }
+        let owner = self.propr(ctrl, "ViewportOwner").as_object()?;
+        let rank = self.coop.players.iter().position(|&pc| self.propr(pc, "Player").as_object() == Some(owner))?;
+        Some(rank > 0 && self.pads.states.get(rank).is_some_and(Option::is_some))
     }
 
     /// Script calls that co-op answers itself. `None`: the script runs as usual.

@@ -1299,7 +1299,7 @@ mod tests {
         let (tex, x, y, w, h) = MODS_ONOMATOPOEIA;
         assert_eq!((tex, w, h), ("XIIIMenuStart.Controle_PC.clapclap", 128.0, 64.0));
         assert!(x >= 0.0 && x + w <= 640.0 && y >= 0.0 && y + h <= 480.0);
-        assert_eq!(crate::added_text::text("int", MODS_LABEL.2), "Mods");
+        assert_eq!(crate::added_text::text("int", MODS_LABEL.2), "Extras");
     }
 }
 

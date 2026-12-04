@@ -69,8 +69,7 @@ end)
 - `who` is found as in the toml (`find` gives the actor or nil): try `log(tostring(find("Visitor")))`.
 - A character of the map may be there only for a while: on Plage01, Janet (Pam) is only there
   during the opening scene, so `on("near", "Pam", ...)` never fires once XIII can move.
-- The game window keeps F3 to F9 and F11 (co-op character screen, cheats of the
-  test builds): a `"key"` event on one of them never runs, and the log says so. Free keys: K, L,
+- The game window keeps F3, F4, F8 and F9 (co-op character screen and its own use): a `"key"` event on one of them never runs, and the log says so. Free keys: K, L,
   J, H, U, O, P, Insert, NumPad2 to NumPad9.
 - The names of the map's events are in the catalog (`Mods/_Guide/names/events.md`).
 - A function that fails writes its file and line in `Mods/mods-log.txt`; the others go on.

@@ -216,11 +216,22 @@ impl Vm {
     /// srand(rdtsc >> 32) again (`hx_srand_clock`). Returns whether the clock was
     /// used.
     pub fn seed_from_clock(&mut self) -> bool {
+        if Self::fixed_seed_wanted() {
+            return false;
+        }
         // msvcr70's time() is a 32-bit time_t.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.seed = now as u32;
         self.hx_srand_clock = true;
         true
+    }
+
+    pub fn fixed_seed_wanted() -> bool {
+        false
+    }
+
+    pub fn clock_seed_forced() -> bool {
+        false
     }
 
     /// The seeds a lockstep session starts from (the host's, sent to the guest): the game
@@ -1459,6 +1470,7 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
                 filter_texture: if given(9) { crate::canvas::material_path(&args[9]) } else { String::new() },
                 serial: vm.render_serial,
                 force_clear,
+                stretch: 1.0,
             };
             let size = (view.rect[2].max(1) as u32, view.rect[3].max(1) as u32);
             let (rotation, fov) = (view.rotation, view.fov);
@@ -2095,7 +2107,17 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
             let trace_actors = if supplied.get(4) == Some(&true) { args[4].as_bool() } else { vm.propr(this, "bCollideActors").as_bool() };
             let extent = if supplied.get(5) == Some(&true) { args[5].as_vector() } else { [0.0; 3] };
             let want_material = supplied.get(6) == Some(&true);
-            let additional = if supplied.get(7) == Some(&true) { args[7].as_int() as u32 } else { 0 };
+            #[allow(unused_mut)]
+            let mut additional = if supplied.get(7) == Some(&true) { args[7].as_int() as u32 } else { 0 };
+            // Mods build, PlayStation 2 map: a weapon's hand-to-hand trace as the PS2 build traces
+            // it. The final XIIIWeapon traces blows with 65536 alone (RealTraceFire,
+            // RealTraceAltFire), the PS2's with 16384 | 65536 (16384 alone for the alternate
+            // blow): its blows go through the actors that bCanShootThroughWithRayCastingWeapon
+            // lets through, like every other trace (a trigger in front of a counter, on a PS2 map).
+            #[cfg(feature = "mods")]
+            if vm.ps2_map && additional == 0x10000 && vm.is_a(this, "XIIIWeapon") {
+                additional |= 0x4000;
+            }
             let mut flags = if trace_actors { 0xbf } else { 0x86 };
             // The Material pointer (the parameter's or a local variable) is never null
             // TRACE_Material (0x1000) is always requested.

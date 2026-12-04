@@ -1,7 +1,7 @@
 # OpenXIII
 
 An open-source reimplementation of **XIII** (Ubisoft, 2003), reverse-engineered from the original PC game.
-Runs on Windows and Android.
+Runs on Windows and Android, and on Linux and Steam Deck with Proton.
 
 You need your own copy of the PC version (Steam or GOG): OpenXIII contains none of the game's files.
 
@@ -21,6 +21,7 @@ Not affiliated with or endorsed by Ubisoft.
 - Controller support, with its own settings and the console versions' aim assist.
 - Android port, with touch controls or a controller.
 - Modding API (TOML and Lua), with examples and [documentation](docs/modding/README.md).
+- Extras: cut levels (Bar fight) rebuilt from your own copy of the XIII PS2 build (22 May 2003).
 
 ## Install
 
@@ -31,6 +32,11 @@ Not affiliated with or endorsed by Ubisoft.
    - [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-windows.zip): the original game only, without enhancements or mods.
 2. Run `XIII.exe` and select your original game's folder (`XIII` or its `System` folder).
 
+**Linux and Steam Deck**
+
+Unzip a Windows zip, add its `XIII.exe` to Steam as a non-Steam game and force a Proton version in its
+compatibility settings. The first time, select your original game's folder.
+
 **Android** (64-bit)
 
 1. Copy your original game's folder to the phone.
@@ -39,7 +45,7 @@ Not affiliated with or endorsed by Ubisoft.
 3. Open OpenXIII and pick that folder.
 
 Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or the app's storage (Android). The game checks for
-updates at startup.
+updates at startup; on Windows, "Download and install" installs the new release and restarts the game.
 
 ## Modding tools
 
@@ -51,7 +57,8 @@ browser (turn them, play the characters' animations) and exports them: static me
 with their skeleton and animations, and textures, in OBJ, glTF/GLB, FBX, BVH, PSK/PSA (Unreal
 ActorX) or ASE (XIIIEd), at real size or in game units. It only reads the game's files and never
 changes them; the models and textures belong to Ubisoft, so use them for personal projects and
-mods only. Documentation: [docs/model-export.md](docs/model-export.md); build it yourself with
+mods only. It also opens the preserved prototype builds (Xbox and PS2 discs or `.umd` archives,
+the PC multiplayer beta, the 2002 editor), PS2 characters included. Documentation: [docs/model-export.md](docs/model-export.md); build it yourself with
 `scripts\xiiimodels\build.ps1`.
 
 **XIIIEd Kit** (`XIIIEd-Kit-windows.zip`) is for levels made with XIIIEd, the original game's
@@ -85,7 +92,7 @@ Tests: `cargo test`, with `OXIII_GAME` set to the game's folder.
 
 ## Credits
 
-OpenXIII was developed by Claude Code.
+OpenXIII was developed by Claude (Anthropic), with Claude Code: Claude is the author of its commits.
 
 ## License
 

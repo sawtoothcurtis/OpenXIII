@@ -12,7 +12,8 @@
 //! ```
 //!
 //! Discovery never fails as a whole: a malformed `mod.toml` produces an error for that mod (file,
-//! line, what is wrong) and the mod is skipped; a sub-folder without `mod.toml` produces a warning.
+//! line, what is wrong) and the mod is skipped. A sub-folder without `mod.toml` that holds the
+//! game's own kinds of files is a classic XIII mod ([`classic`]); any other produces a warning.
 //! A missing or empty Mods folder means no mods.
 
 use std::collections::HashMap;
@@ -125,9 +126,12 @@ pub(crate) fn check_gltf_tree(doc: &gltf::Document) -> Result<Vec<Option<usize>>
 }
 
 pub mod behaviour;
+pub mod classic;
 pub mod content;
+pub mod cut_content;
 pub mod defaults;
 pub mod dialogue;
+pub mod installed;
 pub mod log;
 pub mod looks;
 pub mod maps;
@@ -145,7 +149,7 @@ pub mod names_doc;
 pub mod when;
 #[cfg(test)]
 mod hostile_tests;
-pub use defaults::{collect_overrides, DefaultOverride, ModValue};
+pub use defaults::{collect_overrides, DefaultOverride, ModValue, SelectLevelEntry};
 pub use placement::{Edit, MapEdit};
 /// The toml crate the mods' files are read with (the scripts' `change` gives it a table).
 pub use toml;
@@ -210,6 +214,8 @@ pub struct Mod {
     pub arms: Vec<own_arms::OwnArms>,
     /// The mod's new classes (`[classes.<Name>]`).
     pub new_classes: Vec<new_classes::NewClass>,
+    /// Its maps listed by Select level (`[map.<Map>.select_level]`).
+    pub select_levels: Vec<SelectLevelEntry>,
     /// The mod's Lua scripts (`scripts/*.lua`), in name order.
     pub scripts: Vec<scripts::ScriptFile>,
 }
@@ -394,6 +400,9 @@ pub struct Discovery {
     pub problems: Vec<Problem>,
     /// Folder names of the mods skipped because they are turned off (DISABLED_FILE).
     pub disabled: Vec<String>,
+    /// Classic XIII mods (folders of game files without `mod.toml`), turned on, sorted by folder
+    /// name.
+    pub classic: Vec<classic::ClassicMod>,
 }
 
 /// Two mods that set the same thing: the later one (folder order) wins at load time.
@@ -545,11 +554,26 @@ pub struct Listing {
     pub name: String,
     pub version: String,
     pub enabled: bool,
+    pub kind: ListingKind,
 }
 
-/// The mods of `folder` with a readable mod.toml, sorted by folder name, turned off or not (only
-/// the manifest is read: listing is cheap and never loads the mods' files). The examples and the
-/// guide inside it are not listed ([`is_reserved_folder`]).
+/// What a row of the Mods page is.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ListingKind {
+    /// A mod with a mod.toml (or a built-in entry).
+    #[default]
+    Mod,
+    /// A classic XIII mod of the Mods folder: its files (path inside the mod).
+    Classic { files: Vec<String> },
+    /// Changes made straight in the game folder ([`installed::Entry`]); `folder_name` is the
+    /// entry's line in the list of mods turned off.
+    InGame(installed::Entry),
+}
+
+/// The mods of `folder` with a readable mod.toml and the classic mods, sorted by folder name,
+/// turned off or not (only the manifest, or the names of a classic mod's files, are read:
+/// listing is cheap and never loads the mods' files). The examples and the guide inside it are
+/// not listed ([`is_reserved_folder`]).
 pub fn list_mods(folder: &Path) -> Vec<Listing> {
     let disabled = read_disabled(folder);
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
@@ -562,8 +586,14 @@ pub fn list_mods(folder: &Path) -> Vec<Listing> {
                 return None;
             }
             let file = e.path().join(MANIFEST);
+            let enabled = !is_disabled(&disabled, &folder_name);
+            if !file.is_file() {
+                let c = classic::read(&folder_name, &e.path())?;
+                let files = c.files.into_iter().map(|f| f.rel).collect();
+                return Some(Listing { enabled, name: folder_name.clone(), folder_name, version: String::new(), kind: ListingKind::Classic { files } });
+            }
             let info = parse_manifest(&std::fs::read_to_string(&file).ok()?, &file).ok()?;
-            Some(Listing { enabled: !is_disabled(&disabled, &folder_name), folder_name, name: info.name, version: info.version })
+            Some(Listing { enabled, folder_name, name: info.name, version: info.version, kind: ListingKind::Mod })
         })
         .collect();
     out.sort_by(|a, b| a.folder_name.cmp(&b.folder_name));
@@ -666,6 +696,7 @@ fn read_mod_files(dir: &Path, manifest: &Path, text: &str, mod_name: &str) -> de
                 all.models.extend(f.models);
                 all.arms.extend(f.arms);
                 all.new_classes.extend(f.new_classes);
+                all.select_levels.extend(f.select_levels);
                 all.problems.extend(f.problems);
             }
             Err(e) => all.problems.push(Problem::Error { file, line: None, message: format!("cannot read file: {e}; file skipped") }),
@@ -819,7 +850,10 @@ fn discover_with(folder: &Path, disabled: Vec<String>) -> Discovery {
         }
         let file = dir.join(MANIFEST);
         if !file.is_file() {
-            out.problems.push(Problem::Warning { path: dir, message: format!("no {MANIFEST}, folder ignored") });
+            match classic::read(&folder_name, &dir) {
+                Some(c) => out.classic.push(c),
+                None => out.problems.push(Problem::Warning { path: dir, message: format!("no {MANIFEST}, folder ignored") }),
+            }
             continue;
         }
         let text = match std::fs::read_to_string(&file) {
@@ -848,6 +882,7 @@ fn discover_with(folder: &Path, disabled: Vec<String>) -> Discovery {
                     models: f.models,
                     arms: f.arms,
                     new_classes: f.new_classes,
+                    select_levels: f.select_levels,
                     scripts,
                 });
             }
@@ -897,6 +932,35 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].name.as_str(), l[0].version.as_str(), l[0].enabled), ("Example", "1.0.0", true));
         assert_eq!((l[1].name.as_str(), l[1].version.as_str(), l[1].enabled), ("Second", "2.0", false));
+    }
+
+    /// A folder of game files without mod.toml is a classic mod: listed under its folder name,
+    /// loaded when on, skipped when turned off. Negative control: a folder of other files is
+    /// still ignored with a warning.
+    #[test]
+    fn classic_mods_are_listed_and_can_be_turned_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_mod(tmp.path(), "a", VALID);
+        let bar = tmp.path().join("MyMap");
+        fs::create_dir_all(bar.join("Maps")).unwrap();
+        fs::write(bar.join("Maps").join("MyMap.unr"), b"map").unwrap();
+        fs::write(bar.join("MyPackage.u"), b"u").unwrap();
+        fs::create_dir_all(tmp.path().join("notes")).unwrap();
+        fs::write(tmp.path().join("notes").join("readme.txt"), b"text").unwrap();
+        let d = discover(tmp.path());
+        assert_eq!(d.mods.len(), 1);
+        assert_eq!(d.classic.len(), 1);
+        assert_eq!(d.classic[0].folder_name, "MyMap");
+        assert_eq!(d.classic[0].files.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["Maps/MyMap.unr", "MyPackage.u"]);
+        assert_eq!(d.problems.len(), 1, "{:?}", d.problems);
+        let l = list_mods(tmp.path());
+        assert_eq!(l.iter().map(|m| (m.folder_name.as_str(), m.enabled)).collect::<Vec<_>>(), [("MyMap", true), ("a", true)]);
+        assert_eq!(l[0].kind, ListingKind::Classic { files: vec!["Maps/MyMap.unr".into(), "MyPackage.u".into()] });
+        write_disabled(tmp.path(), &["mymap".into()]).unwrap();
+        let d = discover(tmp.path());
+        assert!(d.classic.is_empty());
+        assert_eq!(d.disabled, ["MyMap"]);
+        assert!(!list_mods(tmp.path())[0].enabled);
     }
 
     /// Only the mods in the Mods folder count: the examples (Mods\_Examples), the guide

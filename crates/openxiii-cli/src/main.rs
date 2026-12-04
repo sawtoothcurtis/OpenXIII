@@ -183,6 +183,7 @@ Press Enter to close.");
             }
         },
         "hxrun" => match args.get(2) {
+            _ if false => unreachable!(),
             Some(map) => match args.get(3) {
                 Some(handler) => hx_run(path, map, handler, args.get(4).and_then(|s| s.parse().ok()).unwrap_or(3.0), &args[5.min(args.len())..]),
                 None => {
@@ -319,6 +320,7 @@ Press Enter to close.");
         },
         "export" => export::command(path, &args[2..]),
         "export-list" => export::list(path),
+        "unpack" => export::unpack::command(path, &args[2..]),
         "meshes" => meshes(path, args.get(2).map(Path::new)),
         "skeletal" => skeletal(path, args.get(2).map(Path::new)),
         "anims" => anims(path),
@@ -1713,6 +1715,7 @@ fn pose(game: &Path, mesh_path: &str, sequence: &str, frame: f32, out: &Path) ->
         .or_else(|| sequence.parse().ok())
         .ok_or_else(|| format!("unknown sequence; available: {}", names.join(", ")))?;
     let pkg = &loaded.package;
+    let mesh_bone_name = |n: i32| bone_names.get(mesh.bones.iter().position(|b| b.name == n).unwrap_or(0)).cloned().unwrap_or_default();
     // The pose the engine computes (the exports' sampling).
     let set = export::anim::Animations { animation: anim.clone(), package: pkg.clone(), sequences: names.clone(), label: String::new(), package_name: String::new(), default: true };
     let points = mesh.pose_stored(&export::anim::engine_locals(&mesh, &export::anim::link(&bone_names, &set), &set, seq, frame));

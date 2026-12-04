@@ -86,6 +86,62 @@ fn prepare_canvas_textures() {
     crate::onomatopoeias::kick();
 }
 
+/// Improved build: whether a Canvas primitive's texture coordinates (u1, v1, u2, v2) stay within
+/// one copy of its texture (0..1 on both axes, either direction).
+fn canvas_single_copy(uv: &[f32; 4]) -> bool {
+    // A little over a texel of a 1024-texel texture: rounding of USize-based coordinates.
+    const SLACK: f32 = 1.0 / 1024.0;
+    uv.iter().all(|c| (-SLACK..=1.0 + SLACK).contains(c))
+}
+
+/// Improved build: a Canvas batch whose primitives each show at most one copy of the texture reads
+/// it clamped to its edges instead of wrapped. With wrapping (the texture's default UClampMode /
+/// VClampMode TC_Wrap, as D3DDrv sets it), bilinear filtering at the picture's border blends in
+/// the opposite border: a line along each edge, as wide as half a texel on screen, so it grows with
+/// the upscale (the menus' comic panels at 1440p and 2160p). Clamping changes only the samples
+/// that fall outside 0..1, i.e. that half-texel band. Only the stages read through the primitive's
+/// own coordinates (texture coordinate set 0, no texture transform) are clamped: a panner or any
+/// transformed stage keeps its addressing, and so does every primitive drawing a repeated texture.
+fn clamp_single_copy_canvas(pass: &mut openxiii_assets::material::Pass, single_copy: bool) {
+    use openxiii_assets::material::d3d::{TADDRESS_CLAMP, TADDRESS_WRAP};
+    if !single_copy {
+        return;
+    }
+    for st in pass.stages.iter_mut().take(pass.stages_used) {
+        let own_coordinates = st.tex_coord_index == 0 && st.transform_flags == 0 && !st.use_matrix;
+        if own_coordinates && matches!(st.texture, Some(TexRef::Bitmap(_))) {
+            for a in &mut st.address[..2] {
+                if *a == TADDRESS_WRAP {
+                    *a = TADDRESS_CLAMP;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn single_copy_canvas_tiles_read_their_texture_clamped() {
+    use openxiii_assets::material::{d3d, Pass, TexRef};
+    assert!(canvas_single_copy(&[0.0, 0.0, 1.0, 1.0]));
+    assert!(canvas_single_copy(&[1.0, 0.0, 0.0, 1.0]));
+    assert!(canvas_single_copy(&[0.25, 0.5, 0.75, 1.0005]));
+    assert!(!canvas_single_copy(&[0.0, 0.0, 2.0, 1.0]));
+    assert!(!canvas_single_copy(&[-0.5, 0.0, 0.5, 1.0]));
+    let mut pass = Pass::default();
+    pass.stages_used = 2;
+    pass.stages[0].texture = Some(TexRef::Bitmap("XIIIMenuStart.conspiracygris".into()));
+    pass.stages[0].address = [d3d::TADDRESS_WRAP, d3d::TADDRESS_WRAP, d3d::TADDRESS_CLAMP];
+    pass.stages[1] = pass.stages[0].clone();
+    pass.stages[1].use_matrix = true;
+    let mut tiled = pass.clone();
+    clamp_single_copy_canvas(&mut tiled, false);
+    assert_eq!(tiled, pass);
+    clamp_single_copy_canvas(&mut pass, true);
+    assert_eq!(pass.stages[0].address, [d3d::TADDRESS_CLAMP; 3]);
+    assert_eq!(pass.stages[1].address[..2], [d3d::TADDRESS_WRAP; 2]);
+}
+
 fn resolve_canvas_textures(pass: &mut openxiii_assets::material::Pass) {
     if crate::onomatopoeias::active() {
         for st in pass.stages.iter_mut() {
@@ -203,4 +259,19 @@ pub(crate) fn gamma_in_window(_graphics: openxiii_vm::video_settings::SessionGra
 /// screen_drops.rs): the Enhancements page's Rain drops.
 fn screen_drops_allowed(graphics: openxiii_vm::video_settings::SessionGraphics) -> bool {
     graphics.enhancements().rain_drops
+}
+
+/// The sea surface of Plage01, the only map that places it.
+const SEA_SURFACE_MESH: &str = "StaticPlage2.PL_sea04";
+/// Its south edge was about 8000 units from the bay's net; the scenery beyond is within this.
+const SEA_EDGE_REACH: f32 = 20000.0;
+
+/// Plage01's sea surface (StaticPlage2.PL_sea04) seen from under the water: its outer edge stops
+/// short of the far scenery, and through that gap the sky, which the water's fog does not cover,
+/// showed as a thin bright line along the horizon (also in the original game). Graphics
+/// Enhanced, for a view under water only (above it the sea keeps the original's horizon): how
+/// far the vertices on the mesh's outer edge are moved outwards, so that the surface goes on
+/// under the scenery and closes the gap.
+fn sea_edge_reach(mesh: &str, in_water: bool, graphics: openxiii_vm::video_settings::SessionGraphics) -> Option<f32> {
+    (in_water && graphics.enhanced() && mesh.eq_ignore_ascii_case(SEA_SURFACE_MESH)).then_some(SEA_EDGE_REACH)
 }

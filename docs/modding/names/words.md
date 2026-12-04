@@ -110,7 +110,7 @@ Each item of `then = [ … ]` of `[[map.<Map>.when]]`: `{ <action> = … }`.
 
 ## Key names
 
-The setting `key = "…"` of a `[[shortcut]]` block (the cheat build of the game already uses F5, F6, F7 and F11).
+The setting `key = "…"` of a `[[shortcut]]` block.
 
 `F1`, `F2`, `F3`, `F4`, `F5`, `F6`, `F7`, `F8`, `F9`, `F10`, `F11`, `F12`, `A … Z`, `0 … 9`, `NumPad0 … NumPad9`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`
 
