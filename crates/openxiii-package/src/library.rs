@@ -25,13 +25,6 @@ pub fn set_extra_files(files: Vec<(String, PathBuf)>) {
     let _ = EXTRA.set(files);
 }
 
-/// Whether a package file is from the PlayStation 2 version (version 100, licensee 52).
-fn ps2_package(path: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 8];
-    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head[..4] == [0xC1, 0x83, 0x2A, 0x9E] && u16::from_le_bytes([head[6], head[7]]) == 52
-}
-
 /// The script packages (`.u`) among the registered files: a mod's own classes.
 pub fn extra_script_packages() -> Vec<PathBuf> {
     EXTRA.get().into_iter().flatten().map(|(_, p)| p).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("u"))).cloned().collect()
@@ -46,36 +39,22 @@ fn extra_file(name: &str) -> Option<&'static PathBuf> {
 /// game's Paths list it) and the registered files (the mods' maps); else the Maps folder's
 /// path (which the caller then reports as missing).
 pub fn map_path(game: &Path, file: &str) -> PathBuf {
-    map_path_in(game, file, crate::overlay::get())
-}
-
-/// [`map_path`] with the classic mods' maps of `overlay` first (in Maps, then MapsUser), and
-/// without the game's maps it hides.
-fn map_path_in(game: &Path, file: &str, overlay: Option<&crate::overlay::Overlay>) -> PathBuf {
     let file = if file.contains('.') { file.to_string() } else { format!("{file}.unr") };
     let own = game.join("Maps").join(&file);
-    let usable = |p: &Path| p.is_file() && !overlay.is_some_and(|o| o.is_hidden(p));
-    // A map turned off on the Mods page is not found (the caller reports it missing).
-    let own = if overlay.is_some_and(|o| o.is_hidden(&own)) { game.join("Maps").join(format!("{file} (turned off on the Mods page)")) } else { own };
-    if let Some(o) = overlay {
-        if let Some(p) = ["Maps", "MapsUser"].iter().find_map(|d| o.replacement(&game.join(d).join(&file))) {
-            return p.clone();
-        }
-    }
-    if usable(&own) {
+    if own.is_file() {
         return own;
     }
     // A layout that moves the maps (XIII+ puts them in Maps\BaseSP and Maps\BaseMP): the folders
     // the original searches for maps, in its order.
     let ext = file.rsplit_once('.').map_or("unr", |(_, e)| e).to_ascii_lowercase();
-    if let Some(found) = search_paths(game).into_iter().filter(|(_, e)| *e == ext).map(|(d, _)| crate::child_any_case(&d, &file)).find(|p| usable(p)) {
+    if let Some(found) = search_paths(game).into_iter().filter(|(_, e)| *e == ext).map(|(d, _)| crate::child_any_case(&d, &file)).find(|p| p.is_file()) {
         return found;
     }
     if EXTRA.get().is_none() {
         return own;
     }
     let user = game.join("MapsUser").join(&file);
-    if usable(&user) {
+    if user.is_file() {
         return user;
     }
     let stem = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s);
@@ -248,18 +227,6 @@ impl Library {
     /// (`search_paths`), then, for names found nowhere there, the game's other folders and their
     /// subfolders (System, StaticMeshes, …), as before.
     pub fn new(game: &Path) -> std::io::Result<Self> {
-        Self::new_in(game, crate::overlay::get())
-    }
-
-    /// [`Library::new`] with the files of `overlay`: a replaced file is read from the mod, a
-    /// hidden one is left out, and a file the mod adds is found after the game's own names (as
-    /// if it were in its game folder) unless it replaces one of them.
-    fn new_in(game: &Path, overlay: Option<&crate::overlay::Overlay>) -> std::io::Result<Self> {
-        // The file read for the game's file `path` (None: left out).
-        let read = |path: PathBuf| match overlay {
-            Some(o) => o.read_path(path),
-            None => Some(path),
-        };
         let mut files = HashMap::new();
         let mut others = HashMap::new();
         // UObject::FindPackageFile walks GSys->Paths in order and takes the first match: a copy
@@ -272,9 +239,7 @@ impl Library {
             for path in found {
                 if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(&ext)) {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) {
-                        if let Some(path) = read(path) {
-                            add_file(&mut files, &mut others, &stem, path);
-                        }
+                        add_file(&mut files, &mut others, &stem, path);
                     }
                 }
             }
@@ -299,32 +264,14 @@ impl Library {
                 let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
                 if ext.as_deref().is_some_and(|e| EXTENSIONS.contains(&e)) {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) {
-                        if let Some(path) = read(path) {
-                            add_file(&mut files, &mut others, &stem, path);
-                        }
+                        add_file(&mut files, &mut others, &stem, path);
                     }
-                }
-            }
-        }
-        // Classic mods: the packages they add (no game file of that path), after the game's
-        // own names; a name the game already has keeps the game's file.
-        for (game_path, path) in overlay.map(|o| o.files_under(game)).unwrap_or_default() {
-            let ext = game_path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            if ext.as_deref().is_some_and(|e| EXTENSIONS.contains(&e)) && !files.values().any(|p| *p == path) {
-                if let Some(stem) = game_path.file_stem().and_then(|s| s.to_str()) {
-                    files.entry(stem.to_ascii_lowercase()).or_insert(path);
                 }
             }
         }
         // Registered files (mods build): after the game's own, which keep their names.
         for (name, path) in EXTRA.get().into_iter().flatten() {
-            // PlayStation 2 packages (licensee 52) a mod brings for a PS2 map replace the game's
-            // package of the same name: their meshes match the map's PS2 lighting.
-            if ps2_package(path) {
-                files.insert(name.to_ascii_lowercase(), path.clone());
-            } else {
-                files.entry(name.to_ascii_lowercase()).or_insert_with(|| path.clone());
-            }
+            files.entry(name.to_ascii_lowercase()).or_insert_with(|| path.clone());
         }
         Ok(Library { revision: next_revision(), files, loaded: HashMap::new(), resolved: HashMap::new(), prepared: HashMap::new(), others })
     }
@@ -663,51 +610,6 @@ Paths=..\Other\*.utx
         assert_eq!(map_path(&game, "Plage01"), game.join("Maps").join("Plage01.unr"));
         assert!(!map_path(&game, "Absent").is_file());
         let _ = std::fs::remove_dir_all(&game);
-    }
-
-    /// Classic mods (crate::overlay): a mod's file is read instead of the game's file of the same
-    /// path (package and map), a file the mod adds is found, and a game file turned off is not.
-    /// Negative control: without the overlay the game's own files are found, as before.
-    #[test]
-    fn classic_mod_files_come_first() {
-        let game = game_with(&["System/XIII.u", "TexturesPC/XIIIMenu.utx", "Maps/Plage01.unr", "MapsUser/Extra.unr", "Maps/Added.unr"], STOCK);
-        let mods = game.with_extension("mods");
-        let _ = std::fs::remove_dir_all(&mods);
-        for f in ["XIIIMenu.utx", "Plage01.unr", "MyPackage.u", "MyMap.unr"] {
-            std::fs::create_dir_all(&mods).unwrap();
-            std::fs::write(mods.join(f), b"mod").unwrap();
-        }
-        let o = crate::overlay::Overlay::new(
-            &game,
-            vec![
-                ("TexturesPC/XIIIMenu.utx".into(), mods.join("XIIIMenu.utx")),
-                ("Maps/Plage01.unr".into(), mods.join("Plage01.unr")),
-                ("System/MyPackage.u".into(), mods.join("MyPackage.u")),
-                ("Maps/MyMap.unr".into(), mods.join("MyMap.unr")),
-            ],
-            vec!["MapsUser/Extra.unr".into(), "Maps/Added.unr".into()],
-        );
-        let lib = Library::new_in(&game, Some(&o)).unwrap();
-        assert_eq!(lib.file_of("XIIIMenu"), Some(&mods.join("XIIIMenu.utx")));
-        assert_eq!(lib.file_of("Plage01"), Some(&mods.join("Plage01.unr")));
-        assert_eq!(lib.file_of("MyPackage"), Some(&mods.join("MyPackage.u")));
-        assert_eq!(lib.file_of("MyMap"), Some(&mods.join("MyMap.unr")));
-        assert_eq!(lib.file_of("XIII"), Some(&game.join("System").join("XIII.u")));
-        assert_eq!(lib.file_of("Extra"), None);
-        assert_eq!(lib.file_of("Added"), None);
-        assert_eq!(map_path_in(&game, "Plage01", Some(&o)), mods.join("Plage01.unr"));
-        assert_eq!(map_path_in(&game, "mymap.unr", Some(&o)), mods.join("MyMap.unr"));
-        assert!(!map_path_in(&game, "Added", Some(&o)).is_file());
-        assert!(!map_path_in(&game, "Extra", Some(&o)).is_file());
-        // Negative control: no overlay, the game's files.
-        let lib = Library::new_in(&game, None).unwrap();
-        assert_eq!(lib.file_of("XIIIMenu"), Some(&game.join("TexturesPC").join("XIIIMenu.utx")));
-        assert_eq!(lib.file_of("Plage01"), Some(&game.join("Maps").join("Plage01.unr")));
-        assert_eq!(lib.file_of("MyPackage"), None);
-        assert!(lib.file_of("Added").is_some());
-        assert_eq!(map_path_in(&game, "Added", None), game.join("Maps").join("Added.unr"));
-        let _ = std::fs::remove_dir_all(&game);
-        let _ = std::fs::remove_dir_all(&mods);
     }
 
     /// A case-sensitive file system (Linux, Android) with every name in lower case (the GOG

@@ -16,10 +16,6 @@ lewton = "0.10"
 png = "0.17"
 # The mods' own 3D models: glTF 2.0 (.gltf with its files, or .glb).
 gltf = { version = "1", default-features = false, features = ["utils", "names"] }
-# Telling the game files a mod changed in the game folder (installed.rs).
-crc32fast = "1"
-# Checking the files read from a disc for the Cut content tab (cut_content.rs).
-sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

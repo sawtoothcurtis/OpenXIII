@@ -56,8 +56,6 @@ pub struct DrawState {
 pub struct World {
     /// Map name (build_world): renderer prewarm lists.
     pub map_value: String,
-    /// PlayStation 2 map (licensee 52): drawn as into the PS2's 16-bit frame buffer.
-    pub ps2: bool,
     pub vertices: Vec<Vertex>,
     /// Diffuse colour of each vertex (R, G, B, A).
     pub colors: Vec<[u8; 4]>,
@@ -395,7 +393,6 @@ impl LevelLighting {
 fn add_static_meshes(b: &mut Builder, library: &mut Library, map_name: &str, actors: &[MeshActor], level: &LevelLighting, props: &mut crate::props::PropCache) {
     use crate::lighting::{ambient_color, box_leaves, calculate_lighting, local_to_world, transform_point, zones_ambient_max};
     let mut cache: HashMap<String, Option<(StaticMesh, Vec<String>)>> = HashMap::new();
-    let ps2_map = library.get(map_name).is_some_and(|m| m.package.header.licensee == 52);
     for actor in actors {
         if !cache.contains_key(&actor.mesh) {
             let loaded = crate::mod_mesh(&actor.mesh).or_else(|| library.resolve(&actor.mesh).and_then(|(loaded, index)| {
@@ -452,39 +449,10 @@ fn add_static_meshes(b: &mut Builder, library: &mut Library, map_name: &str, act
             let (loaded, index) = library.resolve(&path)?;
             crate::static_mesh::MeshInstance::read(&loaded.package, &loaded.data, index).ok()
         });
-        // PlayStation 2 maps (licensee 52): the instance's VIF colours are what the PS2 draws the
-        // mesh with (GS dump of a PS2 map in PCSX2: mesh vertex colours 0 to 24 of 128, texture x
-        // vertex / 128, no other pass). The instance holds one colour packet per mesh packet,
-        // its count rounded up to a multiple of 8 (bar_comptoirblack: mesh packets 24 and 34,
-        // instance packets 24 and 40): the first colours of each packet are the vertices'.
-        // Some sections have no colour packets at all: in the PS2 map studied, exactly those whose material is
-        // the darkening shader bardirty_dark (alcoolcaisse section 2, billardsgroup section 2),
-        // so a section is taken as uncoloured when its packets do not match; their vertices get
-        // the neutral colour. When the packets cannot be matched, the engine computes the
-        // colours from the light list, as for any instance whose stream does not fit its mesh.
-        let ps2_stream: Option<Vec<[u8; 4]>> = instance.as_ref().filter(|i| ps2_map && !mesh.ps2_packets.is_empty() && !i.ps2_packets.is_empty()).and_then(|inst| {
-            let round = |n: usize| (n + 7) & !7;
-            let mut next = inst.ps2_packets.iter().peekable();
-            let mut out = Vec::with_capacity(mesh.positions.len());
-            for section in &mesh.ps2_packets {
-                let rest: Vec<&Vec<[u8; 4]>> = next.clone().take(section.len()).collect();
-                if rest.len() == section.len() && rest.iter().zip(section).all(|(c, &n)| c.len() == round(n)) {
-                    for (c, &n) in rest.iter().zip(section) {
-                        out.extend_from_slice(&c[..n]);
-                        next.next();
-                    }
-                } else {
-                    out.extend(std::iter::repeat_n([255u8; 4], section.iter().sum()));
-                }
-            }
-            (next.peek().is_none()).then_some(out)
-        });
-        let ps2_colors = ps2_stream.as_ref().is_some_and(|s| s.len() == mesh.positions.len());
         let colors: Option<Vec<[u8; 3]>> = instance.as_ref().map(|inst| {
-            let stored: &[[u8; 4]] = if ps2_map { ps2_stream.as_deref().unwrap_or(&[]) } else { &inst.colors };
             let lit = |idx: i16| level.lights.get(idx as usize).is_none_or(|l| l.dynamic || l.animated);
             let recalc = if ignore_dyn { true } else { inst.lights.iter().any(|i| i.light != -1 && lit(i.light) as i32 == i.applied) };
-            if (recalc && !ps2_colors) || stored.len() != mesh.positions.len() {
+            if recalc || inst.colors.len() != mesh.positions.len() {
                 let base = if ignore_dyn && !no_ambient {
                     let max = if !pivot_ambient { zones_ambient_max(&zone_list, &ambient_of) } else { zones_ambient_max(&[region_zone], &ambient_of) };
                     ambient_color(max, glow)
@@ -493,13 +461,7 @@ fn add_static_meshes(b: &mut Builder, library: &mut Library, map_name: &str, act
                 };
                 calculate_lighting(&mesh.positions, &mesh.normals, &l2w, base, &inst.lights, &level.lights)
             } else {
-                // PlayStation 2 colours (v / 16 of the texture, stored as 16 v) at half: the
-                // StaticMesh draw doubles its vertex colour, the PS2 does not (GS dump, booth of
-                // 2-salle: texel 218/63/33 x vertex 16/12/10 of 128 = 27/6/3, frame 32/8/0; drawn
-                // here 53/21/0 at full, 24/9/0 at half). The PS2's own doubling, ALPHA FIX 225,
-                // is only on the characters' draws.
-                let div = if ps2_colors { 2 } else { 1 };
-                stored.iter().map(|c| [c[2] / div, c[1] / div, c[0] / div]).collect()
+                inst.colors.iter().map(|c| [c[2], c[1], c[0]]).collect()
             }
         });
         if crate::diag::static_mesh_actor().is_some_and(|n| n.eq_ignore_ascii_case(&actor.actor)) {
@@ -683,61 +645,6 @@ fn add_static_meshes(b: &mut Builder, library: &mut Library, map_name: &str, act
     }
 }
 
-/// PlayStation 2 maps (licensee 52) have no FBspVertexStream: their BSP is drawn from per-surface
-/// VIF lists instead. One stream is rebuilt here from the model's points, vertex pool and
-/// texture vectors (UV in texels divided by the material's size, as the PC streams store them),
-/// white vertex colour and no lightmap coordinates.
-fn fill_vertex_stream(library: &mut Library, map_name: &str, map: &Package, model: &mut Model) {
-    let mut sizes: HashMap<i32, [f32; 2]> = HashMap::new();
-    let mut stream = Vec::new();
-    // The baked colours of each surface's display list, found by vertex position.
-    let lists = library
-        .get(map_name)
-        .and_then(|m| crate::model::level_model(&m.package, &m.data).and_then(|i| Model::ps2_surface_lists(&m.package, &m.data, i).ok()))
-        .unwrap_or_default();
-    let surface_colors: Vec<HashMap<[u32; 3], ([u8; 4], [f32; 2])>> =
-        lists.iter().map(|l| crate::ps2_mesh::surface_colors(l).into_iter().map(|(p, c, uv2)| (p.map(f32::to_bits), (c, uv2))).collect()).collect();
-    for i in 0..model.nodes.len() {
-        let node = &model.nodes[i];
-        if node.num_vertices < 3 || node.vert_pool < 0 || node.surf < 0 {
-            continue;
-        }
-        let surf = &model.surfs[node.surf as usize];
-        let size = *sizes.entry(surf.material).or_insert_with(|| {
-            if surf.material == 0 { [256.0; 2] } else { crate::level::texture_size(library, &qualified(map_name, map, surf.material)) }
-        });
-        let start = node.vert_pool as usize;
-        let Some(pool) = model.verts.get(start..start + node.num_vertices as usize) else { continue };
-        let first = stream.len();
-        let mut poly: Vec<[f32; 3]> = pool.iter().filter_map(|&(p, _)| model.points.get(p as usize).copied()).collect();
-        if poly.len() < 3 {
-            continue;
-        }
-        // Same winding as the PC streams: the fan's normal follows the node's plane.
-        let (a, b, c) = (poly[0], poly[1], poly[2]);
-        let (e1, e2) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
-        let plane = node.plane;
-        if n[0] * plane[0] + n[1] * plane[1] + n[2] * plane[2] < 0.0 {
-            poly[1..].reverse();
-        }
-        let colors = surface_colors.get(node.surf as usize);
-        for position in poly {
-            let t = model.texel(surf, position);
-            let (color, uv2) = colors.and_then(|c| c.get(&position.map(f32::to_bits))).copied().unwrap_or(([255; 4], [0.0; 2]));
-            stream.push(crate::model::BspVertex { position, color, uv: [t[0] / size[0], t[1] / size[1]], uv2 });
-        }
-        let node = &mut model.nodes[i];
-        node.vertex_stream = 0;
-        node.vertex_index = first as i16;
-    }
-    model.vertex_streams.push(stream);
-    // Their lightmaps are PS2 textures with no PC equivalent: surfaces drawn without one.
-    for surf in &mut model.surfs {
-        surf.poly_flags |= 0x40;
-    }
-}
-
 /// BSP as Engine.dll draws it (per surface): vertex fans from the
 /// FBspVertexStream streams of each node, surface material (or LevelInfo.DefaultTexture),
 /// editor lightmap (UModel+0xEC, if PolyFlags lacks bit 0x40), double-sided faces for
@@ -761,11 +668,7 @@ fn add_bsp(b: &mut Builder, map_name: &str, map: &Package, model: &Model, defaul
             continue;
         }
         let material = if surf.material == 0 { default_texture.to_string() } else { qualified(map_name, map, surf.material) };
-        // PlayStation 2 maps (licensee 52): the map's own PS2 lightmap textures (intensity, see
-        // texture.rs), with the UVs of the surface's display list (fill_vertex_stream).
-        let lightmap = if map.header.licensee == 52 {
-            model.lightmap_textures.get(surf.lightmap_texture as usize).filter(|&&t| t != 0).map(|&t| qualified(map_name, map, t))
-        } else { (flags & 0x40 == 0)
+        let lightmap = (flags & 0x40 == 0)
             .then(|| model.lightmap_textures.get(surf.lightmap_texture as usize))
             .flatten()
             .filter(|&&t| t != 0)
@@ -784,16 +687,10 @@ fn add_bsp(b: &mut Builder, map_name: &str, map: &Package, model: &Model, defaul
                         Some(name)
                     })
                     .clone()
-            }) };
+            });
         // EnableLighting(0, PlateForm == 1, lightmap, …): PlateForm is 0 on PC (XIII.ini).
         // Fog of the node's front zone (zone of the draw list entry).
-        // PlayStation 2 maps (licensee 52): the surface's vertices carry a tint (16 of 31 =
-        // neutral) that the PS2 multiplies with the texture, its lightmap holding the intensity
-        // only. Drawn as static vertex lighting (the PlateForm == 1 case above): texture x
-        // vertex colour, then the lightmap. A far wall of a PS2 map: tint 15.8/8.1/1.4, PS2 picture
-        // (34, 8, 0) for a (118, 74, 53) texture, (33, 20, 14) here without the tint.
-        let ps2 = map.header.licensee == 52;
-        b.state = DrawState { lightmap, two_sided: flags & 0x0400_0100 != 0 || ps2, has_color: true, lighting: ps2, color_vertex: ps2, zone: Some(node.zone[1]), ..Default::default() };
+        b.state = DrawState { lightmap, two_sided: flags & 0x0400_0100 != 0, has_color: true, zone: Some(node.zone[1]), ..Default::default() };
         // FBspVertex (32 bytes: position, colour, two UVs) has no normal: D3DDrv's vertex
         // declaration does not provide one, D3D uses (0, 0, 0). Observed in the original
         // (window h2verrefumee_2sides_env of DM_LostTemple): 32-byte stream, stage 2
@@ -1089,10 +986,7 @@ pub fn build_world_excluding(library: &mut Library, map_name: &str, exclude: &st
     add_zones(&mut b.world, library, map_name, &map, &data, &level, &mut props);
     let default_texture = level_default_texture(map_name, &map, &data);
     if let Some(index) = level_model(&map, &data) {
-        if let Ok(mut model) = Model::read(&map, &data, index) {
-            if model.vertex_streams.is_empty() {
-                fill_vertex_stream(library, map_name, &map, &mut model);
-            }
+        if let Ok(model) = Model::read(&map, &data, index) {
             add_bsp(&mut b, map_name, &map, &model, &default_texture, &level);
             b.world.light_records = model.lights.clone();
             b.world.model = Some(std::sync::Arc::new(model));
@@ -1117,7 +1011,6 @@ pub fn build_world_excluding(library: &mut Library, map_name: &str, exclude: &st
     }
     let mut w = b.finish();
     w.map_value = map_name.to_string();
-    w.ps2 = library.get(map_name).is_some_and(|m| m.package.header.licensee == 52);
     Some(w)
 }
 

@@ -41,9 +41,6 @@ pub struct StaticMesh {
     /// Byte of each material (EnableCollision); loading also sets
     /// bit 2, which enables projectors, on all of them.
     pub material_flags: Vec<u8>,
-    /// PlayStation 2 meshes: the vertex count of each VIF packet, section by section (the
-    /// instance's colour packets follow them, padded); empty for PC meshes.
-    pub ps2_packets: Vec<Vec<usize>>,
 }
 
 fn vec3(r: &mut Reader) -> openxiii_package::Result<[f32; 3]> {
@@ -64,22 +61,6 @@ fn read_position_normals(r: &mut Reader, licensee: u16) -> openxiii_package::Res
         }
     }
     Ok((positions, normals))
-}
-
-/// Below LicenseeVer 35, a colour stream and an alpha stream follow the vertex
-/// stream, each an FColor array, read and thrown away by the engine; below LicenseeVer 29 each
-/// array is followed by its revision.
-pub(crate) fn skip_old_colour_streams(r: &mut Reader, licensee: u16) -> openxiii_package::Result<()> {
-    if licensee < 35 {
-        for _ in 0..2 {
-            let n = r.compact()?;
-            r.take(n.max(0) as usize * 4)?;
-            if licensee < 29 {
-                r.i32()?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn read_index_words(r: &mut Reader) -> openxiii_package::Result<Vec<u16>> {
@@ -136,10 +117,7 @@ impl StaticMesh {
     /// The mesh as UStaticMesh::PostLoad leaves it: rebuilt by Build for
     /// versions 8 to 12 of +0x1BC.
     pub fn read(package: &Package, data: &[u8], index: usize) -> Result<Self, MeshError> {
-        let (mut mesh, ps2) = Self::read_serialized_kind(package, data, index)?;
-        if ps2 {
-            return Ok(mesh);
-        }
+        let mut mesh = Self::read_serialized(package, data, index)?;
         if let Ok((_, Some(raw))) = crate::static_collision::read_inner(package, data, index) {
             crate::static_mesh_build::apply_mesh(&mut mesh, &raw);
             mesh.validate()?;
@@ -149,11 +127,6 @@ impl StaticMesh {
 
     /// The mesh as UStaticMesh::Serialize reads it, before PostLoad.
     pub fn read_serialized(package: &Package, data: &[u8], index: usize) -> Result<Self, MeshError> {
-        Self::read_serialized_kind(package, data, index).map(|(mesh, _)| mesh)
-    }
-
-    /// The serialized mesh, and whether it came from PlayStation 2 display lists.
-    fn read_serialized_kind(package: &Package, data: &[u8], index: usize) -> Result<(Self, bool), MeshError> {
         let object = package.object_data(data, index)?;
         let export = &package.exports[index];
         let end = export.serial_offset as usize + export.serial_size as usize;
@@ -174,76 +147,14 @@ impl StaticMesh {
         r.u8()?;
         let sphere = [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)];
         let unknown: [u8; 8] = r.take(8)?.try_into().unwrap();
-        // PlayStation 2 builds: each section is followed by its VIF display list (ps2_mesh.rs)
-        // instead of the vertex and index streams; the sections become triangle lists. Only
-        // taken when every section's byte array is exactly a DMA chain.
-        let after_primitive = r.pos;
-        if let Some(mesh) = Self::read_ps2(&mut r, bounds_min, bounds_max, sphere, unknown, &materials, &material_flags) {
-            return Ok((mesh, true));
-        }
-        r.pos = after_primitive;
-        Ok((Self::read_streams(package, &mut r, bounds_min, bounds_max, sphere, unknown, materials, material_flags)?, false))
-    }
-
-    fn read_ps2(r: &mut Reader, bounds_min: [f32; 3], bounds_max: [f32; 3], sphere: [f32; 4], unknown: [u8; 8], materials: &[i32], material_flags: &[u8]) -> Option<Self> {
-        let (mut positions, mut normals, mut uv, mut indices, mut sections, mut ps2_packets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let count = r.compact().ok()?;
-        if count <= 0 {
-            return None;
-        }
-        for _ in 0..count {
-            r.take(14).ok()?;
-            let n = usize::try_from(r.compact().ok()?).ok()?;
-            let blob = r.take(n).ok()?;
-            if n < 32 || n % 16 != 0 || !crate::ps2_mesh::is_dma_chain(blob) {
-                return None;
-            }
-            let s = crate::ps2_mesh::decode_section(blob, positions.len());
-            let (first, min) = (indices.len(), positions.len());
-            ps2_packets.push(s.packets.clone());
-            positions.extend(s.positions);
-            normals.extend(s.normals);
-            uv.extend(s.uvs);
-            indices.extend(s.triangles.iter().flatten());
-            let word = |n: usize| u16::try_from(n).ok();
-            sections.push(Section {
-                is_strip: 0,
-                first_index: word(first)?,
-                min_vertex: word(min)?,
-                max_vertex: word(positions.len().saturating_sub(1))?,
-                triangles: word(s.triangles.len())?,
-                primitives: word(s.triangles.len())?,
-            });
-        }
-        if positions.is_empty() {
-            return None;
-        }
-        let mesh = StaticMesh { bounds_min, bounds_max, sphere, unknown, sections, positions, normals, uvs: vec![uv], indices, materials: materials.to_vec(), material_flags: material_flags.to_vec(), ps2_packets };
-        mesh.validate().ok()?;
-        Some(mesh)
-    }
-
-    /// The sections and the vertex, UV and index streams (PC and Xbox layout).
-    #[allow(clippy::too_many_arguments)]
-    fn read_streams(
-        package: &Package,
-        r: &mut Reader,
-        bounds_min: [f32; 3],
-        bounds_max: [f32; 3],
-        sphere: [f32; 4],
-        unknown: [u8; 8],
-        materials: Vec<i32>,
-        material_flags: Vec<u8>,
-    ) -> Result<Self, MeshError> {
         let sections = (0..r.compact()?)
             .map(|_| {
                 Ok(Section { is_strip: r.i32()?, first_index: r.u16()?, min_vertex: r.u16()?, max_vertex: r.u16()?, triangles: r.u16()?, primitives: r.u16()? })
             })
             .collect::<openxiii_package::Result<Vec<_>>>()?;
         r.take(25)?; // second FBox
-        let (positions, normals) = read_position_normals(r, package.header.licensee)?;
+        let (positions, normals) = read_position_normals(&mut r, package.header.licensee)?;
         r.i32()?;
-        skip_old_colour_streams(r, package.header.licensee)?;
         let mut uvs = Vec::new();
         for _ in 0..r.compact()? {
             let n = r.compact()?;
@@ -252,10 +163,10 @@ impl StaticMesh {
             r.i32()?;
             uvs.push(stream);
         }
-        let indices = read_index_words(r)?;
+        let indices = read_index_words(&mut r)?;
         r.i32()?;
 
-        let mesh = StaticMesh { bounds_min, bounds_max, sphere, unknown, sections, positions, normals, uvs, indices, materials, material_flags, ps2_packets: Vec::new() };
+        let mesh = StaticMesh { bounds_min, bounds_max, sphere, unknown, sections, positions, normals, uvs, indices, materials, material_flags };
         mesh.validate()?;
         Ok(mesh)
     }
@@ -335,9 +246,6 @@ impl StaticMesh {
 pub struct MeshInstance {
     /// Colour of each vertex as B, G, R, A.
     pub colors: Vec<[u8; 4]>,
-    /// PlayStation 2 instances: the colours of each VIF packet (one packet per mesh packet,
-    /// padded past the mesh packet's vertices); empty for PC instances.
-    pub ps2_packets: Vec<Vec<[u8; 4]>>,
     pub lights: Vec<crate::lighting::MeshLightInfo>,
 }
 
@@ -358,16 +266,7 @@ impl MeshInstance {
                 Ok(crate::lighting::MeshLightInfo { light, visibility, applied })
             })
             .collect::<openxiii_package::Result<Vec<_>>>()?;
-        if package.header.licensee == 52 && colors.is_empty() {
-            // PlayStation 2: the colours are in a VIF byte array after the lights (ps2_mesh.rs).
-            if let Ok(n) = r.compact() {
-                if let Ok(blob) = r.take(n.max(0) as usize) {
-                    let ps2_packets = crate::ps2_mesh::instance_color_packets(blob);
-                    return Ok(MeshInstance { colors: ps2_packets.concat(), ps2_packets, lights });
-                }
-            }
-        }
-        Ok(MeshInstance { colors, ps2_packets: Vec::new(), lights })
+        Ok(MeshInstance { colors, lights })
     }
 }
 

@@ -22,7 +22,6 @@ pub mod props;
 pub mod sine;
 pub mod skeletal;
 pub mod skeletal_collision;
-pub mod ps2_mesh;
 pub mod static_mesh;
 pub mod static_mesh_build;
 pub mod stripify;
@@ -47,8 +46,6 @@ pub mod mod_skeletal;
 /// Mods build only: first-person arms made from a game mesh (`[arms.<Name>]`).
 #[cfg(feature = "mods")]
 pub mod mod_arms;
-/// Improved build, wide display: first-person arms prolonged past their cut.
-pub mod arm_extension;
 
 /// A mod's static mesh for this name, and its material names (mods build only; never in the
 /// faithful build).

@@ -153,8 +153,6 @@ pub struct HxBank {
     pub waves: Vec<Wave>,
     /// Entries whose header could not be read (class, message).
     pub failures: Vec<(String, String)>,
-    /// PlayStation 2 bank (.hx2: "CPS2" objects): its sound programs use the PS2 encoding.
-    pub ps2: bool,
 }
 
 impl HxBank {
@@ -182,7 +180,6 @@ impl HxBank {
             return err("index of type 1 (without links) not supported");
         }
         let mut entries = Vec::with_capacity(count as usize);
-        let mut ps2 = false;
         for _ in 0..count {
             let class = c.string()?;
             let cuuid = c.cuuid()?;
@@ -191,14 +188,6 @@ impl HxBank {
             let _unknown = c.u32()?;
             let links = (0..c.u32()?).map(|_| c.cuuid()).collect::<Result<Vec<_>>>()?;
             let languages = (0..c.u32()?).map(|_| Ok([c.u32()?, c.u32()?, c.u32()?, c.u32()?])).collect::<Result<Vec<_>>>()?;
-            // PlayStation 2 banks (.hx2): the same objects under "CPS2" names.
-            let class = match class.strip_prefix("CPS2") {
-                Some(rest) => {
-                    ps2 = true;
-                    format!("CPC{rest}")
-                }
-                None => class,
-            };
             entries.push(IndexEntry { class, cuuid, offset, size, links, languages });
         }
 
@@ -230,7 +219,7 @@ impl HxBank {
                 Err(x) => failures.push((e.class.clone(), x.0)),
             }
         }
-        Ok(HxBank { index_type, entries, waves, failures, ps2 })
+        Ok(HxBank { index_type, entries, waves, failures })
     }
 }
 
@@ -250,10 +239,7 @@ fn parse_wave(data: &[u8], e: &IndexEntry, bank_path: Option<&std::path::Path>) 
     let mut c = Cursor { data, pos: e.offset as usize };
     let class = c.string()?;
     let cuuid = c.cuuid()?;
-    // PlayStation 2 (CPS2WaveFileIdObj): the RIFF header is always in the bank, its samples
-    // in the "datx" chunk's place of the Data.hos (loaded) or Data.hst (streamed) file.
-    let ps2 = class == "CPS2WaveFileIdObj";
-    if class != "CPCWaveFileIdObj" && !ps2 {
+    if class != "CPCWaveFileIdObj" {
         return err(format!("wave class not supported: {class}"));
     }
     let version = c.u32()?;
@@ -271,7 +257,7 @@ fn parse_wave(data: &[u8], e: &IndexEntry, bank_path: Option<&std::path::Path>) 
     }
     // Without the stream bit, the reader opens the external WAVE
     // from its start and actually reads its format and data position.
-    let external_data = if mode & (1 | 2 | 8) == 1 && !ps2 {
+    let external_data = if mode & (1 | 2 | 8) == 1 {
         let bank_path = bank_path.ok_or_else(|| HxError("external WAVE wave: bank path required".into()))?;
         let resource = resource.as_deref().unwrap();
         let name = std::path::Path::new(resource).file_name().ok_or_else(|| HxError("external WAVE name missing".into()))?;
@@ -358,10 +344,7 @@ fn parse_wave(data: &[u8], e: &IndexEntry, bank_path: Option<&std::path::Path>) 
         (None, _, Some((offset, size))) => Location::Internal { offset, size },
         _ => return err("\"data\"/\"datx\" chunk missing"),
     };
-    // PlayStation 2 waves (PS ADPCM): the cue positions count 16-byte ADPCM blocks of 28 samples
-    // (the music's last marker, 221697, is just short of its 223273 blocks per channel).
-    let unit = if codec == 3 { 28 } else { 1 };
-    let mut markers: Vec<(u32, String)> = cues.into_iter().map(|(id, pos)| (pos.saturating_mul(unit), labels.remove(&id).unwrap_or_default())).collect();
+    let mut markers: Vec<(u32, String)> = cues.into_iter().map(|(id, pos)| (pos, labels.remove(&id).unwrap_or_default())).collect();
     markers.sort_by_key(|m| m.0);
     Ok(Wave { cuuid, name: None, resource: None, language: None, codec: codec.into(), channels, sample_rate, block_align, bits, mode, location, markers, ump3 })
 }

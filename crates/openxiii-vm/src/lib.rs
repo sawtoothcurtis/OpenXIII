@@ -165,10 +165,6 @@ mod mod_effects_test;
 #[cfg(feature = "mods")]
 #[path = "mods/mod_maps.rs"]
 pub mod mod_maps;
-/// Mods build only: the PS2 build's door locks (DoorLock.LinkedDoor) on PS2 maps.
-#[cfg(feature = "mods")]
-#[path = "mods/ps2_door_lock.rs"]
-mod ps2_door_lock;
 /// Display settings added by OpenXIII ([OpenXIII.Video] of XIII.ini).
 #[path = "gui/video_settings.rs"]
 pub mod video_settings;
@@ -679,14 +675,6 @@ pub struct Vm {
     /// Failed assertions and warnings ("Accessed None"…).
     pub warnings: Vec<String>,
     pub(crate) native_index: types::HashMap<u16, FuncId>,
-    /// Mods build: native numbers of the game packages a PS2 package replaced (owner, name).
-    pub(crate) game_natives: types::HashMap<u16, (String, String)>,
-    /// The current map is a PlayStation 2 map (licensee 52, brought by a mod).
-    pub(crate) ps2_map: bool,
-    /// Mods build: the loaded PlayStation 2 map's name (Retry starts it again), empty otherwise.
-    pub(crate) ps2_map_name: String,
-    /// Mods build: `game_natives` resolved to the loaded functions (`native_for`).
-    pub(crate) game_native_index: types::HashMap<u16, FuncId>,
     depth: usize,
     /// RF_InSingularFunc: objects running a singular function.
     in_singular: std::collections::HashSet<ObjId>,
@@ -1272,10 +1260,6 @@ impl Vm {
             log: Vec::new(),
             warnings: Vec::new(),
             native_index: Default::default(),
-            game_natives: Default::default(),
-            ps2_map: false,
-            ps2_map_name: String::new(),
-            game_native_index: Default::default(),
             depth: 0,
             in_singular: std::collections::HashSet::new(),
             seed: 0x1234_5678,
@@ -1967,9 +1951,6 @@ impl Vm {
         if self.runaway > 1_000_000 {
             self.runaway = 0;
             let message = "Runaway loop detected (over 1000000 iterations)";
-            #[cfg(feature = "mods")]
-            {
-            }
             self.script_critical(offset, message);
             return Err(VmError::Unsupported(message.into()));
         }
@@ -3079,7 +3060,7 @@ impl Vm {
                 }
             }
             NativeFunction(index, params) => {
-                let f = self.native_for(frame.package, *index).ok_or_else(|| VmError::UnknownFunction(format!("native({index})")))?;
+                let f = *self.native_index.get(index).ok_or_else(|| VmError::UnknownFunction(format!("native({index})")))?;
                 // && and ||: the second operand (preceded by Skip) is only evaluated if needed.
                 if params.len() == 2 && matches!(params[1].kind, Skip(..)) {
                     let name = &self.functions[f].name;
@@ -3709,14 +3690,6 @@ impl Vm {
             Ok(())
         };
         while pc < code.statements.len() {
-            // AActor::ProcessState: state code steps only while the actor is not
-            // bDeleteMe, so a Destroy() in state code ends it at the next statement.
-            if frame.function.is_none() && self.in_state_code {
-                let gone = self.objects.get(frame.this).is_none_or(|o| o.is_none());
-                if gone || (self.is(frame.this, crate::flags_classes::D::Actor) && self.native_prop(frame.this, crate::NativeField::DeleteMe).as_bool()) {
-                    return Ok(Flow::Stop);
-                }
-            }
             let e = &code.statements[pc];
             pc += 1;
             self.cur_offset = e.offset;

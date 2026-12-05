@@ -36,8 +36,6 @@ core_hooks! {
         ModGame General ["ClientMessage"];
         #[cfg(feature = "mods")]
         ModKey General ["ServerUpdateSkin"];
-        #[cfg(feature = "mods")]
-        Ps2DoorLock General ["Trigger", "CanUseLockPick", "TryPickLock", "CheckPickLock", "CancelPickLock", "TryInteractWithDoor", "TryInteractWithTrigger", "UseMe", "PlayerTrigger", "StartDialogue", "EndOfVoice", "MustBeStop", "PlayStrVoice", "WarnIfAVoiceIsAlreadyRunning", "Landed"];
     }
     GAME {
         Versus General ["Paint", "Created", "InitViewportId", "DrawViewPortSeparator"];
@@ -189,12 +187,6 @@ impl Vm {
                 Hook::ModKey => {
                     if self.mods.scripts.is_some() && self.mod_guest_key_call(f, this, &args) {
                         return Ok((Value::Void, vec![None; args.len()]));
-                    }
-                }
-                #[cfg(feature = "mods")]
-                Hook::Ps2DoorLock => {
-                    if let Some(r) = self.ps2_door_lock_call(f, this, &args) {
-                        return r;
                     }
                 }
                 Hook::Versus => {

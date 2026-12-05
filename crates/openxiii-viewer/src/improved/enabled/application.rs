@@ -1,9 +1,6 @@
 #[path = "../../mods_page.rs"]
 mod mods_page;
 
-#[path = "../../cut_install.rs"]
-mod cut_install;
-
 #[path = "../../press_watch.rs"]
 mod press_watch;
 
@@ -12,10 +9,6 @@ mod onomatopoeias;
 
 #[path = "../../install_pictures.rs"]
 mod install_pictures;
-
-/// This build's Windows package in a release (openxiii-update installs it).
-#[cfg(not(target_os = "android"))]
-const UPDATE_PACKAGE: &str = "OpenXIII-Enhanced-windows.zip";
 
 #[derive(Default)]
 struct ViewerState {
@@ -55,12 +48,6 @@ impl ViewerState {
             ..Self::default()
         }
     }
-}
-
-/// The game started again after it quit, if its Extras page asked for it (an install or an
-/// uninstall of a Cut content level: the mods are read at startup).
-fn restart_after_exit() {
-    mods_page::restart_if_asked();
 }
 
 fn player_files_folder() -> PathBuf {

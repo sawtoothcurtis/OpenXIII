@@ -412,7 +412,7 @@ pub struct Engine {
     /// First CUUID of the process (byte at 1); it does
     /// srand(rdtsc >> 32) on the calling thread.
     pub first_cuuid: bool,
-    /// Seed given to that srand (a replay's recorded one, or the host's in a lockstep session);
+    /// Seed given to that srand (a given one, or the host's in a lockstep session);
     /// it wins over `srand_clock`.
     pub srand_first_cuuid: Option<u32>,
     /// That srand reads the clock, as in the original (the game); off, the sequence continues
@@ -649,8 +649,7 @@ impl Engine {
                     }
                 }
                 "CProgramResData" => {
-                    let parsed = if bank.ps2 { Program::parse_ps2(data, e.offset as usize) } else { Program::parse(data, e.offset as usize) };
-                    if let Ok(p) = parsed {
+                    if let Ok(p) = Program::parse(data, e.offset as usize) {
                         self.registry.insert(e.cuuid, ResData::Program(Rc::new(p)));
                     }
                 }
@@ -1375,7 +1374,7 @@ impl Engine {
             pause_launches: 0.0,
             stop_turn: None,
         };
-        let id = match self.voices.iter().skip(1).position(|v| v.is_none()) {
+        match self.voices.iter().skip(1).position(|v| v.is_none()) {
             Some(i) => {
                 self.voices[i + 1] = Some(v);
                 (i + 1) as u32
@@ -1384,10 +1383,8 @@ impl Engine {
                 self.voices.push(Some(v));
                 (self.voices.len() - 1) as u32
             }
-        };
-        id
+        }
     }
-
     pub(crate) fn voice_set(&mut self, v: VoiceId, f: impl FnOnce(&mut Voice)) {
         if let Some(Some(x)) = self.voices.get_mut(v as usize) {
             f(x);
@@ -2804,11 +2801,7 @@ fn stream_source(bank_path: Option<&std::path::Path>, w: &openxiii_assets::hx::W
         openxiii_assets::hx::Location::External { resource, offset, .. } => {
             let direct = stream_path::resolve(bank_path?, resource)?;
             let name = direct.file_name()?.to_string_lossy().into_owned();
-            // Mods build: a classic mod's stream read instead of the game's.
-            let replaced = openxiii_package::overlay::get().and_then(|o| o.replacement(&direct)).cloned();
-            let path = if let Some(file) = replaced {
-                file
-            } else if direct.exists() {
+            let path = if direct.exists() {
                 direct
             } else {
                 std::fs::read_dir(direct.parent().unwrap_or(dir))

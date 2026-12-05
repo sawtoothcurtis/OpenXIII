@@ -18,8 +18,7 @@ impl Engine {
         let mut direct = std::collections::HashSet::new();
         for name in names {
             // The maps name their banks in any case ("plage01" for Plage01.hxc).
-            let path = openxiii_package::bank_file(game, name);
-            let _ = &dir;
+            let path = openxiii_package::child_any_case(&dir, &format!("{name}.hxc"));
             let Ok(data) = std::fs::read(&path) else {
                 continue;
             };

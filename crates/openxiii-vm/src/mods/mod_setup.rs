@@ -23,19 +23,13 @@ pub fn start_mods(args: &[String], game: Option<&std::path::Path>, out: &mut dyn
     }
     let Some(folder) = openxiii_mods::mods_folder() else {
         say("no Mods folder".into());
-        let on = game.map(|g| game_folder_files(g, &[], &[], &[], &mut say)).unwrap_or_default();
-        openxiii_mods::set_loaded_at_start(on);
+        openxiii_mods::set_loaded_at_start(Vec::new());
         return;
     };
     let found = openxiii_mods::discover(&folder);
-    openxiii_mods::log::start(&folder, &found);
-    // Classic XIII mods and the mods installed straight in the game folder: files read instead
-    // of the game's, added to them, or left out (openxiii_package::overlay).
-    // The classic mods turned off too: a copy of one in the game folder is left out with it.
-    let classic_off: Vec<openxiii_mods::classic::ClassicMod> = found.disabled.iter().filter_map(|d| openxiii_mods::classic::read(d, &folder.join(d))).collect();
-    let on_in_game = game.map(|g| game_folder_files(g, &found.classic, &classic_off, &openxiii_mods::read_disabled(&folder), &mut say)).unwrap_or_default();
     // What this run loaded: the Mods page marks the boxes changed since (a restart applies them).
-    openxiii_mods::set_loaded_at_start(found.mods.iter().map(|m| m.folder_name.clone()).chain(found.classic.iter().map(|c| c.folder_name.clone())).chain(on_in_game).collect());
+    openxiii_mods::set_loaded_at_start(found.mods.iter().map(|m| m.folder_name.clone()).collect());
+    openxiii_mods::log::start(&folder, &found);
     for p in &found.problems {
         say(p.to_string());
     }
@@ -45,11 +39,9 @@ pub fn start_mods(args: &[String], game: Option<&std::path::Path>, out: &mut dyn
     for m in &found.mods {
         say(format!("loaded \"{}\" version {} (folder {})", m.info.name, m.info.version, m.folder.display()));
     }
-    say(format!("{} mod(s) and {} classic mod(s) loaded from {}", found.mods.len(), found.classic.len(), folder.display()));
-    // Network identity: the name, version and fingerprint of each mod (mod_net.rs), the classic
-    // mods' after.
-    let mut ids = openxiii_mods::mod_ids(&found.mods);
-    ids.extend(found.classic.iter().map(|c| c.id()));
+    say(format!("{} mod(s) loaded from {}", found.mods.len(), folder.display()));
+    // Network identity: the name, version and fingerprint of each mod (mod_net.rs).
+    let ids = openxiii_mods::mod_ids(&found.mods);
     for id in &ids {
         say(format!("network identity of mod {}", id.label()));
     }
@@ -132,25 +124,7 @@ pub fn start_mods(args: &[String], game: Option<&std::path::Path>, out: &mut dyn
         }
         extra.push((p.name, p.path));
     }
-    // PlayStation 2 sound banks (.hx2) next to a mod's maps: they replace the game's bank of
-    // the same name (its Data.hos and Data.hst files beside them).
-    let mut banks: Vec<(String, std::path::PathBuf)> = Vec::new();
-    for m in &found.mods {
-        let Ok(entries) = std::fs::read_dir(m.folder.join(openxiii_mods::own_maps::FOLDER)) else { continue };
-        for p in entries.flatten().map(|e| e.path()) {
-            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hx2")) {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    if !banks.iter().any(|(n, _)| n.eq_ignore_ascii_case(stem)) {
-                        say(format!("sound bank {stem} (PlayStation 2, mod {})", m.folder_name));
-                        banks.push((stem.to_string(), p.clone()));
-                    }
-                }
-            }
-        }
-    }
-    openxiii_package::set_bank_overrides(banks);
     crate::mod_maps::set_mod_map_files(extra.clone());
-    crate::select_level::set_mod_starts(found.mods.iter().flat_map(|m| m.select_levels.clone()).collect());
     openxiii_package::library::set_extra_files(extra);
     crate::mod_sounds::set_mod_loads(found.mods.iter().flat_map(|m| m.loads.clone()).collect());
     let mut sounds: Vec<openxiii_mods::own_sounds::OwnSound> = found.mods.iter().flat_map(|m| m.sounds.clone()).collect();
@@ -341,107 +315,6 @@ pub fn start_mods(args: &[String], game: Option<&std::path::Path>, out: &mut dyn
     openxiii_assets::mod_textures::set(textures);
     openxiii_assets::mod_textures::set_clamped(clamped);
     crate::mod_net::set_mod_network(ids, objects);
-}
-
-/// The classic mods `classic` (turned on) and `classic_off` (turned off), and the changes made
-/// straight in game folder `game`: hands the files to read instead of the game's, or in addition
-/// to them, and the added files left out to openxiii_package::overlay (those of the game folder
-/// entries turned off in `disabled`, and the game folder copy of a classic mod turned off), and
-/// records the entries for the Mods page. A classic mod also installed in the game folder is one
-/// mod: its files there are in no entry of their own and follow the mod's box. Returns the lines
-/// of the list of mods turned off of the game folder entries left on.
-fn game_folder_files(
-    game: &std::path::Path,
-    classic: &[openxiii_mods::classic::ClassicMod],
-    classic_off: &[openxiii_mods::classic::ClassicMod],
-    disabled: &[String],
-    say: &mut dyn FnMut(String),
-) -> Vec<String> {
-    use openxiii_mods::installed;
-    let files = installed::scan_game(game);
-    let names = installed::names_index(&files);
-    let (overlay, conflicts) = openxiii_mods::classic::overlay_files(classic, &names);
-    // Every classic mod's game paths, and its copy in the game folder: its files there that the
-    // original game does not have, then the game folder entries of its name.
-    let mut owned: Vec<String> = Vec::new();
-    let mut copies: Vec<(String, Vec<String>)> = Vec::new();
-    for c in classic.iter().chain(classic_off) {
-        let targets: Vec<String> = c.files.iter().map(|f| openxiii_mods::classic::target(&f.rel, &names)).collect();
-        let copy: Vec<String> = targets.iter().filter(|t| !installed::is_original(t) && files.iter().any(|f| f.rel == **t)).cloned().collect();
-        owned.extend(targets);
-        copies.push((c.folder_name.clone(), copy));
-    }
-    let classic_names: Vec<String> = copies.iter().map(|(n, _)| n.clone()).collect();
-    let (entries, merged) = installed::merge_into_classic(installed::quick_entries(&files, &owned), &classic_names);
-    for (name, e) in merged {
-        owned.extend(e.files());
-        if let Some((_, copy)) = copies.iter_mut().find(|(n, _)| *n == name) {
-            copy.extend(e.added);
-        }
-    }
-    copies.retain(|(_, copy)| !copy.is_empty());
-    let mut hidden: Vec<String> = Vec::new();
-    for (name, copy) in &copies {
-        let off = classic_off.iter().any(|c| c.folder_name == *name);
-        say(format!("classic mod {name} is also in the game folder ({} file(s)): {}", copy.len(), if off { "turned off with it" } else { "on with it" }));
-        if off {
-            hidden.extend(copy.iter().cloned());
-        }
-    }
-    for c in classic {
-        say(format!("classic mod {}: {} game file(s) (folder {})", c.folder_name, c.files.len(), c.folder.display()));
-    }
-    for c in &conflicts {
-        say(format!("warning: {} of classic mod {} is replaced by the one of {}", c.what, c.first, c.second));
-    }
-    for (target, path) in &overlay {
-        let how = if files.iter().any(|f| f.rel == *target) { "read instead of the game's" } else { "added to the game's files" };
-        say(format!("file {target}: {} {how}", path.display()));
-    }
-    hidden.extend(installed::hidden_files(&entries, disabled));
-    let mut on = Vec::new();
-    for e in &entries {
-        let off = openxiii_mods::is_disabled(disabled, &e.id);
-        let what = if off && !e.added.is_empty() { "turned off, its added files are left out" } else { "on" };
-        say(format!("game folder: {} ({} added file(s), {} overwritten), {what}", e.name, e.added.len(), e.overwritten.len()));
-        if !off || e.always_on() {
-            on.push(e.id.clone());
-        }
-    }
-    // The maps these mods bring, for the menus that list maps (Select level): the classic mods'
-    // new maps, and the maps added to the game folder that are not left out.
-    let is_map = |rel: &str| installed::is_map_path(rel) && !installed::is_original(rel);
-    let stem = |p: &std::path::Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
-    let mut maps: Vec<String> = overlay.iter().filter(|(t, _)| is_map(t)).filter_map(|(_, p)| stem(p)).collect();
-    let in_game = entries.iter().flat_map(|e| e.added.iter()).chain(copies.iter().flat_map(|(_, c)| c.iter()));
-    maps.extend(in_game.filter(|r| is_map(r) && !hidden.contains(r)).filter_map(|r| files.iter().find(|f| f.rel == *r)).filter_map(|f| stem(&f.path)));
-    let mut seen = std::collections::HashSet::new();
-    maps.retain(|m| seen.insert(m.to_ascii_lowercase()));
-    for m in &maps {
-        say(format!("map {m} (classic mod or game folder)"));
-    }
-    crate::mod_maps::set_more_maps(maps);
-    installed::set_at_start(installed::AtStart { game: game.to_path_buf(), entries, owned, copies });
-    openxiii_package::overlay::set(openxiii_package::overlay::Overlay::new(game, overlay, hidden));
-    on
-}
-
-/// The Mods page: the entries of the game folder with every file checked by its CRC-32
-/// (openxiii_mods::installed::full_entries), worked out on another thread; the CRC-32s are kept
-/// in OpenXIII's saves folder. None when the mods were not read at startup.
-pub fn check_game_folder() -> Option<std::sync::mpsc::Receiver<Vec<openxiii_mods::installed::Entry>>> {
-    use openxiii_mods::installed;
-    let start = installed::at_start()?;
-    let (game, owned) = (start.game.as_path(), start.owned.clone());
-    let cache = crate::save::folder_saves().or_else(openxiii_mods::mods_folder).map(|d| d.join(installed::CACHE_FILE));
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("game folder check".into())
-        .spawn(move || {
-            let _ = tx.send(installed::full_entries(game, cache.as_deref(), &owned));
-        })
-        .ok()?;
-    Some(rx)
 }
 
 /// The building recipe of an `[arms.<Name>]` table (openxiii_assets::mod_arms).

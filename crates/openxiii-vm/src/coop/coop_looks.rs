@@ -417,27 +417,6 @@ impl Vm {
         name
     }
 
-    /// The co-op characters' versions of first-person mesh `mesh` made for this level's players
-    /// (`held_arms_mesh`'s names, those that exist).
-    pub fn coop_arms_meshes(&self, mesh: &str) -> Vec<String> {
-        let mut recipes: Vec<&'static str> = self.improved.character_screen.arms_by_pawn.values().copied().collect();
-        recipes.sort_unstable();
-        recipes.dedup();
-        recipes
-            .into_iter()
-            .filter_map(|r| arms_mesh_name(r, mesh))
-            .filter(|n| {
-                #[cfg(feature = "mods")]
-                return openxiii_assets::mod_skeletal::get(n).is_some();
-                #[cfg(not(feature = "mods"))]
-                {
-                    let _ = n;
-                    false
-                }
-            })
-            .collect()
-    }
-
     /// The arms recipe of the co-op player holding actor `a` (its owner, owner's owner or one
     /// more: weapon, its attachment, the left hand's body), if it is a first-person mesh.
     pub(crate) fn owner_arms(&self, a: ObjId) -> Option<&'static str> {

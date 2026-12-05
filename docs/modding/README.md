@@ -38,36 +38,6 @@ turned on come first, then those turned off. The game writes `Modding catalog.ht
 `Mods/_Guide` by itself when it starts, if it is missing or out of date: every name a mod can
 use, with a search box.
 
-## Mods made for the original XIII
-
-A mod made for the original game (new maps, texture packs, sound banks: `.u`, `.utx`, `.usx`,
-`.uax`, `.ukx`, `.umx`, `.unr`, `.int` and its translations, `.hxc`, `.hsc`, `.bik` files) works
-too. Put its files in a folder of the Mods folder, without a `mod.toml`, laid out as in the game
-folder or all together:
-
-```
-Mods/
-  MyMap/
-    Maps/MyMap.unr
-    System/MyPackage.u
-    Sounds/MyMapVoices.uax
-    Sounds/PC/MyMap.hxc
-```
-
-The Mods page lists it under its folder name. When it is on, its files are read instead of the
-game's files of the same name, or in addition to them; the XIII folder itself is never changed.
-A file without a folder goes where the game has a file of that name, or else to the folder of
-its kind (`.unr` in Maps, `.utx` in TexturesPC, `.hxc` in Sounds/PC, `.u` and `.int` in System…).
-When two mods bring the same file, the later folder (by name) wins and the page shows the
-conflict.
-
-A mod already installed straight in the XIII folder is found as well: OpenXIII compares the game
-folder with the list of the original game's files (names, sizes and checksums) and shows each
-added map, each known mod and the other changes on the Mods page. One made of added files only
-can be turned off there (its files are left out, nothing is deleted). One that replaced files of
-the game is always on: move its files into a folder of the Mods folder, and put the game's own
-files back, to turn it on and off from the page.
-
 ## Your first mod in 5 minutes
 
 1. In the Mods folder, make a folder `jones-for-a-guard` and in it a file `mod.toml` (Notepad

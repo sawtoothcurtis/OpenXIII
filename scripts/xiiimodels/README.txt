@@ -89,24 +89,6 @@ file or folder" (on the left), then press Enter; textures and meshes next to it 
 Models open at their real size by default (a character is about 1.6 m). OBJ has no skeleton: characters
 come in their reference pose.
 
-Prototype builds (Xbox, PlayStation 2, early PC)
--------------------------------------------------
-The prototype builds of XIII can be opened too: the Xbox ones from December 2002 to September
-2003, the PlayStation 2 ones from May to September 2003, the PC multiplayer build of August 2003
-and the PC level editor of July 2002. Their models, characters, animations and textures are read
-in the format each build has, which changed several times before the release.
-The Xbox and PS2 builds keep all their files in one archive (xboxgame.umd, PSX2GAME.UMD) on the
-disc. Paste the path of that archive, or of the disc image itself (.iso, .bin), in "Open a file
-or folder": XIIIModels unpacks it into "Exports\Unpacked\<name>" and lists it. To browse a
-build on its own, start XIIIModels with that unpacked folder (or the build's own folder, for the
-PC ones) as the XIII folder, or drop the archive or disc image on XIIIModels.exe:
-  XIIIModels.exe "Exports\Unpacked\<name>"
-  XIIIModels.exe "<archive or disc image>"
-or unpack once from a command window (copy XIIIModels.exe to oxiii.exe for the commands):
-  oxiii unpack "<archive or disc image>" "<folder>"
-The PlayStation 2 characters and first-person weapons are read from their PS2 display lists
-(same points, faces, bones and weights as the Xbox builds of the same months).
-
 Without the web page
 --------------------
   XIIIModels.exe --console                     asks its questions in this window

@@ -1228,17 +1228,12 @@ impl Vm {
     /// player's. The window's mouse is the first player's (keyboard and mouse, windrv_input.rs
     /// update_input), the others play with a gamepad: their menu takes no mouse position, moves or
     /// clicks and draws no cursor, so the mouse player can never act in another player's menu.
-    /// False outside split screen: the engine's behaviour. In a lockstep co-op session every
-    /// player is alone at their own machine, whose window's mouse reaches their own viewport
-    /// through their commands (lockstep.rs, `PlayerCmd::wmouse`) on every machine, so each
-    /// player's menu takes their own mouse and shows their own cursor; except a menu opened as a
-    /// gamepad player's console menu (coop.rs, coop_menu_platform), which has no mouse, as that
-    /// menu in split screen.
+    /// False outside split screen: the engine's behaviour. False in a lockstep co-op session too:
+    /// there every player is alone at their own machine, whose window's mouse reaches their own
+    /// viewport through their commands (lockstep.rs, `PlayerCmd::wmouse`) on every machine, so
+    /// each player's menu takes their own mouse and shows their own cursor.
     pub(crate) fn gui_without_mouse(&self, ctrl: ObjId) -> bool {
-        if self.lockstep.is_some() {
-            return self.coop.session_console_menus.contains(&ctrl);
-        }
-        if !self.local_split() || self.engine.client.viewports.len() < 2 {
+        if (self.lockstep.is_some()) || !self.local_split() || self.engine.client.viewports.len() < 2 {
             return false;
         }
         let Some(owner) = self.gof(ctrl, "ViewportOwner") else { return false };
@@ -1316,20 +1311,6 @@ impl Vm {
         let frame = self.window_menu_frame(w as i32, h as i32);
         let size = frame.map_or((w, h), |f| (f.virtual_size.0.max(1) as u32, f.virtual_size.1.max(1) as u32));
         MenuScreen { frame, size, canvas: (w as f32, h as f32) }
-    }
-
-    /// `menu_screen` for a page OpenXIII adds to the menus (the Mods and Gamepad pages): with the menus at their
-    /// own size (Menu size Original), the page is no larger than the game's menus, the 800 × 600
-    /// the PC menus are made for (fRatioX capped at 1.25), centred on the menus' page; with the
-    /// menus scaled, the menus' page itself. Also gives the origin of the page on the menus' page
-    /// (where the GUI's MouseX / MouseY are).
-    pub fn added_page_screen(&self, w: u32, h: u32) -> (MenuScreen, (f32, f32)) {
-        let screen = self.menu_screen(w, h);
-        let scaled = self.engine.client.session_graphics.enhancements().menus_scaled;
-        if scaled || self.split_screen_menus() {
-            return (screen, (0.0, 0.0));
-        }
-        capped_page(screen)
     }
 
     /// Puts the canvas and the GUI's screen size on the menu's screen (the split-screen menu's
@@ -1877,41 +1858,6 @@ pub(crate) fn menu_frame_43(clip_x: i32, clip_y: i32) -> [i32; 4] {
     let (w, h) = if clip_x * 3 > clip_y * 4 { ((clip_y * 4 + 1) / 3, clip_y) } else { (clip_x, (clip_x * 3 + 2) / 4) };
     let (w, h) = (w.min(clip_x), h.min(clip_y));
     [(clip_x - w) / 2, (clip_y - h) / 2, w, h]
-}
-
-/// The page made for 800 × 600 at most (VIRTUAL_MENU) inside `screen`'s page, centred: the
-/// screen that places it, and its origin on `screen`'s page (Vm::added_page_screen).
-pub(crate) fn capped_page(screen: MenuScreen) -> (MenuScreen, (f32, f32)) {
-    let (w, h) = screen.size;
-    let (pw, ph) = (w.min(VIRTUAL_MENU.0 as u32), h.min(VIRTUAL_MENU.1 as u32));
-    if (pw, ph) == (w, h) {
-        return (screen, (0.0, 0.0));
-    }
-    let origin = (((w - pw) / 2) as f32, ((h - ph) / 2) as f32);
-    let outer = screen.frame.unwrap_or(MenuFrame { bicubic: false, x: 0.0, y: 0.0, scale: 1.0, virtual_size: (w as i32, h as i32) });
-    let (x, y) = outer.to_canvas(origin.0, origin.1);
-    let frame = MenuFrame { x, y, virtual_size: (pw as i32, ph as i32), ..outer };
-    (MenuScreen { frame: Some(frame), size: (pw, ph), canvas: screen.canvas }, origin)
-}
-
-#[cfg(test)]
-#[test]
-fn capped_page_is_the_menus_size_centred() {
-    // 3840 × 2160 with the menus at their own size: the 2880 × 2160 4:3 frame at 480, and in it an
-    // 800 × 600 page in the middle; its full-page backdrop still covers the window.
-    let frame = MenuFrame { bicubic: false, x: 480.0, y: 0.0, scale: 1.0, virtual_size: (2880, 2160) };
-    let (s, origin) = capped_page(MenuScreen { frame: Some(frame), size: (2880, 2160), canvas: (3840.0, 2160.0) });
-    assert_eq!((s.size, origin), ((800, 600), (1040.0, 780.0)));
-    assert_eq!(s.frame.map(|f| (f.x, f.y, f.scale)), Some((1520.0, 780.0, 1.0)));
-    let mut d = [HudDraw::Tile { x1: 0.0, y1: 0.0, x2: 800.0, y2: 600.0, uv: [0.0; 4], material: "".into(), color: [255; 4], point: false, enlarged: false, glyph: false }];
-    s.place(&mut d);
-    assert!(matches!(d[0], HudDraw::Tile { x1, y1, x2, y2, .. } if (x1, y1, x2, y2) == (0.0, 0.0, 3840.0, 2160.0)));
-    // A 4:3 window (no frame): 1600 × 1200 gives the same centred page; 800 × 600 and smaller
-    // stay the whole page.
-    let (s, origin) = capped_page(MenuScreen { frame: None, size: (1600, 1200), canvas: (1600.0, 1200.0) });
-    assert_eq!((s.size, origin, s.frame.map(|f| (f.x, f.y))), ((800, 600), (400.0, 300.0), Some((400.0, 300.0))));
-    let (s, origin) = capped_page(MenuScreen { frame: None, size: (640, 480), canvas: (640.0, 480.0) });
-    assert_eq!((s.size, origin, s.frame.is_none()), ((640, 480), (0.0, 0.0), true));
 }
 
 #[cfg(test)]

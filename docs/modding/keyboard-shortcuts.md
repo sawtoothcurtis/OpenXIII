@@ -35,7 +35,8 @@ Each `[[shortcut]]` block has these settings:
 | `sound` | a sound played at the player | `sound = "Mod.MyHum"` |
 | `command` | a console command | `command = "modwho"` |
 
-One shortcut does one thing: write exactly one of `spawn`, `give`, `sound` or `command`. In the console,
+One shortcut does one thing: write exactly one of `spawn`, `give`, `sound` or `command`. The cheat
+build of the game already uses F5, F6, F7 and F11: choose other keys. In the console,
 `modkey K` does what the K shortcut does without pressing it.
 
 Older mods write `[[action]]` instead of `[[shortcut]]`: both work the same.
@@ -43,7 +44,8 @@ Older mods write `[[action]]` instead of `[[shortcut]]`: both work the same.
 ## If it does not work
 
 - The key does nothing: `mods-log.txt` lists every keyboard shortcut ("keyboard shortcut K")
-  and says when a name is wrong. The game window keeps F3, F4, F8 and F9: a shortcut on them never runs, and the log says so when the game starts.
+  and says when a name is wrong. The game window keeps F3, F4, F8 and F9 (and F5, F6, F7, F11 in
+  the test builds): a shortcut on them never runs, and the log says so when the game starts.
   Free keys: K, L, J, H, U, O, P, Insert, NumPad2 to NumPad9.
 - Two mods use the same key: the mod whose folder comes last wins; the Mods page shows the
   conflict.

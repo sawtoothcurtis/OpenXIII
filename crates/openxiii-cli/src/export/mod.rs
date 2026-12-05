@@ -13,7 +13,6 @@ mod fbx;
 pub mod gltf;
 pub mod images;
 mod obj;
-pub mod unpack;
 pub mod wizard;
 
 use openxiii_assets::world::{material_image, Image};
@@ -296,10 +295,6 @@ fn static_model(library: &mut Library, materials: &mut Materials, stem: &str, p:
 fn skeletal_model(library: &mut Library, materials: &mut Materials, stem: &str, p: &Package, data: &[u8], index: usize, scale: f32) -> Result<Model, String> {
     use openxiii_assets::skeletal::SkeletalMesh;
     let mesh = SkeletalMesh::read(p, data, index).map_err(|e| e.to_string())?;
-    if mesh.faces.is_empty() && mesh.points.is_empty() {
-        // The PlayStation 2 builds keep a character's geometry in their own skinning lists.
-        return Err("no geometry in this mesh".into());
-    }
     let points: Vec<[f32; 3]> = (0..mesh.points.len()).map(|i| mesh.transformed_point(i)).collect();
     let mut positions = Vec::with_capacity(mesh.wedges.len());
     let mut uvs = Vec::with_capacity(mesh.wedges.len());
@@ -609,7 +604,6 @@ fn parse_options(args: &[String]) -> Result<(Options, Option<PathBuf>), String> 
 pub const USAGE: &str = "  oxiii browse [XIII folder] [--out <folder>]  Model browser: list, 3D preview and export, in the web browser
 \
   oxiii export                  Asks in the console what to export (models or textures, formats)
-  oxiii unpack <archive.umd|disc image> <output>  Unpacks the packages of an Xbox or PS2 build as a game folder
   oxiii export <package|folder> <output> [options]  Exports the StaticMeshes and SkeletalMeshes
       --textured (default) | --separate | --textures-only
       --format obj|gltf|glb|fbx|bvh|psk|ase (default obj; psk = PSK + PSA)   --images png|tga|dds (default png)
@@ -667,9 +661,6 @@ pub fn print_report(report: &Report, out: &Path) {
     }
     for f in report.failed.iter().take(20) {
         out!("failed: {f}");
-    }
-    if report.failed.len() > 20 {
-        out!("… and {} more failed", report.failed.len() - 20);
     }
 }
 

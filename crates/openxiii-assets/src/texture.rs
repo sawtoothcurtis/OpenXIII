@@ -146,16 +146,6 @@ impl Texture {
             let colors = t.take(count * 4)?;
             palette = Some(colors.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect());
         }
-        // PlayStation 2 lightmaps (licensee 52): P8 with an empty palette, one intensity byte per
-        // texel. The game draws them as a second pass (TFX decal, ALPHA A=1 B=2 C=0 D=2: frame x As
-        // / 128) through a CLUT whose entry i is (0, 0, 0, i): the frame is multiplied by byte /
-        // 128 (GS dump and video memory of a PS2 map in PCSX2). As a grey ramp for a modulate that
-        // takes 255 = 1.0, that is the byte doubled; the same map's PC lightmap also holds twice
-        // the PS2 byte (Hual04c: PS2 35, PC DXT3 66 to 69).
-        if package.header.licensee == 52 && format == Format::P8 && palette.as_ref().is_none_or(|p| p.is_empty()) {
-            let scale = 2;
-            palette = Some((0..=255u32).map(|i| { let v = (i * scale).min(255) as u8; [v, v, v, 255] }).collect());
-        }
         Ok(Texture { format, mips, palette, trailing })
     }
 

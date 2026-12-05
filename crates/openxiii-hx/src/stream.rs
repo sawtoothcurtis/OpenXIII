@@ -309,85 +309,10 @@ pub struct HxDecoder {
     total: u32,
     decoded: u32,
     first: bool,
-    /// PlayStation 2 streams (format 3, PS ADPCM), decoded as they are read.
-    psx: Option<PsxStream>,
-}
-
-/// A PS ADPCM stream read from its file a few frames at a time: one 16-byte frame per channel
-/// in turn (28 samples each), the filter state kept per channel.
-struct PsxStream {
-    file: std::io::BufReader<std::fs::File>,
-    start: u64,
-    size: u64,
-    read: u64,
-    state: Vec<(i32, i32)>,
-    /// Decoded frames not handed out yet (interleaved).
-    pending: std::collections::VecDeque<i16>,
-}
-
-impl PsxStream {
-    fn open(src: &StreamSource) -> Option<PsxStream> {
-        use std::io::{Seek, SeekFrom};
-        let mut f = std::fs::File::open(&src.path).ok()?;
-        f.seek(SeekFrom::Start(src.offset)).ok()?;
-        Some(PsxStream {
-            file: std::io::BufReader::with_capacity(0x8000, f),
-            start: src.offset,
-            size: src.data_size as u64,
-            read: 0,
-            state: vec![(0, 0); src.channels.max(1) as usize],
-            pending: Default::default(),
-        })
-    }
-
-    /// Decodes one block (a 16-byte frame of each channel): 28 interleaved frames.
-    fn block(&mut self) -> bool {
-        use std::io::Read;
-        let ch = self.state.len();
-        if self.read + 16 * ch as u64 > self.size {
-            return false;
-        }
-        let mut raw = vec![0u8; 16 * ch];
-        if self.file.read_exact(&mut raw).is_err() {
-            return false;
-        }
-        self.read += raw.len() as u64;
-        let mut out = vec![0i16; 28 * ch];
-        for c in 0..ch {
-            let mut one = openxiii_assets::audio::decode_psx_frame(&raw[c * 16..c * 16 + 16], &mut self.state[c]);
-            for (i, s) in one.drain(..).enumerate() {
-                out[i * ch + c] = s;
-            }
-        }
-        self.pending.extend(out);
-        true
-    }
-
-    fn rewind(&mut self) {
-        use std::io::{Seek, SeekFrom};
-        let _ = self.file.seek(SeekFrom::Start(self.start));
-        self.read = 0;
-        self.pending.clear();
-        for s in &mut self.state {
-            *s = (0, 0);
-        }
-    }
 }
 
 impl HxDecoder {
     pub fn open(src: &StreamSource) -> Option<HxDecoder> {
-        if src.format_tag == 3 {
-            let channels = src.channels.max(1) as usize;
-            let frames = (src.data_size as u64 / (16 * channels as u64) * 28) as u32;
-            return Some(HxDecoder {
-                inner: StreamDecoder::new(Box::new(std::io::Cursor::new(Vec::new())), channels),
-                channels,
-                total: if src.total > 0 { src.total.min(frames) } else { frames },
-                decoded: 0,
-                first: false,
-                psx: Some(PsxStream::open(src)?),
-            });
-        }
         // 0x6EFD0 -> 0x71630 refuses any format other than 16; callers
         // pass the bits as a byte.
         if src.bits as u8 != 16 {
@@ -405,23 +330,12 @@ impl HxDecoder {
             total: src.total,
             decoded: 0,
             first: true,
-            psx: None,
         })
     }
 
     /// At most `frames` frames into `out`; (frames, end of stream).
     pub fn read(&mut self, out: &mut [i16], frames: usize) -> (usize, Option<bool>) {
         let ch = self.channels;
-        if let Some(s) = &mut self.psx {
-            let want = frames.min((self.total - self.decoded.min(self.total)) as usize);
-            while s.pending.len() < want * ch && s.block() {}
-            let n = want.min(s.pending.len() / ch);
-            for (o, v) in out[..n * ch].iter_mut().zip(s.pending.drain(..n * ch)) {
-                *o = v;
-            }
-            self.decoded += n as u32;
-            return (n, Some(self.decoded >= self.total || n < want));
-        }
         let remaining = self.total.wrapping_sub(self.decoded) as usize;
         let n = frames.min(remaining);
         let mut got = 0;
@@ -457,28 +371,6 @@ impl HxDecoder {
     }
 
     pub fn seek(&mut self, frame: u32) {
-        if let Some(s) = &mut self.psx {
-            // Straight to the 28-frame block holding the frame (16 bytes per channel each), the
-            // filter state restarting from zero there, then the frames before it in the block
-            // dropped. Decoding everything from the start took up to a second for the music's
-            // jumps between segments, during which the sound stalled.
-            let ch = self.channels;
-            let target = frame.min(self.total) as usize;
-            let block = target / 28;
-            s.rewind();
-            {
-                use std::io::{Seek, SeekFrom};
-                let offset = (block * 16 * ch) as u64;
-                let _ = s.file.seek(SeekFrom::Start(s.start + offset));
-                s.read = offset;
-            }
-            let skip = target - block * 28;
-            if skip > 0 && s.block() {
-                s.pending.drain(..(skip * ch).min(s.pending.len()));
-            }
-            self.decoded = target as u32;
-            return;
-        }
         self.inner.seek(frame);
         self.decoded = self.inner.position();
         self.first = true;
@@ -781,7 +673,7 @@ impl std::fmt::Debug for Reserve {
 fn open_reserve_decoder(src: &StreamSource) -> Option<Box<dyn FrameSource + Send>> {
     match src.format_tag {
         1 => PcmDecoder::open(src).map(|d| Box::new(d) as Box<dyn FrameSource + Send>),
-        2 | 3 => HxDecoder::open(src).map(|mut d| {
+        2 => HxDecoder::open(src).map(|mut d| {
             FrameSource::forget_header(&mut d);
             Box::new(d) as Box<dyn FrameSource + Send>
         }),
@@ -1495,8 +1387,7 @@ impl StreamState {
         let channels = src.map_or(1, |s| s.channels.max(1) as usize);
         let decoder = src.and_then(|s| match s.format_tag {
             1 => PcmDecoder::open(s).map(|d| Box::new(d) as Box<dyn FrameSource>),
-            // 3: PlayStation 2 PS ADPCM (HxDecoder decodes it whole when opened).
-            2 | 3 => HxDecoder::open(s).map(|d| Box::new(d) as Box<dyn FrameSource>),
+            2 => HxDecoder::open(s).map(|d| Box::new(d) as Box<dyn FrameSource>),
             _ => None,
         });
         // Ubi ADPCM decoder opened: its first fill is requested from the look-ahead thread.

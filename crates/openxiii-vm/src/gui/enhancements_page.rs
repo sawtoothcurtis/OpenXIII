@@ -3,7 +3,7 @@
 //! title, focus highlight and help bar, with its own lines hidden and one line per improvement in
 //! their place (enhancements.rs): Field of view, Render scale, Anti-aliasing, Anisotropic filtering, Shadow
 //! quality, Shadow distance, Stable effects, Smooth flares (greyed while the effects are
-//! off), Rain drops, Flashback, Loading screen, HUD size, Sharp menus, Sharp text, Story recaps, Speech bubbles.
+//! off), Rain drops, Flashback, Loading screen, HUD size, Sharp menus, Sharp text, Story recaps.
 //!
 //! [`ROWS`] lines are shown at a time; the list scrolls with the focus (Up / Down, the wheel),
 //! with the Select level page's scroll bar beside it. Under the lines, a help box describes the
@@ -38,11 +38,10 @@ pub enum Line {
     SharpMenus,
     SharpText,
     StoryRecaps,
-    SpeechBubbles,
 }
 
 impl Line {
-    pub const ALL: [Line; 17] = [
+    pub const ALL: [Line; 16] = [
         Line::FieldOfView,
         Line::RenderScale,
         Line::Antialiasing,
@@ -59,7 +58,6 @@ impl Line {
         Line::SharpMenus,
         Line::SharpText,
         Line::StoryRecaps,
-        Line::SpeechBubbles,
     ];
 
     /// Its caption, and the short form used when the caption does not fit.
@@ -81,7 +79,6 @@ impl Line {
             Line::SharpMenus => (Text::VideoSharpMenus, Text::VideoSharpMenus),
             Line::SharpText => (Text::VideoSharpText, Text::VideoSharpText),
             Line::StoryRecaps => (Text::VideoStoryRecaps, Text::VideoStoryRecapsShort),
-            Line::SpeechBubbles => (Text::VideoSpeechBubbles, Text::VideoSpeechBubblesShort),
         }
     }
 
@@ -104,7 +101,6 @@ impl Line {
             Line::SharpMenus => Text::HelpSharpMenus,
             Line::SharpText => Text::HelpSharpText,
             Line::StoryRecaps => Text::HelpStoryRecaps,
-            Line::SpeechBubbles => Text::HelpSpeechBubbles,
         }
     }
 
@@ -126,7 +122,6 @@ impl Line {
             Line::SharpMenus => e.sharp_menus.into(),
             Line::SharpText => e.sharp_text.into(),
             Line::StoryRecaps => e.story_recaps.into(),
-            Line::SpeechBubbles => e.speech_bubbles.into(),
             Line::MenuSize => e.menus_scaled.into(),
         }
     }
@@ -149,7 +144,6 @@ impl Line {
             Line::SharpMenus => e.sharp_menus = on,
             Line::SharpText => e.sharp_text = on,
             Line::StoryRecaps => e.story_recaps = on,
-            Line::SpeechBubbles => e.speech_bubbles = on,
             Line::MenuSize => e.menus_scaled = on,
         }
     }
@@ -194,16 +188,12 @@ pub struct EnhPage {
     base: Enhancements,
     /// Graphics and Custom's values when the page was opened: what Escape puts back.
     start: (crate::enhancements::GraphicsMode, Option<Enhancements>),
-    /// Each line's caption as it fits its box: true for the short form. Measured at the page's
-    /// first Paint (empty until then) and again after the window changes size (`measured_ratio`):
-    /// a row never shows a caption wider than its box,
+    /// Each line's caption as it fits its box: true for the short form. Measured once, at the
+    /// page's first Paint (empty until then): a row never shows a caption wider than its box,
     /// not even for the frame in which it changes line.
-    pub(crate) short: Vec<bool>,
+    short: Vec<bool>,
     /// Height of the rows' text in the canvas's font, measured with the captions (0 until then).
     text_h: f32,
-    /// The rows' ratio (XIIIComboControl OldRatioX / OldRatioY) the captions were measured at:
-    /// a window that changes size with the page open has them measured again.
-    pub(crate) measured_ratio: (f32, f32),
     /// Text colour of a row before it was greyed.
     text_color: Option<Value>,
     /// Row given the focus last (a focus moved by the mouse shows as a change).
@@ -368,16 +358,13 @@ impl Vm {
 
     /// Which lines need their short caption, measured with the canvas's SmallFont in a row's
     /// caption box (as XIIIComboControl.Paint draws it: FirstBoxWidth less its arrow and a
-    /// margin), once the rows have been laid out; again when the rows have been laid out for
-    /// another window size (Alt+Enter or the window resized with the page open: the captions,
-    /// the text height and the rows' whole-pixel tops were the first size's).
-    pub(crate) fn enhancements_page_measure(&mut self, c: ObjId) {
+    /// margin), once the rows have been laid out.
+    fn enhancements_page_measure(&mut self, c: ObjId) {
         let p = &self.improved.enhancements_page;
-        let Some(&row) = p.rows.first() else { return };
-        let ratio = (self.propr(row, "OldRatioX").as_float(), self.propr(row, "OldRatioY").as_float());
-        if !p.short.is_empty() && (p.measured_ratio == ratio) {
+        if !p.short.is_empty() {
             return;
         }
+        let Some(&row) = p.rows.first() else { return };
         let split = self.propr(row, "fSplitX").as_float();
         let room = self.propr(row, "FirstBoxWidth").as_float() - (32.0 + 2.0 * 4.0) * split;
         if room <= 0.0 {
@@ -399,7 +386,6 @@ impl Vm {
             .collect();
         self.set_prop(c, "Font", font);
         self.improved.enhancements_page.short = short;
-        self.improved.enhancements_page.measured_ratio = ratio;
         self.enhancements_page_tops();
         self.enhancements_page_rows();
     }

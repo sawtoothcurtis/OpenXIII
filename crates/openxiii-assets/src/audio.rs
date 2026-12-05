@@ -45,8 +45,7 @@ impl SoundSet {
             language: "fr".into(),
         };
         for name in names {
-            let path = openxiii_package::bank_file(game, name);
-            let _ = &dir;
+            let path = openxiii_package::child_any_case(&dir, &format!("{name}.hxc"));
             let Ok(data) = std::fs::read(&path) else {
                 continue;
             };
@@ -189,53 +188,9 @@ impl SoundSet {
                 crate::ubi_adpcm::tweaks_first_read(&mut samples, ch, got);
                 Some(Pcm { rate: w.sample_rate, channels: ch as u16, samples })
             }
-            Codec::Psx => {
-                let ch = w.channels.max(1);
-                Some(Pcm { rate: w.sample_rate, channels: ch, samples: decode_psx(&bytes, ch as usize) })
-            }
             _ => None,
         }
     }
-}
-
-/// PlayStation ADPCM (VAG): 16-byte frames (shift and filter, flags, 28 four-bit samples, low
-/// nibble first); several channels alternate frame by frame (the PS2 banks' streams).
-pub fn decode_psx(data: &[u8], channels: usize) -> Vec<i16> {
-    let channels = channels.max(1);
-    let frames = data.len() / 16 / channels;
-    let mut out = vec![0i16; frames * 28 * channels];
-    for c in 0..channels {
-        let mut state = (0i32, 0i32);
-        for f in 0..frames {
-            let p = (f * channels + c) * 16;
-            for (i, s) in decode_psx_frame(&data[p..p + 16], &mut state).into_iter().enumerate() {
-                out[(f * 28 + i) * channels + c] = s;
-            }
-        }
-    }
-    out
-}
-
-/// One 16-byte PS ADPCM frame: 28 samples, with the channel's filter state (s1, s2).
-pub fn decode_psx_frame(frame: &[u8], state: &mut (i32, i32)) -> Vec<i16> {
-    const F: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
-    let shift = (frame[0] & 15) as i32;
-    let filter = ((frame[0] >> 4) as usize).min(4);
-    let (mut s1, mut s2) = *state;
-    let mut out = Vec::with_capacity(28);
-    for i in 0..28 {
-        let byte = frame[2 + i / 2];
-        let mut n = ((byte >> (4 * (i & 1))) & 15) as i32;
-        if n >= 8 {
-            n -= 16;
-        }
-        let s = (((n << 12) >> shift) + ((s1 * F[filter].0 + s2 * F[filter].1) >> 6)).clamp(-32768, 32767);
-        s2 = s1;
-        s1 = s;
-        out.push(s as i16);
-    }
-    *state = (s1, s2);
-    out
 }
 
 /// The external file of a wave (a bank's stream, ".\plage01.hsc"), next to the bank: the name after
@@ -244,10 +199,6 @@ pub fn decode_psx_frame(frame: &[u8], state: &mut (i32, i32)) -> Vec<i16> {
 fn open_external(bank_path: &Path, resource: &str) -> Option<std::fs::File> {
     let name = resource.rsplit(['\\', '/']).next()?;
     let dir = bank_path.parent()?;
-    // Mods build: a classic mod's stream read instead of the game's.
-    if let Some(file) = openxiii_package::overlay::get().and_then(|o| o.replacement(&dir.join(name))) {
-        return std::fs::File::open(file).ok();
-    }
     std::fs::File::open(dir.join(name)).ok().or_else(|| {
         let found = std::fs::read_dir(dir).ok()?.flatten().find(|e| e.file_name().to_str().is_some_and(|f| f.eq_ignore_ascii_case(name)))?;
         std::fs::File::open(found.path()).ok()
@@ -263,7 +214,6 @@ pub fn wave_length(bank_path: &Path, data: &[u8], w: &crate::hx::Wave) -> (u64, 
     };
     match w.codec {
         Codec::Pcm16 => (size / (2 * channels), w.sample_rate),
-        Codec::Psx => (size / (16 * channels) * 28, w.sample_rate),
         Codec::UbiAdpcm => {
             let head: Option<Vec<u8>> = match &w.location {
                 Location::Internal { offset, .. } => data.get(*offset as usize..*offset as usize + 0x30).map(|b| b.to_vec()),

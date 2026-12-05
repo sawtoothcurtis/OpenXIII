@@ -366,7 +366,7 @@ pub static EVENTS: &[(&str, &str, &str, &str)] = &[
     ("fire", "[who]", "shooter, weapon_class", "at each shot of a player (without who), of who, or of every character (\"all\")"),
     ("pickup", "", "player, class", "when an item comes into a player's inventory"),
     ("event", "name", "player", "when the map fires that event (a trigger, a door, a scene); the player who caused it"),
-    ("key", "key", "player", "when a player presses the key (A-Z, 0-9, F1, F2, F10, F12...; the game window keeps F3, F4, F8 and F9)"),
+    ("key", "key", "player", "when a player presses the key (A-Z, 0-9, F1, F2, F10, F12...; the game window keeps F3 to F9 and F11)"),
     ("map_end", "", "map", "when the map is left for another one (a new level, a checkpoint loaded, the menus)"),
     ("loading", "", "from_map, to_map, failed", "when the next map starts loading, after map_end; failed is \"failed\" after a lost mission. What it draws with hud_... is the loading screen, and hold_start() keeps it until release_start()"),
     ("loaded", "", "map", "while the start is held: the next map is ready (the handler is the new map's script)"),
@@ -913,7 +913,7 @@ fn api_on(lua: &Lua, args: MultiValue) -> mlua::Result<MultiValue> {
         "event" => Trigger::Event { name: String::from_lua(next("the event's name")?, lua)?, listener: None, dispatcher: None, tried: false },
         "key" => {
             let key = String::from_lua(next("the key")?, lua)?;
-            // The game window keeps some keys (co-op screen): said once.
+            // The game window keeps some keys (co-op screen, cheats): said once.
             if let Some(w) = openxiii_mods::behaviour::reserved_key_warning(&key) {
                 let line = format!("on(\"key\", \"{key}\") ({}): {w}", caller(lua));
                 if let Some(mut st) = lua.app_data_mut::<State>() {

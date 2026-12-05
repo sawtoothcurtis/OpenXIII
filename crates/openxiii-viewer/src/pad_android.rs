@@ -28,8 +28,6 @@ const B_LB: u32 = 1 << 4;
 const B_RB: u32 = 1 << 5;
 const B_HIGH: u32 = 1 << 10;
 const B_LOW: u32 = 1 << 11;
-const B_LEFT: u32 = 1 << 12;
-const B_RIGHT: u32 = 1 << 13;
 
 /// Gamepad slots (at most 4, like EnumJoysticksCallback), None if none.
 static GAMEPADS: Mutex<[Option<Gamepad>; 4]> = Mutex::new([None; 4]);
@@ -160,8 +158,6 @@ impl Pads {
         let mut b = crate::choice_level::ButtonsMenu::default();
         for m in Self::state_value().into_iter().flatten() {
             let y = m.axes[1];
-            b.left |= m.buttons_list & B_LEFT != 0 || m.axes[0] < -0.5;
-            b.right |= m.buttons_list & B_RIGHT != 0 || m.axes[0] > 0.5;
             b.high |= m.buttons_list & B_HIGH != 0 || y < -0.5;
             b.low_value |= m.buttons_list & B_LOW != 0 || y > 0.5;
             b.validate |= m.buttons_list & B_A != 0;

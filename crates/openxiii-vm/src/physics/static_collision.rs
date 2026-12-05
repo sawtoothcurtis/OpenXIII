@@ -120,50 +120,6 @@ impl Vm {
             Some(crate::value::Value::Asset(m)) => m,
             _ => String::new(),
         };
-        // Mods build only (PS2 maps come with a mod): PlayStation 2 meshes (licensee 52), whose
-        // own collision data is not read yet, collide with their drawn triangles.
-        #[cfg(feature = "mods")]
-        let ps2 = {
-            let lib = self.library.as_mut()?;
-            let (loaded, index) = lib.resolve(path)?;
-            if loaded.package.header.licensee == 52 && loaded.package.export_class(index) == "StaticMesh" {
-                let mesh = openxiii_assets::static_mesh::StaticMesh::read(&loaded.package, &loaded.data, index).ok()?;
-                let names: Vec<String> = mesh.materials.iter().map(|&m| match ObjectRef::from(m) {
-                    ObjectRef::None => String::new(),
-                    ObjectRef::Export(_) => format!("{}.{}", loaded.name, loaded.package.object_path(m.into())),
-                    _ => loaded.package.object_path(m.into()),
-                }).collect();
-                Some((mesh, names))
-            } else {
-                None
-            }
-        };
-        // A PS2 mesh the game's own package also has (same name, same triangles: barbillard
-        // checked, 268 of 268): the PC mesh's prepared collision tree, read in no time, instead of
-        // building one from the drawn triangles (up to a second for the counter, in the middle
-        // of the game).
-        #[cfg(feature = "mods")]
-        if ps2.is_some() {
-            if let Some(sets) = self.pc_twin_collision(path, &simplified) {
-                return Some(sets);
-            }
-        }
-        #[cfg(feature = "mods")]
-        if let Some((mesh, names)) = ps2 {
-            let mut tris = Vec::new();
-            for (s, section) in mesh.sections.iter().enumerate() {
-                for t in mesh.section_triangles(section) {
-                    tris.push([t[0], t[1], t[2], s as u16]);
-                }
-            }
-            let (verts, tris, nodes) = kdop::build_tree(&mesh.positions, &tris)?;
-            let section_tags: Vec<u32> = (0..mesh.sections.len()).map(|s| self.material_tag(names.get(s).map_or("", String::as_str))).collect();
-            let tags = tris.iter().map(|t| section_tags.get(t[3] as usize).copied().unwrap_or(0)).collect();
-            let (lo, hi) = (mesh.bounds_min.map(|x| x - 1.0), mesh.bounds_max.map(|x| x + 1.0));
-            let full = KdopSet::new(verts, tris, nodes, tags);
-            let simple = KdopSet::new(Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            return Some(LocalSets { full, simple, use_simple_line: false, use_simple_box: false, root: [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]] });
-        }
         let (full, simple, use_simple_line, use_simple_box) = {
             let lib = self.library.as_mut()?;
             let (loaded, index) = lib.resolve(path)?;
@@ -200,76 +156,6 @@ impl Vm {
         let full = set(full);
         let simple = set(simple);
         Some(LocalSets { full, simple, use_simple_line, use_simple_box, root: [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]] })
-    }
-
-    /// Mods build only: the collisions of a PlayStation 2 map's placed meshes, made at load.
-    #[cfg(feature = "mods")]
-    pub(crate) fn ps2_prewarm_collisions(&mut self, map_name: &str, actors: &[ObjId]) {
-        let ps2 = self.library.as_mut().and_then(|l| l.get(map_name)).is_some_and(|m| m.package.header.licensee == 52);
-        self.ps2_map = ps2;
-        openxiii_package::set_bank_overrides_on(ps2);
-        self.ps2_map_name = if ps2 { map_name.to_string() } else { String::new() };
-        if !ps2 {
-            return;
-        }
-        let paths: std::collections::BTreeSet<String> = actors.iter().filter_map(|&a| match self.prop(a, "StaticMesh") {
-            Value::Asset(p) if !p.is_empty() => Some(p),
-            _ => None,
-        }).collect();
-        for p in paths {
-            let _ = self.mesh_collision(&p);
-        }
-    }
-
-    /// Mods build only: the collision of the game's own (PC) mesh of the same path as a PS2
-    /// mesh, from the game's StaticMeshes folder; None when the game has no such mesh.
-    #[cfg(feature = "mods")]
-    fn pc_twin_collision(&mut self, path: &str, simplified: &str) -> Option<LocalSets> {
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex, OnceLock};
-        type Loaded = Arc<(String, openxiii_package::Package, Vec<u8>)>;
-        static CACHE: OnceLock<Mutex<HashMap<String, Option<Loaded>>>> = OnceLock::new();
-        let (package_name, inner) = path.split_once('.')?;
-        let game = self.system_dir.as_ref()?.parent()?.to_path_buf();
-        let loaded = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .ok()?
-            .entry(package_name.to_ascii_lowercase())
-            .or_insert_with(|| {
-                let file = openxiii_package::child_any_case(&openxiii_package::child_any_case(&game, "StaticMeshes"), &format!("{package_name}.usx"));
-                let data = std::fs::read(file).ok()?;
-                let package = openxiii_package::Package::parse(&data).ok()?;
-                (package.header.licensee != 52).then(|| Arc::new((package_name.to_string(), package, data)))
-            })
-            .clone()?;
-        let (name, package, data) = (&loaded.0, &loaded.1, &loaded.2);
-        let index = (0..package.exports.len()).find(|&i| package.object_path(ObjectRef::Export(i)).eq_ignore_ascii_case(inner) && package.export_class(i) == "StaticMesh")?;
-        let mesh = openxiii_assets::static_mesh::StaticMesh::read(package, data, index).ok()?;
-        let col = openxiii_assets::static_collision::read(package, data, index).ok()?;
-        let qualified = |m: i32| match ObjectRef::from(m) {
-            ObjectRef::None => String::new(),
-            ObjectRef::Export(_) => format!("{name}.{}", package.object_path(m.into())),
-            _ => package.object_path(m.into()),
-        };
-        let material = |i: u16| {
-            if (i as i16) < 0 {
-                return simplified.to_string();
-            }
-            match mesh.materials.get(i as usize) {
-                Some(&m) if !matches!(ObjectRef::from(m), ObjectRef::None) => qualified(m),
-                Some(_) => "Engine.DefaultTexture".to_string(),
-                None => String::new(),
-            }
-        };
-        let mut set = |c: openxiii_assets::static_collision::CollisionSet| {
-            let tags = c.triangles.iter().map(|t| material(t[3])).collect::<Vec<_>>().iter().map(|m| self.material_tag(m)).collect();
-            KdopSet::new(c.vertices, c.triangles, c.nodes, tags)
-        };
-        let full = set(col.full);
-        let simple = set(col.simple);
-        let (lo, hi) = (mesh.bounds_min.map(|x| x - 1.0), mesh.bounds_max.map(|x| x + 1.0));
-        Some(LocalSets { full, simple, use_simple_line: col.use_simple_line, use_simple_box: col.use_simple_box, root: [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]] })
     }
 
     /// Mods build only: collision of a mod's own 3D model (the full set, no simplified set), as

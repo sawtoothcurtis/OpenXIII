@@ -18,8 +18,6 @@ pub(crate) mod navigation;
 pub(crate) mod network;
 #[path = "presentation.rs"]
 pub(crate) mod presentation;
-#[path = "speech_bubbles.rs"]
-pub(crate) mod speech_bubbles;
 #[path = "storage.rs"]
 pub(crate) mod storage;
 #[path = "visual_effects.rs"]
@@ -70,10 +68,4 @@ pub(crate) struct State {
     pub(crate) help_bar: crate::help_bar_click::HelpBarClick,
     /// Improved build only: the menus' last input device, pages entered and clicks (menu_mouse.rs).
     pub(crate) menu_mouse: crate::menu_mouse::MenuMouse,
-    /// Improved build only: Enhancements' Speech bubbles (speech_bubbles.rs).
-    pub(crate) speech_bubbles: speech_bubbles::State,
-    /// Improved build only: the opening comic panels' pictures and how they were taken (gui.rs).
-    pub(crate) panel_shots: Vec<crate::improved::gui::PanelShot>,
-    /// Improved build only: objective messages laid out once, with their canvas and text (gui.rs).
-    pub(crate) objective_layouts: Vec<(crate::value::ObjId, f32, f32, String)>,
 }

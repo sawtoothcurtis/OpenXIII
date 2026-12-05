@@ -56,9 +56,6 @@ pub struct Start {
     /// Objectives at this checkpoint, in ObjectivesState format: those the original wrote at the
     /// same point of a reference game (empty at the beginning of a map).
     pub objectives_checkpoint: String,
-    /// Opened as a new map (its own start, no checkpoint record): a map a mod brings, which the
-    /// campaign never travels to.
-    pub direct: bool,
 }
 
 /// ObjectivesState text of (bCompleted, bPrimary, bAntiGoal) objectives; empty for none.
@@ -78,7 +75,7 @@ pub fn objectives_text(goals_list: &[(bool, bool, bool)]) -> String {
 
 /// All the starts, in campaign order (none without the optional table).
 pub fn starts_list() -> Vec<Start> {
-    let mut out: Vec<Start> = crate::game_data::file(TABLE_FILE)
+    crate::game_data::file(TABLE_FILE)
         .unwrap_or("")
         .lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
@@ -98,92 +95,9 @@ pub fn starts_list() -> Vec<Start> {
                 objects_list: list_value(c.get(11).copied().unwrap_or("")),
                 objectives_start: c.get(12).copied().unwrap_or("").to_string(),
                 objectives_checkpoint: c.get(13).copied().unwrap_or("").to_string(),
-                direct: false,
             })
         })
-        .collect();
-    add_mod_starts(&mut out);
-    out
-}
-
-#[cfg(feature = "mods")]
-static MOD_STARTS: std::sync::OnceLock<Vec<openxiii_mods::SelectLevelEntry>> = std::sync::OnceLock::new();
-
-/// The mods' `[map.<Map>.select_level]` tables, set once at startup (mod_setup.rs).
-#[cfg(feature = "mods")]
-pub fn set_mod_starts(list: Vec<openxiii_mods::SelectLevelEntry>) {
-    let _ = MOD_STARTS.set(list);
-}
-
-/// The maps brought by the mods turned on (mod.toml mods' own maps, classic mods, maps added to
-/// the game folder), one start each: where a mod's `[map.<Map>.select_level]` puts it, else at the
-/// end, in mod order, and the cut levels last of all. Such a map has no travel to or from the campaign, so it is opened as a new
-/// map, nothing carried over. A map the list already has, and the multiplayer maps, are left out.
-#[cfg(feature = "mods")]
-fn add_mod_starts(out: &mut Vec<Start>) {
-    add_starts_of(out, &crate::mod_maps::mod_map_names(), MOD_STARTS.get().map_or(&[], Vec::as_slice));
-}
-
-#[cfg(feature = "mods")]
-fn add_starts_of(out: &mut Vec<Start>, maps: &[String], declared: &[openxiii_mods::SelectLevelEntry]) {
-    if out.is_empty() {
-        return;
-    }
-    let multiplayer = |m: &str| ["DM_", "CTF_", "SB_"].iter().any(|p| m.len() > p.len() && m[..p.len()].eq_ignore_ascii_case(p));
-    let (mut at_end, mut cut) = (Vec::new(), Vec::new());
-    for map in maps {
-        if multiplayer(map) || out.iter().chain(&at_end).chain(&cut).any(|d: &Start| d.map_value.eq_ignore_ascii_case(map)) {
-            continue;
-        }
-        // (map, the map it follows, name)
-        let place: (String, Option<String>, String) = if let Some(e) = declared.iter().find(|e| e.map.eq_ignore_ascii_case(map)) {
-            (e.map.clone(), e.after.clone(), e.name.clone())
-        } else {
-            (map.clone(), None, map.clone())
-        };
-        let start = Start {
-            map_value: place.0,
-            portal_value: "PlayerStart".into(),
-            tag: "None".into(),
-            sound_value: String::new(),
-            description: place.2,
-            number: 1,
-            position: [0.0; 3],
-            yaw: 0,
-            music_vars: Vec::new(),
-            objects_list: Vec::new(),
-            objectives_start: String::new(),
-            objectives_checkpoint: String::new(),
-            direct: true,
-        };
-        // The cut levels (the Extras page's) at the very end, under their heading on the page,
-        // with the item's own name (a mod installed by an older build may still name it otherwise).
-        if let Some(item) = openxiii_mods::cut_content::ITEMS.iter().find(|i| i.map.eq_ignore_ascii_case(&start.map_value)) {
-            cut.push(Start { description: item.name.to_string(), ..start });
-            continue;
-        }
-        match place.1.and_then(|after| out.iter().rposition(|d| d.map_value.eq_ignore_ascii_case(&after))) {
-            Some(i) => out.insert(i + 1, start),
-            None => at_end.push(start),
-        }
-    }
-    out.extend(at_end);
-    out.extend(cut);
-}
-
-#[cfg(not(feature = "mods"))]
-fn add_mod_starts(_: &mut Vec<Start>) {}
-
-/// True for a map of the cut content (the levels the Extras page installs from another build):
-/// Select level lists them at the bottom, under the "Cut content" heading.
-#[cfg(feature = "mods")]
-pub fn is_cut_map(map: &str) -> bool {
-    openxiii_mods::cut_content::ITEMS.iter().any(|i| i.map.eq_ignore_ascii_case(map))
-}
-
-#[cfg(not(feature = "mods"))]
-pub fn is_cut_map(_: &str) -> bool {
-    false
+        .collect()
 }
 
 /// A game weapon or item for the test loadout of Select level: class, displayed name, ammo
@@ -410,15 +324,6 @@ impl Vm {
             self.log.push(format!("Log: Select level: start {url} missing from select_level.tsv"));
             return false;
         };
-        if d.direct {
-            // A new map, as a menu opens one (TRAVEL_Absolute, no items).
-            self.engine_set_client_travel(d.map_value.clone(), 0, false);
-            if let Some(root) = self.propr(page, "myRoot").as_object() {
-                let _ = self.call_named(root, "CloseAll", vec![Value::Bool(true)]);
-                let _ = self.goto_state(root, "", "");
-            }
-            return true;
-        }
         if self.sheet_select_level(pc, &d).is_none() {
             let pawn_value = self.propr(pc, "Pawn").as_object();
             self.log.push(format!("Log: Select level: record of {url} impossible (pawn: {pawn_value:?})"));
@@ -432,80 +337,5 @@ impl Vm {
             }
         }
         launches
-    }
-}
-
-#[cfg(all(test, feature = "mods"))]
-mod mod_starts_tests {
-    use super::*;
-
-    fn start(map: &str, portal: &str) -> Start {
-        Start {
-            map_value: map.into(),
-            portal_value: portal.into(),
-            tag: "None".into(),
-            sound_value: String::new(),
-            description: map.into(),
-            number: 1,
-            position: [0.0; 3],
-            yaw: 0,
-            music_vars: Vec::new(),
-            objects_list: Vec::new(),
-            objectives_start: String::new(),
-            objectives_checkpoint: String::new(),
-            direct: false,
-        }
-    }
-
-    fn maps(list: &[Start]) -> Vec<(String, bool)> {
-        list.iter().map(|s| (format!("{}#{}", s.map_value, s.portal_value), s.direct)).collect()
-    }
-
-    /// A map a mod places after Amos01 goes after its last start (before Toits01) under the mod's
-    /// name, opened as a new
-    /// map; a map without a known place goes at the end; a campaign map a mod replaces, and the
-    /// multiplayer maps, are not added. Negative control: without mod maps the list is unchanged.
-    #[test]
-    fn mod_maps_in_the_list() {
-        let base = vec![start("Amos01", "PlayerStart"), start("Amos01", "Check2"), start("Toits01", "PlayerStart")];
-        let foo = openxiii_mods::SelectLevelEntry { map: "Foo01".into(), name: "Foo".into(), after: Some("Amos01".into()) };
-        let bar = openxiii_mods::SelectLevelEntry { map: "Bar02".into(), name: "Bar".into(), after: Some("Amos01".into()) };
-        let mut list = base.clone();
-        add_starts_of(&mut list, &["MyMap".into(), "bar02".into(), "DM_Mine".into(), "Toits01".into(), "Foo01".into()], &[foo.clone(), bar]);
-        assert_eq!(
-            maps(&list),
-            [
-                ("Amos01#PlayerStart".to_string(), false),
-                ("Amos01#Check2".to_string(), false),
-                ("Foo01#PlayerStart".to_string(), true),
-                ("Bar02#PlayerStart".to_string(), true),
-                ("Toits01#PlayerStart".to_string(), false),
-                ("MyMap#PlayerStart".to_string(), true),
-            ]
-        );
-        assert_eq!((list[2].description.as_str(), list[3].description.as_str()), ("Foo", "Bar"));
-        let mut same = base.clone();
-        add_starts_of(&mut same, &[], &[foo.clone()]);
-        assert_eq!(maps(&same), maps(&base));
-        let mut empty = Vec::new();
-        add_starts_of(&mut empty, &["Bar02".into()], &[]);
-        assert!(empty.is_empty());
-    }
-
-    /// A cut level (Bar01, installed by the Extras page) goes last, after the maps without a
-    /// known place, even when its entry names a map to follow. Negative control: an ordinary
-    /// map with the same entry goes after that map.
-    #[test]
-    fn cut_maps_go_last() {
-        let base = vec![start("Amos01", "PlayerStart"), start("Toits01", "PlayerStart")];
-        // Named as an older install's mod.toml names it: shown with the item's name.
-        let bar01 = openxiii_mods::SelectLevelEntry { map: "Bar01".into(), name: "Barfight".into(), after: Some("Amos01".into()) };
-        let foo = openxiii_mods::SelectLevelEntry { map: "Foo01".into(), name: "Foo".into(), after: Some("Amos01".into()) };
-        let mut list = base.clone();
-        add_starts_of(&mut list, &["Bar01".into(), "MyMap".into(), "Foo01".into()], &[bar01, foo]);
-        let names: Vec<_> = list.iter().map(|s| s.map_value.as_str()).collect();
-        assert_eq!(names, ["Amos01", "Foo01", "Toits01", "MyMap", "Bar01"]);
-        assert_eq!((list[1].description.as_str(), list[4].description.as_str()), ("Foo", "Bar fight"));
-        assert!(is_cut_map("bar01") && !is_cut_map("Foo01"));
     }
 }

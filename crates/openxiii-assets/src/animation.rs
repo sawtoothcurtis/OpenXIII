@@ -8,15 +8,6 @@
 //! positions (compact n × 3 × f32), rotation key times (compact n × f32);
 //! then AnimSeqs (compact n × [name, groups (compact n × name), StartFrame i32, NumFrames i32,
 //! notifies (compact n × [Time f32, function (name)]; no object in XIII), Rate f32]).
-//!
-//! The prototypes store the tracks in two earlier layouts, read into the same structures:
-//! licensee 52 (Xbox and PS2 builds of 2003) puts a u32 (always 0) before each track's four u16;
-//! licensee 38 (Xbox, December 2002) gives each track its own arrays: u32 (always 0), quaternions
-//! (compact n × 4 × i16), positions (compact n × 3 × f32), key times (compact n × f32, as many as
-//! the quaternions), and has no shared arrays after the tracks; licensee 26 (PC level editor,
-//! July 2002) has the same per-track arrays with f32 quaternions (compact n × 4 × f32), and
-//! seven more bytes after each move's tracks (always zero there). Float quaternions are also
-//! kept packed to i16, as the sampling reads them.
 
 use openxiii_package::{Package, Reader, Result};
 
@@ -63,15 +54,6 @@ pub struct MeshAnimation {
     pub sequences: Vec<Sequence>,
 }
 
-/// Track layout of a MeshAnimation (see the module notes).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    Final,
-    TrackFlags,
-    TrackArrays,
-    TrackArraysFloat,
-}
-
 fn f32r(r: &mut Reader) -> Result<f32> {
     Ok(f32::from_bits(r.u32()?))
 }
@@ -83,23 +65,8 @@ impl MeshAnimation {
         Self::read_native(&data[object.end..export.serial_offset as usize + export.serial_size as usize])
     }
 
-    /// Native part of the object (after the properties), up to the end of the export. The final
-    /// game's layout is tried first, then the prototypes' ones; the first that reads the object
-    /// to its exact end is kept.
+    /// Native part of the object (after the properties), up to the end of the export.
     pub fn read_native(data: &[u8]) -> Result<Self> {
-        let first = Self::read_layout(data, Layout::Final);
-        if first.is_ok() {
-            return first;
-        }
-        for layout in [Layout::TrackFlags, Layout::TrackArrays, Layout::TrackArraysFloat] {
-            if let Ok(anim) = Self::read_layout(data, layout) {
-                return Ok(anim);
-            }
-        }
-        first
-    }
-
-    fn read_layout(data: &[u8], layout: Layout) -> Result<Self> {
         let end = data.len();
         let mut r = Reader::new(data, 0);
         r.i32()?;
@@ -111,60 +78,14 @@ impl MeshAnimation {
                 let start_bone = r.i32()?;
                 let flags = r.u32()?;
                 let bone_indices = (0..r.compact()?).map(|_| r.i32()).collect::<Result<Vec<_>>>()?;
-                let quat = |r: &mut Reader| Ok([r.u16()? as i16, r.u16()? as i16, r.u16()? as i16, r.u16()? as i16]);
-                let position = |r: &mut Reader| Ok([f32r(r)?, f32r(r)?, f32r(r)?]);
-                let mut float_quats = Vec::new();
-                let (tracks, raw_quats, positions, times) = if matches!(layout, Layout::TrackArrays | Layout::TrackArraysFloat) {
-                    let (mut tracks, mut raw_quats, mut positions, mut times) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                    for _ in 0..r.compact()? {
-                        r.u32()?;
-                        let (quat_start, pos_start) = (raw_quats.len(), positions.len());
-                        for _ in 0..r.compact()? {
-                            if layout == Layout::TrackArraysFloat {
-                                let q = [f32r(&mut r)?, f32r(&mut r)?, f32r(&mut r)?, f32r(&mut r)?];
-                                raw_quats.push(q.map(|c| (c.clamp(-1.0, 1.0) * 32767.0).round() as i16));
-                                float_quats.push(q);
-                            } else {
-                                raw_quats.push(quat(&mut r)?);
-                            }
-                        }
-                        for _ in 0..r.compact()? {
-                            positions.push(position(&mut r)?);
-                        }
-                        let key_times = r.compact()?;
-                        if key_times as usize != raw_quats.len() - quat_start {
-                            return Err(openxiii_package::Error::BadIndex(key_times));
-                        }
-                        for _ in 0..key_times {
-                            times.push(f32r(&mut r)?);
-                        }
-                        let index = |n: usize| u16::try_from(n).map_err(|_| openxiii_package::Error::BadIndex(n as i32));
-                        tracks.push(Track {
-                            pos_start: index(pos_start)?,
-                            quat_start: index(quat_start)?,
-                            quat_count: index(raw_quats.len() - quat_start)?,
-                            pos_count: index(positions.len() - pos_start)?,
-                        });
-                    }
-                    if layout == Layout::TrackArraysFloat {
-                        r.take(7)?;
-                    }
-                    (tracks, raw_quats, positions, times)
-                } else {
-                    let tracks = (0..r.compact()?)
-                        .map(|_| {
-                            if layout == Layout::TrackFlags {
-                                r.u32()?;
-                            }
-                            Ok(Track { pos_start: r.u16()?, quat_start: r.u16()?, quat_count: r.u16()?, pos_count: r.u16()? })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let raw_quats = (0..r.compact()?).map(|_| quat(&mut r)).collect::<Result<Vec<_>>>()?;
-                    let positions = (0..r.compact()?).map(|_| position(&mut r)).collect::<Result<Vec<_>>>()?;
-                    let times = (0..r.compact()?).map(|_| f32r(&mut r)).collect::<Result<Vec<_>>>()?;
-                    (tracks, raw_quats, positions, times)
-                };
-                let quats = if layout == Layout::TrackArraysFloat { float_quats } else { raw_quats.iter().map(|q| q.map(|v| v as f32 / 32767.0)).collect() };
+                let tracks = (0..r.compact()?)
+                    .map(|_| Ok(Track { pos_start: r.u16()?, quat_start: r.u16()?, quat_count: r.u16()?, pos_count: r.u16()? }))
+                    .collect::<Result<Vec<_>>>()?;
+                let raw_quats =
+                    (0..r.compact()?).map(|_| Ok([r.u16()? as i16, r.u16()? as i16, r.u16()? as i16, r.u16()? as i16])).collect::<Result<Vec<_>>>()?;
+                let quats = raw_quats.iter().map(|q| q.map(|v| v as f32 / 32767.0)).collect();
+                let positions = (0..r.compact()?).map(|_| Ok([f32r(&mut r)?, f32r(&mut r)?, f32r(&mut r)?])).collect::<Result<Vec<_>>>()?;
+                let times = (0..r.compact()?).map(|_| f32r(&mut r)).collect::<Result<Vec<_>>>()?;
                 Ok(Move { root_speed, track_time, start_bone, flags, bone_indices, tracks, quats, raw_quats, positions, times })
             })
             .collect::<Result<Vec<_>>>()?;

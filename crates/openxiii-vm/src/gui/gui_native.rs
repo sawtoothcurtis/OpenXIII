@@ -331,14 +331,8 @@ impl Vm {
             // (+0xD4): 0 on PC.
             "HasMemoryCardBeenChanged" | "SetMemoryCardActivation" => Value::Bool(false),
             // UGUIController::execIsThereACheckpoint / execLoadAtCheckpoint.
-            "IsThereACheckpoint" => Value::Bool(self.engine.save.as_ref().is_some_and(|d| d.is_there_a_checkpoint()) || !self.ps2_map_name.is_empty()),
+            "IsThereACheckpoint" => Value::Bool(self.engine.save.as_ref().is_some_and(|d| d.is_there_a_checkpoint())),
             "LoadAtCheckpoint" => {
-                // Mods build, PlayStation 2 map (opened alone, without a checkpoint of its
-                // own): Retry opens the map again from its start.
-                if !self.ps2_map_name.is_empty() {
-                    self.engine_set_client_travel(self.ps2_map_name.clone(), 0, false);
-                    return Some(Value::Bool(true));
-                }
                 let from_start = if supplied.first() == Some(&true) { args[0].as_int() } else { 0 };
                 let ok = match self.save_device() {
                     Some(d) if d.is_there_a_checkpoint() => d.launch_from_checkpoint(from_start, 3),

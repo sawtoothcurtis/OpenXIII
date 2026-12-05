@@ -269,8 +269,8 @@ pub enum PlaceKey {
     Remove,
 }
 
-/// IK_F8: free in XIII too (DefUser.ini binds F1 and F12; F2 opens the console; F10 is the
-/// window's menu).
+/// IK_F8: free in XIII too (DefUser.ini binds F1 and F12; F2 opens the console; F5, F6, F7, F11
+/// are the test builds' cheats, F10 the window's menu).
 pub const REMOVE_KEY: u8 = 0x77;
 
 /// `text` (a place file) without the lines of these keys (whatever their case).
@@ -284,7 +284,8 @@ pub fn remove_place_lines(text: &str, keys: &[&str]) -> String {
     out
 }
 
-/// IK_F3 and IK_F4: free in XIII (DefUser.ini binds nothing there).
+/// IK_F3 and IK_F4: free in XIII (DefUser.ini binds nothing there; F5, F6, F7, F11 are the test
+/// builds' cheats).
 pub const SPOT_KEY: u8 = 0x72;
 pub const CAMERA_KEY: u8 = 0x73;
 

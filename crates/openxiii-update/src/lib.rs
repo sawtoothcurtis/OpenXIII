@@ -1,23 +1,14 @@
 //! New version notice of the released game: at launch, before the game window opens, OpenXIII asks
 //! GitHub which release is the latest and, when it is newer than this build, says so in a small system
-//! window. On Windows: "Download and install", "Later" or "Don't ask again"; installing closes
-//! OpenXIII, downloads the release's package from GitHub, checks its published size and SHA-256,
-//! puts the new files in place (or leaves the old version intact) and starts the game again
-//! (windows_helper.rs). On Linux: "Open the download page", "Later" or "Don't ask again", and the
-//! player updates by hand. Nothing here runs inside the game, which stays unchanged.
+//! window: "Open the download page", "Later" or "Don't ask again". Nothing is downloaded or installed:
+//! the release page opens in the player's browser. Nothing here runs inside the game, which stays unchanged.
 //!
 //! One request per launch, to github.com only, with nothing sent about the player or the machine (no
-//! telemetry); installing asks api.github.com for the release's details, then downloads it.
-//! "Don't ask again" writes `Auto=false` in update.ini, next to OpenXIII.ini. Android has the
-//! notice only, in its launcher (android/app/src/main/java/org/openxiii/UpdateNotice.java).
+//! telemetry). "Don't ask again" writes `Auto=false` in update.ini, next to OpenXIII.ini. Android has
+//! the same notice in its launcher (android/app/src/main/java/org/openxiii/UpdateNotice.java).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-#[cfg_attr(not(windows), allow(dead_code))]
-mod install;
-#[cfg(windows)]
-mod windows_helper;
 
 /// The official repository.
 pub const REPOSITORY: &str = "https://github.com/sawtoothcurtis/OpenXIII";
@@ -50,40 +41,6 @@ pub fn version_of_redirect(location: &str, repository: &str) -> Option<String> {
 /// The page of a release (built from the version, never taken from the answer as is).
 pub fn release_page(version: &str) -> String {
     format!("{REPOSITORY}/releases/tag/v{version}")
-}
-
-/// The GitHub API's description of a release.
-pub fn api_release_url(version: &str) -> String {
-    let path = REPOSITORY.strip_prefix("https://github.com/").unwrap_or(REPOSITORY);
-    format!("https://api.github.com/repos/{path}/releases/tags/v{version}")
-}
-
-/// Where a release's package is downloaded from (built here, never taken from GitHub's answer).
-pub fn download_url(version: &str, asset: &str) -> String {
-    format!("{REPOSITORY}/releases/download/v{version}/{asset}")
-}
-
-/// 64 hexadecimal digits.
-pub fn is_sha256(hex: &str) -> bool {
-    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// What GitHub publishes about a package of a release.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Asset {
-    pub size: u64,
-    /// Lowercase hexadecimal.
-    pub sha256: String,
-}
-
-/// The package `name` in the API's description of a release: its size and SHA-256 (GitHub's
-/// "digest": "sha256:<hex>"). None when it is missing or anything about it is not as expected.
-pub fn asset_of_release(json: &str, name: &str) -> Option<Asset> {
-    let release: serde_json::Value = serde_json::from_str(json).ok()?;
-    let asset = release.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(name))?;
-    let size = asset.get("size")?.as_u64().filter(|&s| s > 0 && s < 1 << 32)?;
-    let hex = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
-    is_sha256(hex).then(|| Asset { size, sha256: hex.to_ascii_lowercase() })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -177,15 +134,11 @@ fn open_page(url: &str) {
 /// What the player answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// Windows: download and install; Linux: open the download page.
-    Install,
+    Open,
     Later,
     Never,
 }
 
-#[cfg(windows)]
-const INSTALL: &str = "Download and install";
-#[cfg(not(windows))]
 const OPEN: &str = "Open the download page";
 const LATER: &str = "Later";
 const NEVER: &str = "Don't ask again";
@@ -195,7 +148,7 @@ mod windows_dialog;
 
 #[cfg(windows)]
 fn ask(title: &str, heading: &str, text: &str) -> Answer {
-    windows_dialog::ask(title, heading, text, INSTALL, LATER, NEVER)
+    windows_dialog::ask(title, heading, text, OPEN, LATER, NEVER)
 }
 
 /// Linux: zenity's window when it is installed, otherwise a line in the terminal.
@@ -215,7 +168,7 @@ fn ask(title: &str, heading: &str, text: &str) -> Answer {
         .output();
     match zenity {
         Ok(out) => match out.status.code() {
-            Some(0) => Answer::Install,
+            Some(0) => Answer::Open,
             _ if String::from_utf8_lossy(&out.stdout).trim() == NEVER => Answer::Never,
             _ => Answer::Later,
         },
@@ -226,25 +179,11 @@ fn ask(title: &str, heading: &str, text: &str) -> Answer {
     }
 }
 
-/// At the very start of the program: when it was started as the update's helper (Windows), does
-/// the update and ends; otherwise returns at once.
-pub fn run_helper_if_asked() {
-    #[cfg(windows)]
-    if let Some(args) = windows_helper::helper_args() {
-        windows_helper::run(&args)
-    }
-}
-
 /// At launch of the released game, before its window: unless the player turned it off, says when a
-/// newer version exists. Returns when the game should start; installing (Windows) or opening the
-/// download page (Linux) ends the program instead.
-/// `data`: the folder of OpenXIII's settings; `title`: the window title; `asset`: this build's
-/// package in a release (Windows).
-pub fn at_launch(data: &Path, title: &str, asset: &str) {
-    #[cfg(windows)]
-    windows_helper::clean_leftovers();
-    #[cfg(not(windows))]
-    let _ = asset;
+/// newer version exists. Returns when the game should start; "Open the download page" opens it and
+/// ends the program instead (the player is updating).
+/// `data`: the folder of OpenXIII's settings; `title`: the window title.
+pub fn at_launch(data: &Path, title: &str) {
     if !enabled(data) {
         return;
     }
@@ -254,19 +193,9 @@ pub fn at_launch(data: &Path, title: &str, asset: &str) {
         Err(e) => return eprintln!("update: could not look for a new version: {e}"),
     };
     let heading = format!("OpenXIII {version} is available");
-    #[cfg(windows)]
-    let text = format!(
-        "This is version {VERSION}. OpenXIII will close, download the new version from the official OpenXIII page on GitHub, install it and start again. Saves and settings are kept."
-    );
-    #[cfg(not(windows))]
     let text = format!("This is version {VERSION}. The new version can be downloaded from the official OpenXIII page on GitHub.");
     match ask(title, &heading, &text) {
-        Answer::Install => {
-            #[cfg(windows)]
-            match windows_helper::start(&version, asset) {
-                Ok(()) => std::process::exit(0),
-                Err(e) => eprintln!("update: cannot install here ({e}); the download page opens instead"),
-            }
+        Answer::Open => {
             open_page(&release_page(&version));
             std::process::exit(0)
         }
@@ -304,35 +233,6 @@ mod tests {
         assert_eq!(version_of_redirect(&format!("{r}/releases/tag/v1.0/../../evil"), r), None);
         assert_eq!(version_of_redirect("", r), None);
         assert_eq!(release_page("0.2.0"), format!("{r}/releases/tag/v0.2.0"));
-    }
-
-    #[test]
-    fn release_details() {
-        let name = "OpenXIII-Enhanced-windows.zip";
-        let hex = "fd1c726d650d51daa363a3d28da6882bb6729c00ae856512b33521ce57a43df0";
-        let release = |assets: &str| format!(r#"{{"tag_name":"v0.1.3","assets":[{{"name":"XIIIModels-windows.zip","size":5,"digest":"sha256:{hex}"}},{assets}]}}"#);
-        let good = release(&format!(r#"{{"name":"{name}","size":12190891,"digest":"sha256:{}"}}"#, hex.to_uppercase()));
-        assert_eq!(asset_of_release(&good, name), Some(Asset { size: 12190891, sha256: hex.into() }));
-        // Missing digest (older releases), wrong name, bad or short hex, wrong algorithm, no size.
-        assert_eq!(asset_of_release(&release(&format!(r#"{{"name":"{name}","size":12190891}}"#)), name), None);
-        assert_eq!(asset_of_release(&release(&format!(r#"{{"name":"{name}","size":1,"digest":null}}"#)), name), None);
-        assert_eq!(asset_of_release(&good, "OpenXIII-Classic-windows.zip"), None);
-        assert_eq!(asset_of_release(&release(&format!(r#"{{"name":"{name}","size":1,"digest":"sha256:{}"}}"#, "g".repeat(64))), name), None);
-        assert_eq!(asset_of_release(&release(&format!(r#"{{"name":"{name}","size":1,"digest":"sha256:{}"}}"#, &hex[..63])), name), None);
-        assert_eq!(asset_of_release(&release(&format!(r#"{{"name":"{name}","size":1,"digest":"sha512:{hex}"}}"#)), name), None);
-        assert_eq!(asset_of_release(&release(&format!(r#"{{"name":"{name}","size":0,"digest":"sha256:{hex}"}}"#)), name), None);
-        assert_eq!(asset_of_release(&release(&format!(r#"{{"name":"{name}","digest":"sha256:{hex}"}}"#)), name), None);
-        assert_eq!(asset_of_release("not json", name), None);
-        assert_eq!(asset_of_release(r#"{"message":"Not Found"}"#, name), None);
-    }
-
-    #[test]
-    fn addresses() {
-        assert_eq!(api_release_url("0.1.3"), "https://api.github.com/repos/sawtoothcurtis/OpenXIII/releases/tags/v0.1.3");
-        assert_eq!(
-            download_url("0.1.3", "OpenXIII-Classic-windows.zip"),
-            "https://github.com/sawtoothcurtis/OpenXIII/releases/download/v0.1.3/OpenXIII-Classic-windows.zip"
-        );
     }
 
     #[test]

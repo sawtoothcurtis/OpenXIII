@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Mark of the playable version (window title, dialog boxes).
-pub const MARK: &str = concat!("OpenXIII ", env!("CARGO_PKG_VERSION"));
+/// Mark of the playable version (window title, corner of the main menu).
+pub const MARK: &str = "OpenXIII 0.1.3";
 
 /// Folder of OpenXIII's settings and saves.
 pub fn folder_data() -> PathBuf {

@@ -13,7 +13,7 @@ pub const LANGUAGES: [&str; 5] = ["int", "frt", "det", "itt", "est"];
 /// A text added by OpenXIII. `{0}`, `{1}` are filled by [`fill`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Text {
-    /// Main menu box (label under its onomatopoeia): the Extras page (Mods and Cut content tabs).
+    /// Main menu box (label under its onomatopoeia).
     MenuMods,
     MenuCoop,
     /// Entry of the Load page, title of the Select level page.
@@ -53,18 +53,6 @@ pub enum Text {
     WhatModel,
     WhatModelReplacement,
     WhatCharacter,
-    /// Mods page: a file two classic mods both bring.
-    WhatFile,
-    /// Mods page: a classic XIII mod of the Mods folder and the changes made straight in the XIII
-    /// folder (the tag under the name, the text at the bottom of the box).
-    ClassicTag,
-    ClassicAbout,
-    ClassicAlsoInGame,
-    InGameTag,
-    InGameAlwaysOnTag,
-    InGameAbout,
-    InGameAlwaysOnAbout,
-    InGameOther,
     /// Map, what is replaced.
     WhatMapReplacement,
     /// Co-op page: its entries (New game, Continue and Load are the
@@ -245,8 +233,6 @@ pub enum Text {
     VideoSharpText,
     VideoStoryRecaps,
     VideoStoryRecapsShort,
-    VideoSpeechBubbles,
-    VideoSpeechBubblesShort,
     VideoMenuSize,
     VideoMenuSizeShort,
     VideoScaled,
@@ -265,42 +251,11 @@ pub enum Text {
     HelpSharpMenus,
     HelpSharpText,
     HelpStoryRecaps,
-    HelpSpeechBubbles,
-    /// Extras page: the Cut content tab, its Barfight row and its help line.
-    CutContentTab,
-    CutRequiresPs2Beta,
-    CutBarfightAbout,
-    CutInstall,
-    CutInstallHelp,
-    CutUninstall,
-    CutUninstallHelp,
-    CutInstalled,
-    /// Extras page, Cut content: the install's progress line and the folder picker's title.
-    CutChoosing,
-    CutBuilding,
-    CutPickerTitle,
-    /// Extras page, Cut content: the message boxes (titles, then texts; {0}: the level).
-    CutDoneTitle,
-    CutDone,
-    CutFailedTitle,
-    CutNotPs2Beta,
-    CutFolderTaken,
-    CutNoPicker,
-    CutWriteFailed,
-    CutUninstallTitle,
-    CutConfirmUninstall,
-    CutUninstalledTitle,
-    CutUninstalled,
-    /// After an install or an uninstall: the game restarts (desktop) or is to be restarted.
-    RestartsNow,
-    RestartToApply,
-    HelpTabsKeys,
-    HelpTabsPad,
 }
 
 /// Every text, then its English, French, German, Italian and Spanish versions.
 pub const TABLE: &[(Text, [&str; 5])] = &[
-    (Text::MenuMods, ["Extras", "Extras", "Extras", "Extra", "Extras"]),
+    (Text::MenuMods, ["Mods", "Mods", "Mods", "Mod", "Mods"]),
     (Text::MenuCoop, ["Co-op", "Co-op", "Koop", "Co-op", "Co-op"]),
     (Text::SelectLevel, ["Select level", "Sélectionner un niveau", "Levelauswahl", "Selezione livello", "Elegir nivel"]),
     (Text::All, ["All", "Tout", "Alles", "Tutto", "Todo"]),
@@ -312,7 +267,7 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::VideoFieldOfView, ["Field of view", "Champ de vision", "Sichtfeld", "Campo visivo", "Campo de visión"]),
     (Text::VideoFieldOfViewShort, ["FOV", "FOV", "FOV", "FOV", "FOV"]),
     (Text::HelpFieldOfView, ["Adjusts how wide your view of the world is. Default: 85° (original game).", "Règle la largeur de la vue du décor. Par défaut : 85° (jeu d'origine).", "Stellt ein, wie weit die Sicht auf die Umgebung ist. Standard: 85° (Originalspiel).", "Regola l'ampiezza della visuale dell'ambiente. Predefinito: 85° (gioco originale).", "Ajusta la amplitud de la vista del escenario. Por defecto: 85° (juego original)."]),
-    (Text::VideoRenderScale, ["Render scale", "Échelle de rendu", "Skalierung", "Scala", "Escala"]),
+    (Text::VideoRenderScale, ["Render scale", "Échelle", "Skalierung", "Scala", "Escala"]),
     (Text::VideoAntialiasing, ["Anti-aliasing", "Anticrénelage", "Kantenglättung", "Antialiasing", "Antialiasing"]),
     (Text::VideoTextureFilter, ["Anisotropic filtering", "Filtrage anisotrope", "Anisotrope Filterung", "Filtro anisotropico", "Filtrado anisotrópico"]),
     (Text::VideoTextureFilterShort, ["Aniso. filtering", "Filtrage aniso.", "Aniso. Filterung", "Filtro aniso.", "Filtrado aniso."]),
@@ -326,8 +281,8 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::VideoGraphics, ["Graphics", "Graphismes", "Grafik", "Grafica", "Gráficos"]),
     (Text::VideoGraphicsOriginal, ["Original", "Original", "Original", "Originale", "Originales"]),
     (Text::VideoGraphicsEnhanced, ["Enhanced", "Amélioré", "Verbessert", "Migliorata", "Mejorados"]),
-    (Text::VideoVsync, ["V-sync", "V-sync", "V-Sync", "Sincronia verticale", "Sincronía vertical"]),
-    (Text::VideoVsyncShort, ["V-sync", "V-sync", "V-Sync", "V-Sync", "V-Sync"]),
+    (Text::VideoVsync, ["V-sync", "Synchro verticale", "V-Sync", "Sincronia verticale", "Sincronía vertical"]),
+    (Text::VideoVsyncShort, ["V-sync", "Synchro V.", "V-Sync", "V-Sync", "V-Sync"]),
     (Text::VideoVsyncOn, ["On", "Activée", "An", "Sì", "Sí"]),
     (Text::VideoVsyncOff, ["Off", "Désactivée", "Aus", "No", "No"]),
     (Text::VideoGraphicsCustom, ["Custom", "Personnalisé", "Eigene", "Personalizzata", "Personalizados"]),
@@ -345,11 +300,11 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::VideoShadowDistanceShort, ["Shadow range", "Portée ombres", "Schattenweite", "Portata ombre", "Alcance sombras"]),
     (Text::VideoEffectsAngles, ["Stable effects", "Effets stables", "Stabile Effekte", "Effetti stabili", "Efectos estables"]),
     (Text::VideoEffectsAnglesShort, ["Stable effects", "Effets stables", "Stabile Effekte", "Effetti stabili", "Efectos estables"]),
-    (Text::VideoSmoothFlares, ["Smooth flares", "Flares adoucis", "Weiche Lichthöfe", "Aloni sfumati", "Halos suaves"]),
-    (Text::VideoSmoothFlaresShort, ["Flares", "Flares", "Lichthöfe", "Aloni", "Halos"]),
+    (Text::VideoSmoothFlares, ["Smooth flares", "Halos adoucis", "Weiche Lichthöfe", "Aloni sfumati", "Halos suaves"]),
+    (Text::VideoSmoothFlaresShort, ["Flares", "Halos", "Lichthöfe", "Aloni", "Halos"]),
     (Text::VideoRainDrops, ["Rain drops", "Gouttes de pluie", "Regentropfen", "Gocce di pioggia", "Gotas de lluvia"]),
     (Text::VideoRainDropsShort, ["Rain drops", "Gouttes", "Tropfen", "Gocce", "Gotas"]),
-    (Text::VideoFlashback, ["Flashback", "Flashback", "Rückblenden", "Flashback", "Flashbacks"]),
+    (Text::VideoFlashback, ["Flashback", "Souvenirs", "Rückblenden", "Flashback", "Flashbacks"]),
     (Text::VideoLoadingScreen, ["Loading screen", "Écran de chargement", "Ladebildschirm", "Caricamento", "Pantalla de carga"]),
     (Text::VideoLoadingScreenShort, ["Loading", "Chargement", "Laden", "Caricamento", "Carga"]),
     (Text::VideoHudSize, ["HUD size", "Taille du HUD", "HUD-Größe", "Dimensione HUD", "Tamaño del HUD"]),
@@ -358,8 +313,6 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::VideoSharpText, ["Sharp text", "Texte net", "Scharfer Text", "Testo nitido", "Texto nítido"]),
     (Text::VideoStoryRecaps, ["Story recaps", "Récaps de l'histoire", "Story-Rückblicke", "Riassunti storia", "Resúmenes"]),
     (Text::VideoStoryRecapsShort, ["Recaps", "Récaps", "Rückblicke", "Riassunti", "Resúmenes"]),
-    (Text::VideoSpeechBubbles, ["Speech bubbles", "Bulles de dialogue", "Sprechblasen", "Fumetti dei dialoghi", "Bocadillos de diálogo"]),
-    (Text::VideoSpeechBubblesShort, ["Bubbles", "Bulles", "Sprechblasen", "Fumetti", "Bocadillos"]),
     (Text::VideoMenuSize, ["Menu size", "Taille des menus", "Menügröße", "Dimensione menu", "Tamaño de menús"]),
     (Text::VideoMenuSizeShort, ["Menu size", "Taille menus", "Menügröße", "Dim. menu", "Tamaño menús"]),
     (Text::VideoScaled, ["Scaled", "Agrandie", "Skaliert", "Ingrandita", "Ampliado"]),
@@ -372,188 +325,13 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::HelpEffectsAngles, ["Smoke, particles and sprites no longer vanish when you turn your head.", "La fumée, les particules et les sprites ne disparaissent plus quand on tourne la tête.", "Rauch, Partikel und Sprites verschwinden nicht mehr, wenn man den Kopf dreht.", "Fumo, particelle e sprite non spariscono più quando giri la testa.", "El humo, las partículas y los sprites ya no desaparecen al girar la cabeza."]),
     (Text::HelpSmoothFlares, ["Lights fade in and out gently and hide behind walls.", "Les lumières apparaissent et disparaissent en douceur, et se cachent derrière les murs.", "Lichter blenden sanft ein und aus und verschwinden hinter Wänden.", "Le luci appaiono e scompaiono dolcemente e si nascondono dietro i muri.", "Las luces aparecen y desaparecen suavemente y se ocultan tras las paredes."]),
     (Text::HelpRainDrops, ["Raindrop effect in snowy levels, exclusive to the original Xbox version.", "Gouttes sur l'écran dans les niveaux enneigés, propres à la version Xbox d'origine.", "Tropfen auf dem Bildschirm in verschneiten Levels, wie nur in der Xbox-Fassung.", "Gocce sullo schermo nei livelli innevati, esclusive della versione Xbox originale.", "Gotas en la pantalla en los niveles nevados, exclusivas de la versión original de Xbox."]),
-    (Text::HelpFlashback, ["Look of the memory scenes: PC or Xbox.", "Aspect des flashbacks : PC ou Xbox.", "Aussehen der Rückblenden: PC oder Xbox.", "Aspetto dei ricordi: PC o Xbox.", "Aspecto de los recuerdos: PC o Xbox."]),
+    (Text::HelpFlashback, ["Look of the memory scenes: PC or Xbox.", "Aspect des souvenirs : PC ou Xbox.", "Aussehen der Rückblenden: PC oder Xbox.", "Aspetto dei ricordi: PC o Xbox.", "Aspecto de los recuerdos: PC o Xbox."]),
     (Text::HelpLoadingScreen, ["PC: drawn at the screen's real size. Console: centered and scaled.", "PC : dessiné à la vraie taille de l'écran. Console : centré et agrandi.", "PC: in echter Bildschirmgröße. Konsole: zentriert und skaliert.", "PC: alla dimensione reale dello schermo. Console: centrato e ingrandito.", "PC: al tamaño real de la pantalla. Consola: centrado y ampliado."]),
     (Text::HelpHudSize, ["Size of the in-game HUD. Original: real pixels, as in the PC game.", "Taille du HUD en jeu. Original : vrais pixels, comme dans le jeu PC.", "Größe des HUD im Spiel. Original: echte Pixel, wie in der PC-Fassung.", "Dimensione dell'HUD in gioco. Originale: pixel reali, come nel gioco PC.", "Tamaño del HUD en el juego. Original: píxeles reales, como en el juego de PC."]),
     (Text::HelpSharpMenus, ["Smoother, less jagged edges on the menu drawings.", "Bords plus lisses et moins crénelés sur les dessins des menus.", "Glattere, weniger gezackte Kanten an den Menüzeichnungen.", "Bordi più lisci e meno seghettati nei disegni dei menu.", "Bordes más suaves y menos dentados en los dibujos de los menús."]),
     (Text::HelpSharpText, ["Sharper menu text at high resolutions.", "Texte des menus plus net en haute résolution.", "Schärferer Menütext bei hohen Auflösungen.", "Testo dei menu più nitido ad alte risoluzioni.", "Texto de los menús más nítido en altas resoluciones."]),
     (Text::HelpStoryRecaps, ["Comic-style recaps of the story between levels, as on console.", "Rappels de l'histoire en bulles de BD entre les niveaux, comme sur console.", "Rückblicke auf die Geschichte als Comic-Sprechblasen zwischen den Levels, wie auf Konsole.", "Riassunti della storia a fumetti tra un livello e l'altro, come su console.", "Resúmenes de la historia en bocadillos de cómic entre niveles, como en consola."]),
-    (Text::HelpSpeechBubbles, ["Characters' lines appear in a bubble over the one who speaks; radios and the earpiece stay at the top.", "Les répliques s'affichent dans une bulle au-dessus de celui qui parle ; radios et oreillette restent en haut.", "Dialogzeilen erscheinen in einer Sprechblase über der sprechenden Figur; Funk und Ohrhörer bleiben oben.", "Le battute appaiono in un fumetto sopra chi parla; radio e auricolare restano in alto.", "Las frases aparecen en un bocadillo sobre quien habla; radios y auricular siguen arriba."]),
     (Text::StartLevel, ["Start level", "Lancer le niveau", "Level starten", "Avvia livello", "Iniciar nivel"]),
-    // Kept in English in every language, like "MODS".
-    (Text::CutContentTab, ["CUT CONTENT", "CUT CONTENT", "CUT CONTENT", "CUT CONTENT", "CUT CONTENT"]),
-    // The PS2 pre-production build the cut levels come from: the build of 22 May 2003.
-    (
-        Text::CutRequiresPs2Beta,
-        [
-            "Requires the XIII PS2 build (22 May 2003)",
-            "Nécessite le build PS2 de XIII (22 mai 2003)",
-            "Benötigt den PS2-Build von XIII (22. Mai 2003)",
-            "Richiede la build PS2 di XIII (22 maggio 2003)",
-            "Requiere la build de PS2 de XIII (22 de mayo de 2003)",
-        ],
-    ),
-    (
-        Text::CutBarfightAbout,
-        [
-            "A level cut from the game, found in the XIII PS2 build.",
-            "Un niveau retiré du jeu, retrouvé dans le build PS2 de XIII.",
-            "Ein aus dem Spiel gestrichenes Level, gefunden im PS2-Build von XIII.",
-            "Un livello tagliato dal gioco, trovato nella build PS2 di XIII.",
-            "Un nivel eliminado del juego, encontrado en la build de PS2 de XIII.",
-        ],
-    ),
-    // The original game has the word only in English (Window.int, InstallButton of the
-    // engine's setup dialog), so the five languages are added here.
-    (Text::CutInstall, ["INSTALL", "INSTALLER", "INSTALLIEREN", "INSTALLA", "INSTALAR"]),
-    (
-        Text::CutInstallHelp,
-        [
-            "Press {0} and choose the XIII PS2 build.",
-            "Appuyez sur {0} et choisissez le build PS2 de XIII.",
-            "{0} drücken und den PS2-Build von XIII wählen.",
-            "Premi {0} e scegli la build PS2 di XIII.",
-            "Pulsa {0} y elige la build de PS2 de XIII.",
-        ],
-    ),
-    (Text::CutUninstall, ["UNINSTALL", "DÉSINSTALLER", "DEINSTALLIEREN", "DISINSTALLA", "DESINSTALAR"]),
-    (
-        Text::CutUninstallHelp,
-        [
-            "Press {0} to remove it from the level selection menu.",
-            "Appuyez sur {0} pour le retirer du menu de sélection des niveaux.",
-            "{0} drücken, um es aus dem Levelauswahlmenü zu entfernen.",
-            "Premi {0} per toglierlo dal menu di selezione dei livelli.",
-            "Pulsa {0} para quitarlo del menú de selección de niveles.",
-        ],
-    ),
-    (Text::CutInstalled, ["Installed", "Installé", "Installiert", "Installato", "Instalado"]),
-    (Text::CutChoosing, ["Choose the build...", "Choisissez le build...", "Build wählen...", "Scegli la build...", "Elige la build..."]),
-    (
-        Text::CutBuilding,
-        [
-            "Building the PC version... {0}%",
-            "Création de la version PC... {0} %",
-            "PC-Version wird erstellt... {0} %",
-            "Creazione della versione PC... {0}%",
-            "Creando la versión de PC... {0} %",
-        ],
-    ),
-    (
-        Text::CutPickerTitle,
-        [
-            "Choose the XIII PS2 build folder",
-            "Choisissez le dossier du build PS2 de XIII",
-            "Ordner des PS2-Builds von XIII wählen",
-            "Scegli la cartella della build PS2 di XIII",
-            "Elige la carpeta de la build de PS2 de XIII",
-        ],
-    ),
-    (Text::CutDoneTitle, ["Installation complete", "Installation terminée", "Installation abgeschlossen", "Installazione completata", "Instalación completada"]),
-    (
-        Text::CutDone,
-        [
-            "{0} has been added at the bottom of the level selection.",
-            "{0} a été ajouté en bas de la sélection des niveaux.",
-            "{0} wurde unten in der Levelauswahl hinzugefügt.",
-            "{0} è stato aggiunto in fondo alla selezione dei livelli.",
-            "{0} se ha añadido al final de la selección de niveles.",
-        ],
-    ),
-    (Text::CutFailedTitle, ["Installation failed", "Échec de l'installation", "Installation fehlgeschlagen", "Installazione non riuscita", "Error de instalación"]),
-    (
-        Text::CutNotPs2Beta,
-        [
-            "This folder is not the XIII PS2 build (22 May 2003).",
-            "Ce dossier n'est pas le build PS2 de XIII (22 mai 2003).",
-            "Dieser Ordner ist nicht der PS2-Build von XIII (22. Mai 2003).",
-            "Questa cartella non è la build PS2 di XIII (22 maggio 2003).",
-            "Esta carpeta no es la build de PS2 de XIII (22 de mayo de 2003).",
-        ],
-    ),
-    (
-        Text::CutFolderTaken,
-        [
-            "The Mods folder already has a {0} folder.",
-            "Le dossier Mods contient déjà un dossier {0}.",
-            "Der Ordner Mods enthält bereits einen Ordner {0}.",
-            "La cartella Mods contiene già una cartella {0}.",
-            "La carpeta Mods ya contiene una carpeta {0}.",
-        ],
-    ),
-    (
-        Text::CutNoPicker,
-        [
-            "Choosing the build is not available on this system yet.",
-            "Le choix du build n'est pas encore disponible sur ce système.",
-            "Die Auswahl des Builds ist auf diesem System noch nicht verfügbar.",
-            "La scelta della build non è ancora disponibile su questo sistema.",
-            "La elección de la build aún no está disponible en este sistema.",
-        ],
-    ),
-    (
-        Text::CutWriteFailed,
-        [
-            "The level could not be written: {0}",
-            "Le niveau n'a pas pu être écrit : {0}",
-            "Das Level konnte nicht geschrieben werden: {0}",
-            "Impossibile scrivere il livello: {0}",
-            "No se pudo escribir el nivel: {0}",
-        ],
-    ),
-    (Text::CutUninstallTitle, ["Uninstall", "Désinstaller", "Deinstallieren", "Disinstalla", "Desinstalar"]),
-    (
-        Text::CutConfirmUninstall,
-        [
-            "Remove {0} from the level selection menu?",
-            "Retirer {0} du menu de sélection des niveaux ?",
-            "{0} aus dem Levelauswahlmenü entfernen?",
-            "Togliere {0} dal menu di selezione dei livelli?",
-            "¿Quitar {0} del menú de selección de niveles?",
-        ],
-    ),
-    (Text::CutUninstalledTitle, ["Uninstall complete", "Désinstallation terminée", "Deinstallation abgeschlossen", "Disinstallazione completata", "Desinstalación completada"]),
-    (
-        Text::CutUninstalled,
-        [
-            "{0} has been removed from the level selection menu.",
-            "{0} a été retiré du menu de sélection des niveaux.",
-            "{0} wurde aus dem Levelauswahlmenü entfernt.",
-            "{0} è stato tolto dal menu di selezione dei livelli.",
-            "{0} se ha quitado del menú de selección de niveles.",
-        ],
-    ),
-    (Text::RestartsNow, ["OpenXIII restarts now.", "OpenXIII redémarre maintenant.", "OpenXIII startet jetzt neu.", "OpenXIII si riavvia ora.", "OpenXIII se reinicia ahora."]),
-    (
-        Text::RestartToApply,
-        [
-            "Restart OpenXIII to apply it.",
-            "Redémarrez OpenXIII pour l'appliquer.",
-            "OpenXIII neu starten, um es anzuwenden.",
-            "Riavvia OpenXIII per applicarlo.",
-            "Reinicia OpenXIII para aplicarlo.",
-        ],
-    ),
-    (
-        Text::HelpTabsKeys,
-        [
-            "Left / Right or click on a tab: change tab.",
-            "Gauche / Droite ou clic sur un onglet : changer d'onglet.",
-            "Links / Rechts oder Klick auf einen Reiter: Reiter wechseln.",
-            "Sinistra / Destra o clic su una scheda: cambia scheda.",
-            "Izquierda / Derecha o clic en una pestaña: cambiar de pestaña.",
-        ],
-    ),
-    (
-        Text::HelpTabsPad,
-        [
-            "Left / Right, LB / RB: change tab.",
-            "Gauche / Droite, LB / RB : changer d'onglet.",
-            "Links / Rechts, LB / RB: Reiter wechseln.",
-            "Sinistra / Destra, LB / RB: cambia scheda.",
-            "Izquierda / Derecha, LB / RB: cambiar de pestaña.",
-        ],
-    ),
     (Text::ModsTitle, ["MODS", "MODS", "MODS", "MOD", "MODS"]),
     (Text::MoreAbove, ["more above", "plus haut", "weitere oben", "altre sopra", "más arriba"]),
     (Text::MoreBelow, ["more below", "plus bas", "weitere unten", "altre sotto", "más abajo"]),
@@ -642,51 +420,6 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
         ["replacement of model {0}", "remplacement du modèle {0}", "Ersatz des Modells {0}", "sostituzione del modello {0}", "sustitución del modelo {0}"],
     ),
     (Text::WhatCharacter, ["character {0}", "personnage {0}", "Figur {0}", "personaggio {0}", "personaje {0}"]),
-    (Text::WhatFile, ["file {0}", "fichier {0}", "Datei {0}", "file {0}", "archivo {0}"]),
-    (Text::ClassicTag, ["Classic XIII mod", "Mod XIII classique", "Klassischer XIII-Mod", "Mod classica di XIII", "Mod clásico de XIII"]),
-    (
-        Text::ClassicAbout,
-        [
-            "Mod made for the original game: {0}. On: these files are read instead of the game's files of the same name, or in addition to them. The XIII folder is not changed.",
-            "Mod fait pour le jeu d'origine : {0}. Activé : ces fichiers sont lus à la place des fichiers du jeu du même nom, ou en plus d'eux. Le dossier de XIII n'est pas modifié.",
-            "Mod für das Originalspiel: {0}. Aktiv: Diese Dateien werden anstelle der gleichnamigen Dateien des Spiels gelesen oder zusätzlich zu ihnen. Der XIII-Ordner wird nicht verändert.",
-            "Mod fatta per il gioco originale: {0}. Attivata: questi file sono letti al posto dei file del gioco con lo stesso nome, o in aggiunta a essi. La cartella di XIII non viene modificata.",
-            "Mod hecho para el juego original: {0}. Activado: estos archivos se leen en lugar de los archivos del juego con el mismo nombre, o además de ellos. La carpeta de XIII no se modifica.",
-        ],
-    ),
-    (
-        Text::ClassicAlsoInGame,
-        [
-            "Also installed in the XIII folder ({0}): this box turns both copies on and off together.",
-            "Aussi installé dans le dossier de XIII ({0}) : cette case active et désactive les deux copies ensemble.",
-            "Auch im XIII-Ordner installiert ({0}): Dieses Feld schaltet beide Kopien zusammen ein und aus.",
-            "Installata anche nella cartella di XIII ({0}): questa casella attiva e disattiva insieme le due copie.",
-            "También instalado en la carpeta de XIII ({0}): esta casilla activa y desactiva las dos copias a la vez.",
-        ],
-    ),
-    (Text::InGameTag, ["In the XIII folder", "Dans le dossier de XIII", "Im XIII-Ordner", "Nella cartella di XIII", "En la carpeta de XIII"]),
-    (Text::InGameAlwaysOnTag, ["In the XIII folder, always on", "Dans le dossier de XIII, toujours actif", "Im XIII-Ordner, immer aktiv", "Nella cartella di XIII, sempre attiva", "En la carpeta de XIII, siempre activo"]),
-    (
-        Text::InGameAbout,
-        [
-            "Installed straight in the XIII folder: {0}. Off: these added files are left out, nothing is deleted.",
-            "Installé directement dans le dossier de XIII : {0}. Désactivé : ces fichiers ajoutés sont ignorés, rien n'est supprimé.",
-            "Direkt im XIII-Ordner installiert: {0}. Aus: Diese hinzugefügten Dateien werden ausgelassen, nichts wird gelöscht.",
-            "Installata direttamente nella cartella di XIII: {0}. Disattivata: questi file aggiunti sono ignorati, nulla viene cancellato.",
-            "Instalado directamente en la carpeta de XIII: {0}. Desactivado: estos archivos añadidos se ignoran, no se borra nada.",
-        ],
-    ),
-    (
-        Text::InGameAlwaysOnAbout,
-        [
-            "Installed straight in the XIII folder, always on: it replaced files of the game ({0}). To turn it on and off here, put its files in a folder of the Mods folder and the game's own files back.",
-            "Installé directement dans le dossier de XIII, toujours actif : il a remplacé des fichiers du jeu ({0}). Pour pouvoir l'activer et le désactiver ici, mets ses fichiers dans un dossier du dossier Mods et remets les fichiers d'origine du jeu.",
-            "Direkt im XIII-Ordner installiert, immer aktiv: Er hat Dateien des Spiels ersetzt ({0}). Um ihn hier ein- und auszuschalten, lege seine Dateien in einen Ordner des Mods-Ordners und stelle die Originaldateien des Spiels wieder her.",
-            "Installata direttamente nella cartella di XIII, sempre attiva: ha sostituito file del gioco ({0}). Per attivarla e disattivarla qui, metti i suoi file in una cartella della cartella Mods e rimetti i file originali del gioco.",
-            "Instalado directamente en la carpeta de XIII, siempre activo: ha reemplazado archivos del juego ({0}). Para activarlo y desactivarlo aquí, pon sus archivos en una carpeta de la carpeta Mods y vuelve a poner los archivos originales del juego.",
-        ],
-    ),
-    (Text::InGameOther, ["Other changes", "Autres changements", "Weitere Änderungen", "Altre modifiche", "Otros cambios"]),
     (
         Text::WhatMapReplacement,
         [
@@ -709,7 +442,7 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::CoopAddressBox, ["IP address", "Adresse IP", "IP-Adresse", "Indirizzo IP", "Dirección IP"]),
     (Text::ExtraEnemies, ["Extra enemies", "Ennemis en plus", "Mehr Gegner", "Nemici in più", "Más enemigos"]),
     (Text::ExtraEnemiesNone, ["None", "Aucun", "Keine", "Nessuno", "Ninguno"]),
-    (Text::SplitLayout, ["Split", "Découpage", "Teilung", "Divisione", "División"]),
+    (Text::SplitLayout, ["Split", "Partage", "Teilung", "Divisione", "División"]),
     (Text::SplitLayoutAuto, ["Auto", "Auto", "Auto", "Auto", "Auto"]),
     (Text::SplitLayoutHorizontal, ["Horizontal", "Horizontal", "Horizontal", "Orizzontale", "Horizontal"]),
     (Text::SplitLayoutVertical, ["Vertical", "Vertical", "Vertikal", "Verticale", "Vertical"]),
@@ -720,7 +453,7 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::LockstepGoneQuestion, ["The other player does not answer.", "L'autre joueur ne répond plus.", "Der andere Spieler antwortet nicht.", "L'altro giocatore non risponde.", "El otro jugador no responde."]),
     (Text::LockstepKeepWaiting, ["Wait", "Attendre", "Warten", "Attendi", "Esperar"]),
     (Text::LockstepLeave, ["Quit", "Quitter", "Beenden", "Esci", "Salir"]),
-    (Text::LockstepDiffer, ["The two games differ", "Les deux parties ne sont plus identiques", "Die beiden Spiele weichen ab", "Le due partite non coincidono", "Las dos partidas no coinciden"]),
+    (Text::LockstepDiffer, ["The two games differ", "Les deux parties ne sont plus pareilles", "Die beiden Spiele weichen ab", "Le due partite non coincidono", "Las dos partidas no coinciden"]),
     (Text::LockstepNoGuest, ["No other player came.", "Aucun autre joueur n'est venu.", "Kein anderer Spieler ist gekommen.", "Nessun altro giocatore è arrivato.", "No ha llegado ningún otro jugador."]),
     (Text::LockstepNoHost, ["The host does not answer. Check the address and that the host is waiting.", "L'hôte ne répond pas. Vérifiez l'adresse et que l'hôte attend.", "Der Host antwortet nicht. Prüfe die Adresse und ob der Host wartet.", "L'host non risponde. Controlla l'indirizzo e che l'host sia in attesa.", "El anfitrión no responde. Comprueba la dirección y que el anfitrión esté esperando."]),
     (Text::LockstepOtherFiles, ["The other computer has other game files or other mods.", "L'autre PC n'a pas les mêmes fichiers du jeu ou les mêmes mods.", "Der andere PC hat andere Spieldateien oder andere Mods.", "L'altro PC ha file di gioco o mod diversi.", "El otro PC tiene otros archivos del juego u otros mods."]),
@@ -856,7 +589,7 @@ pub fn what(lang: &str, what: &str) -> String {
             return fill(text(lang, Text::WhatMapReplacement), &[map, from]);
         }
     }
-    const KINDS: [(&str, Text); 9] = [
+    const KINDS: [(&str, Text); 8] = [
         ("replacement of texture ", Text::WhatTextureReplacement),
         ("replacement of model ", Text::WhatModelReplacement),
         ("value ", Text::WhatValue),
@@ -865,7 +598,6 @@ pub fn what(lang: &str, what: &str) -> String {
         ("texture ", Text::WhatTexture),
         ("model ", Text::WhatModel),
         ("character ", Text::WhatCharacter),
-        ("file ", Text::WhatFile),
     ];
     for (prefix, t) in KINDS {
         if let Some(name) = what.strip_prefix(prefix) {
@@ -937,15 +669,6 @@ mod tests {
             Text::WhatModel,
             Text::WhatModelReplacement,
             Text::WhatCharacter,
-            Text::WhatFile,
-            Text::ClassicTag,
-            Text::ClassicAbout,
-            Text::ClassicAlsoInGame,
-            Text::InGameTag,
-            Text::InGameAlwaysOnTag,
-            Text::InGameAbout,
-            Text::InGameAlwaysOnAbout,
-            Text::InGameOther,
             Text::WhatMapReplacement,
             Text::SplitScreen,
             Text::HostLanGame,
@@ -1067,8 +790,6 @@ mod tests {
             Text::VideoSharpText,
             Text::VideoStoryRecaps,
             Text::VideoStoryRecapsShort,
-            Text::VideoSpeechBubbles,
-            Text::VideoSpeechBubblesShort,
             Text::VideoMenuSize,
             Text::VideoMenuSizeShort,
             Text::VideoScaled,
@@ -1087,7 +808,6 @@ mod tests {
             Text::HelpSharpMenus,
             Text::HelpSharpText,
             Text::HelpStoryRecaps,
-            Text::HelpSpeechBubbles,
             Text::LanHostAddress,
             Text::LanHostOtherAddresses,
             Text::LanHostNoAddress,
@@ -1103,32 +823,6 @@ mod tests {
             Text::LanPlayerJoined,
             Text::LanPlayerLeft,
             Text::LanPlayerNumber,
-            Text::CutContentTab,
-            Text::CutRequiresPs2Beta,
-            Text::CutBarfightAbout,
-            Text::CutInstall,
-            Text::CutInstallHelp,
-            Text::CutUninstall,
-            Text::CutUninstallHelp,
-            Text::CutInstalled,
-            Text::CutChoosing,
-            Text::CutBuilding,
-            Text::CutPickerTitle,
-            Text::CutDoneTitle,
-            Text::CutDone,
-            Text::CutFailedTitle,
-            Text::CutNotPs2Beta,
-            Text::CutFolderTaken,
-            Text::CutNoPicker,
-            Text::CutWriteFailed,
-            Text::CutUninstallTitle,
-            Text::CutConfirmUninstall,
-            Text::CutUninstalledTitle,
-            Text::CutUninstalled,
-            Text::RestartsNow,
-            Text::RestartToApply,
-            Text::HelpTabsKeys,
-            Text::HelpTabsPad,
         ];
         assert_eq!(TABLE.len(), all.len(), "a text is missing from the test's list or the table has a duplicate");
         for t in all {

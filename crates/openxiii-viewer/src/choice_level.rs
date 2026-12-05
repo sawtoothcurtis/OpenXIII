@@ -209,9 +209,6 @@ pub struct ButtonsMenu {
     pub weapons: bool,
     pub previous: bool,
     pub next_one: bool,
-    /// D-pad or left stick left / right (the Extras page's tabs).
-    pub left: bool,
-    pub right: bool,
 }
 
 impl ButtonsMenu {

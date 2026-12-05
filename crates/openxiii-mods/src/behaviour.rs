@@ -59,6 +59,10 @@ pub const RESERVED_KEYS: &[(&str, &str)] = &[
     ("F3", "the co-op character screen"),
     ("F4", "the co-op character screen"),
     ("F8", "the co-op character screen"),
+    ("F5", "the cheats of the test builds"),
+    ("F6", "the cheats of the test builds"),
+    ("F7", "the cheats of the test builds"),
+    ("F11", "the cheats of the test builds"),
     ("F9", "its own use"),
 ];
 

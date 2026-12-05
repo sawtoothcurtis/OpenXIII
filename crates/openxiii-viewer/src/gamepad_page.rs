@@ -729,10 +729,7 @@ impl GamepadPage {
 
     /// Draws the page over the whole window's menus, by the menus' rule (gui.rs, MenuScreen):
     /// laid out on their screen and placed like them (improved build), or over the whole window.
-    /// `screen` is Vm::added_page_screen's (with the menus at their own size, a page no larger
-    /// than theirs, centred, its backdrop still covering the window), lying at `origin` on the
-    /// menus' page `menus_width` pixels wide (where the mouse is).
-    pub fn draw_on_screen(&mut self, vm: &mut Vm, config: &GamepadConfig, (screen, origin): (openxiii_vm::gui::MenuScreen, (f32, f32)), menus_width: u32, gamepad: bool, quads: &mut Vec<HudDraw>) {
+    pub fn draw_on_screen(&mut self, vm: &mut Vm, config: &GamepadConfig, screen: openxiii_vm::gui::MenuScreen, gamepad: bool, quads: &mut Vec<HudDraw>) {
         let (w, h) = screen.size;
         if screen.frame.is_none() {
             self.draw(vm, config, w, [0.0, 0.0, w as f32, h as f32], gamepad, quads);
@@ -746,16 +743,8 @@ impl GamepadPage {
             return;
         }
         let start = quads.len();
-        // The mouse on the menus' screen, moved from the menus' page onto this one (the page's
-        // own pixels there); the cursor as the menus draw it.
-        let (ox, oy) = origin;
-        let cursor = if self.slot == 0 { vm.cursor_menu_page(if menus_width > 0 { menus_width } else { w }) } else { None }.map(|(p, tile)| {
-            let tile = tile.map(|mut t| {
-                openxiii_vm::gui::place_scaled(&mut t, 1.0, [-ox, -oy]);
-                t
-            });
-            ((p.0 - ox, p.1 - oy), tile)
-        });
+        // The mouse on the menus' screen (the page's own pixels there).
+        let cursor = if self.slot == 0 { vm.cursor_menu_page(w) } else { None };
         let mouse = cursor.as_ref().map_or(self.mouse, |c| c.0);
         self.draw_local(vm, config, w.max(1) as f32, h.max(1) as f32, gamepad, mouse, true, quads);
         if let Some((_, Some(tile))) = cursor {

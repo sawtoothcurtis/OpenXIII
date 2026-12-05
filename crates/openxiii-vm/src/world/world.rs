@@ -418,10 +418,6 @@ impl Vm {
         // gc_log.rs): the packages that only the old map used.
         let unloaded = self.gc_pending_unload.take().unwrap_or_default();
         self.gc_log(&unloaded);
-        // Mods build only: on a PlayStation 2 map, the collision of every placed mesh is made
-        // now, during the loading, instead of the first time something touches it.
-        #[cfg(feature = "mods")]
-        self.ps2_prewarm_collisions(&map_name, &actors);
         Ok(actors)
     }
 
@@ -732,7 +728,7 @@ impl Vm {
     fn iterator_items_of(&mut self, call: &Expr, frame: &mut Frame, this: ObjId) -> Result<(Vec<Value>, Place, Vec<Place>, Option<crate::actor_iter::LazyIter>)> {
         let (name, params) = match &call.kind {
             Kind::NativeFunction(index, params) => {
-                let f = self.native_for(frame.package, *index).ok_or_else(|| VmError::UnknownFunction(format!("native({index})")))?;
+                let f = *self.native_index.get(index).ok_or_else(|| VmError::UnknownFunction(format!("native({index})")))?;
                 (self.functions[f].name.clone(), params)
             }
             Kind::FinalFunction(r, params) => (self.ref_name(frame.package, *r), params),

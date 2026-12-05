@@ -37,14 +37,10 @@ impl Vm {
         let dirs = [bt[10] || stick[0], bt[11] || stick[1], bt[12] || stick[2], bt[13] || stick[3]];
         let dirs = if menu { dirs } else { [false; 4] };
         // Lockstep co-op: the session's time, the same on every machine.
-        let now = self.lockstep_clock().or_else(|| self.menu_repeat_frame_clock()).unwrap_or_else(crate::menu_repeat::clock);
+        let now = self.lockstep_clock().unwrap_or_else(crate::menu_repeat::clock);
         let entry = &mut self.improved.pad_menu_repeat[rank];
         entry.0 = if menu { stick } else { [false; 4] };
         (stick, entry.1.update(dirs, now))
-    }
-
-    fn menu_repeat_frame_clock(&self) -> Option<f64> {
-        None::<&'static str>.filter(|v| v.trim() == "1").map(|_| self.engine_frames as f64 / 60.0)
     }
 
     pub(crate) fn record_movement_stick(&mut self, pc: ObjId, stick: (f32, f32)) {

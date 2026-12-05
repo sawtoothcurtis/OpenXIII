@@ -15,9 +15,7 @@ fn draw_capture_mods_menu(g: &mut game::Game, w: u32, h: u32, quads: &mut Vec<op
             let mut page = mods_page::ModsPage::default();
             page.open();
             // Laid out on the menus' page and placed like them, as in the window.
-            let menus = g.vm.menu_screen(w.max(1), h.max(1));
-            let (screen, origin) = g.vm.added_page_screen(w.max(1), h.max(1));
-            page.place_on(origin, menus.size.0);
+            let screen = g.vm.menu_screen(w.max(1), h.max(1));
             let start = quads.len();
             page.draw(&mut g.vm, screen.size.0, screen.size.1, false, quads);
             screen.place(&mut quads[start..]);

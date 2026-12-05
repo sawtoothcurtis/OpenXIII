@@ -23,8 +23,6 @@ impl App {
             let key = match code {
                 KeyCode::ArrowUp => Some(mods_page::Key::Up),
                 KeyCode::ArrowDown => Some(mods_page::Key::Down),
-                KeyCode::ArrowLeft => Some(mods_page::Key::Left),
-                KeyCode::ArrowRight => Some(mods_page::Key::Right),
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Some(mods_page::Key::Toggle),
                 KeyCode::Escape | KeyCode::Backspace => Some(mods_page::Key::Back),
                 _ => None,
@@ -92,22 +90,13 @@ impl ViewerState {
             None => {}
         }
         let gamepad = pads.is_some_and(|p| p.count() > 0);
-        // Laid out on the menus' page and placed like them (gui.rs, MenuScreen); no larger than
-        // the menus when they keep their own size.
-        let menus = g.vm.menu_screen(size.width.max(1), size.height.max(1));
-        let (screen, origin) = g.vm.added_page_screen(size.width.max(1), size.height.max(1));
-        self.mods_page.place_on(origin, menus.size.0);
+        // Laid out on the menus' page and placed like them (gui.rs, MenuScreen).
+        let screen = g.vm.menu_screen(size.width.max(1), size.height.max(1));
         let start = quads.len();
         self.mods_page.draw(&mut g.vm, screen.size.0, screen.size.1, gamepad, quads);
         screen.place(&mut quads[start..]);
         // Full-screen page: the menu behind is not hovered while it is open.
         g.vm.set_menu_overlay(self.mods_page.open);
-        // A Cut content level installed or uninstalled: the game quits and starts again (the
-        // mods are read at startup; main ends with mods_page::restart_if_asked).
-        if self.mods_page.take_restart() {
-            mods_page::ask_restart();
-            g.vm.quit_requested = true;
-        }
     }
 
     fn route_menu_gamepad(&mut self, choice: &mut choice_level::ChoiceLevel, pads: &pad::Pads, dt: f32) -> (Option<String>, bool) {

@@ -8,14 +8,6 @@ fn player_arms_mesh(_vm: &Vm, _actor: ObjId) -> Option<&str> {
     None
 }
 
-fn players_arms_meshes(_vm: &Vm, _mesh: &str) -> Vec<String> {
-    Vec::new()
-}
-
-fn prolonged_arms(_vm: &Vm) -> Option<openxiii_assets::arm_extension::Settings> {
-    None
-}
-
 fn enhanced_shadow_settings(_: &Vm) -> bool {
     false
 }

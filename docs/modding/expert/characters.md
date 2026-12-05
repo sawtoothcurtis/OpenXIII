@@ -164,8 +164,8 @@ loop = true                    # true by default: the animation and the sound st
 
 How it works:
 
-- **Keys.** Only in a mods build. A key that the game window already uses (F3, F4, F8, F9: the log
-  warns when the game starts) or that the player's own settings bind to a game command is left to
+- **Keys.** Only in a mods build. A key that the game window already uses (F3, F4, F8, F9, and
+  F5, F6, F7, F11 in the cheat build: the log warns when the game starts) or that the player's own settings bind to a game command is left to
   them: the mod action is not run, and the log says so once. The console command
   `modkey K` runs the action of a key as if it were pressed.
 - **Spawn.** The actor is created on the ground, `in_front_of_player` units ahead in the

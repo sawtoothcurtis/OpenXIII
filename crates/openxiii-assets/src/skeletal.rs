@@ -126,44 +126,6 @@ pub(crate) fn skip_mesh_prefix(r: &mut Reader, licensee: u16) -> Result<()> {
     Ok(())
 }
 
-/// Points, wedges, faces and influences of a PS2 mesh's sections. The display lists repeat a
-/// vertex in every packet that uses it: equal positions and influences make one point, equal
-/// points and UVs one wedge.
-fn ps2_geometry(sections: &[crate::ps2_mesh::SkinSection]) -> (Vec<[f32; 3]>, Vec<Wedge>, Vec<Face>, Vec<Vec<(u16, f32)>>) {
-    use std::collections::HashMap;
-    let (mut points, mut wedges, mut faces, mut influences) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut point_of: HashMap<Vec<u32>, u16> = HashMap::new();
-    let mut wedge_of: HashMap<(u16, [u32; 2]), u16> = HashMap::new();
-    let mut seen = std::collections::HashSet::new();
-    for section in sections {
-        let mut wedge_index = Vec::with_capacity(section.vertices.len());
-        for v in &section.vertices {
-            let mut key: Vec<u32> = v.position.iter().map(|c| c.to_bits()).collect();
-            key.extend(v.influences.iter().flat_map(|&(b, w)| [b as u32, w.to_bits()]));
-            let point = *point_of.entry(key).or_insert_with(|| {
-                points.push(v.position);
-                influences.push(v.influences.clone());
-                (points.len() - 1) as u16
-            });
-            let wedge = *wedge_of.entry((point, [v.uv[0].to_bits(), v.uv[1].to_bits()])).or_insert_with(|| {
-                wedges.push(Wedge { point, uv: v.uv });
-                (wedges.len() - 1) as u16
-            });
-            wedge_index.push(wedge);
-        }
-        for t in &section.triangles {
-            let w = [wedge_index[t[0]], wedge_index[t[1]], wedge_index[t[2]]];
-            // The later lists draw a few triangles twice (a strip ending on one already drawn):
-            // one face each, in its winding.
-            let start = (0..3).min_by_key(|&i| w[i]).unwrap_or(0);
-            if seen.insert([w[start], w[(start + 1) % 3], w[(start + 2) % 3]]) {
-                faces.push(Face { wedges: w, material: section.material });
-            }
-        }
-    }
-    (points, wedges, faces, influences)
-}
-
 impl SkeletalMesh {
     pub fn read(package: &Package, data: &[u8], index: usize) -> Result<Self> {
         let object = package.object_data(data, index)?;
@@ -177,18 +139,6 @@ impl SkeletalMesh {
     }
 
     fn read_native_versioned(data: &[u8], licensee: u16) -> Result<Self> {
-        let first = Self::read_bones_layout(data, licensee, false);
-        // The level editor of July 2002 (licensee 26) writes each bone's NumChildren (i32)
-        // before its parent; the December 2002 Xbox build (licensee 38) no longer does.
-        if first.is_err() && licensee < 38 {
-            if let Ok(mesh) = Self::read_bones_layout(data, licensee, true) {
-                return Ok(mesh);
-            }
-        }
-        first
-    }
-
-    fn read_bones_layout(data: &[u8], licensee: u16, bone_children: bool) -> Result<Self> {
         let mut r = Reader::new(data, 0);
         skip_mesh_prefix(&mut r, licensee)?;
         let version = r.u32()?;
@@ -219,9 +169,6 @@ impl SkeletalMesh {
                 let orientation = [f32r(&mut r)?, f32r(&mut r)?, f32r(&mut r)?, f32r(&mut r)?];
                 let position = vec3(&mut r)?;
                 r.take(16)?;
-                if bone_children {
-                    r.i32()?;
-                }
                 Ok(Bone { name, flags, orientation, position, parent: r.i32()? })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -232,7 +179,7 @@ impl SkeletalMesh {
         let _depth = r.i32()?;
         let groups = (0..r.compact()?).map(|_| Ok((u16s(&mut r)?, r.i32()?))).collect::<Result<Vec<_>>>()?;
         let raw = (0..r.compact()?).map(|_| Ok((r.u16()? as f32 * WEIGHT_SCALE, r.u16()?))).collect::<Result<Vec<_>>>()?;
-        let mut influences: Vec<Vec<(u16, f32)>> = vec![Vec::new(); points.len()];
+        let mut influences = vec![Vec::new(); points.len()];
         for (g, (list, start)) in groups.iter().enumerate() {
             let per_point = g + 1;
             for (k, &point) in list.iter().enumerate() {
@@ -240,14 +187,6 @@ impl SkeletalMesh {
                 if let (Some(slot), Some(items)) = (influences.get_mut(point as usize), raw.get(first..first + per_point)) {
                     *slot = items.iter().map(|&(w, bone)| (bone, w)).collect();
                 }
-            }
-        }
-        let (mut faces, mut wedges, mut points) = (faces, wedges, points);
-        // PlayStation 2: the common arrays are empty, the geometry is in each section's
-        // display list (see `ps2_mesh::read_skin_sections`).
-        if points.is_empty() && faces.is_empty() {
-            if let Some(sections) = crate::ps2_mesh::read_skin_sections(&data[r.pos..]) {
-                (points, wedges, faces, influences) = ps2_geometry(&sections);
             }
         }
         let mesh = SkeletalMesh { version, legacy_vertices, legacy_triangles, textures, scale, origin, rot_origin, faces, wedges, materials, points, bones, animation, influences };
