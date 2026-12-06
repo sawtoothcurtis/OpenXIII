@@ -95,8 +95,10 @@ public final class TouchControls extends FrameLayout {
     /** Panel place and folded state, kept for the whole session (also across activities). */
     private static boolean panelPlaced, panelCollapsed;
     private static float panelX, panelY;
-    /** A gamepad is connected: only the Edit button is drawn (except in edit mode). */
+    /** A gamepad is connected (see buttonsHidden). */
     private boolean gamepadMode;
+    /** "Touch controls" setting of the panel (TouchLayout.touchMode). */
+    private final Button touchModeButton;
     /** refreshPanel() is setting the boxes from the game: no change to send back. */
     private boolean refreshing;
     /** Aim assist switch: when the player last switched it (uptime ms), and how often the open
@@ -142,6 +144,15 @@ public final class TouchControls extends FrameLayout {
         row.addView(button("Hide", v -> hideSelected()));
         row.addView(button("Reset", v -> confirmReset()));
         panel.addView(row);
+        // Auto: hidden while a gamepad is connected (some phones report a device of their own as
+        // one); Always on; Off. The Edit button stays in every case, so this can be changed back.
+        touchModeButton = button("", v -> {
+            if (!editing) releaseAll();
+            layout.touchMode = (layout.touchMode + 1) % 3;
+            refreshPanel();
+            invalidate();
+        });
+        panel.addView(touchModeButton);
         // The game's console (the PC's console key): the panel closes, the phone's keyboard opens
         // with the console (TextKeyboard).
         panel.addView(button("Open console", v -> {
@@ -344,6 +355,11 @@ public final class TouchControls extends FrameLayout {
         return gamepadMode;
     }
 
+    /** Only the Edit button is drawn while playing: setting Off, or Auto with a gamepad. */
+    private boolean buttonsHidden() {
+        return layout.touchMode == TouchLayout.TOUCH_OFF || (layout.touchMode == TouchLayout.TOUCH_AUTO && gamepadMode);
+    }
+
     public boolean isEditing() {
         return editing;
     }
@@ -506,7 +522,7 @@ public final class TouchControls extends FrameLayout {
             f.mode = EDIT_BUTTON;
             return;
         }
-        if (gamepadMode) {
+        if (buttonsHidden()) {
             f.mode = FREE;
             sendTouch(0, id, x, y);
             return;
@@ -877,6 +893,8 @@ public final class TouchControls extends FrameLayout {
         godBox.setChecked(layout.godMode);
         ammoBox.setChecked(layout.infiniteAmmo);
         speedButton.setText("Move speed: x" + layout.moveSpeed + "  (tap to change)");
+        String[] modes = {"Auto (hidden with a gamepad)", "Always on", "Off (Edit button only)"};
+        touchModeButton.setText("Touch controls: " + modes[layout.touchMode] + "  (tap to change)");
         NativeInput.setMoveSpeed(layout.moveSpeed);
     }
 
@@ -888,7 +906,7 @@ public final class TouchControls extends FrameLayout {
         if (!shown) return;
         int w = getWidth(), h = getHeight();
         float alpha = editing ? Math.max(layout.opacity, 0.7f) : layout.opacity;
-        if (gamepadMode && !editing) {
+        if (buttonsHidden() && !editing) {
             drawEditButton(canvas, alpha);
             return;
         }

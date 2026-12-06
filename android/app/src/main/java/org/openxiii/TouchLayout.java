@@ -112,6 +112,10 @@ public final class TouchLayout {
     public boolean floatingStick = true;
     /** A finger that slides from a held button also aims (sent to touch()). */
     public boolean buttonsAim = true;
+    /** When the controls are drawn while playing: TOUCH_AUTO (hidden while a gamepad is
+     *  connected), TOUCH_ALWAYS or TOUCH_OFF (the Edit button only). */
+    public static final int TOUCH_AUTO = 0, TOUCH_ALWAYS = 1, TOUCH_OFF = 2;
+    public int touchMode = TOUCH_AUTO;
 
     public static TouchLayout defaults() {
         TouchLayout l = new TouchLayout();
@@ -154,6 +158,7 @@ public final class TouchLayout {
             o.put("infiniteAmmo", infiniteAmmo);
             o.put("floatingStick", floatingStick);
             o.put("buttonsAim", buttonsAim);
+            o.put("touchMode", touchMode);
             JSONArray a = new JSONArray();
             for (Control c : controls) {
                 JSONObject j = new JSONObject();
@@ -183,6 +188,8 @@ public final class TouchLayout {
             l.infiniteAmmo = o.optBoolean("infiniteAmmo", l.infiniteAmmo);
             l.floatingStick = o.optBoolean("floatingStick", l.floatingStick);
             l.buttonsAim = o.optBoolean("buttonsAim", l.buttonsAim);
+            int mode = o.optInt("touchMode", l.touchMode);
+            l.touchMode = mode >= TOUCH_AUTO && mode <= TOUCH_OFF ? mode : TOUCH_AUTO;
             JSONArray a = o.getJSONArray("controls");
             for (int i = 0; i < a.length() && l.controls.size() < MAX_CONTROLS; i++) {
                 JSONObject j = a.getJSONObject(i);
