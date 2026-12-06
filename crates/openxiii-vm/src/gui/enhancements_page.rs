@@ -212,6 +212,13 @@ pub struct EnhPage {
     shown: Vec<i32>,
 }
 
+impl EnhPage {
+    /// `o` is one of the rows of the open page (a list that scrolls: gui.rs, menu_control_at).
+    pub(crate) fn is_row(&self, o: ObjId) -> bool {
+        self.page.is_some() && self.rows.contains(&o) && !crate::mutant("enh_rows_not_list")
+    }
+}
+
 impl Vm {
     /// Opens the page over `video` (the Video page) showing `values`. False when it could not.
     pub(crate) fn open_enhancements_page(&mut self, video: ObjId, values: Enhancements) -> bool {

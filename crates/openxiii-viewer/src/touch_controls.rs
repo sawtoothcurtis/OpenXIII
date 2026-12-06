@@ -296,6 +296,21 @@ pub fn screen_size() -> Option<(u32, u32)> {
     SCREEN.lock().ok().and_then(|s| *s)
 }
 
+/// Refresh rate of the phone's screen (millihertz, 0: not told), told by the activity (winit
+/// does not know it on Android).
+static DISPLAY_MILLIHERTZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_displayRate(_env: *mut c_void, _cls: *mut c_void, hz: f32) {
+    let m = if hz.is_finite() && hz > 0.0 { (hz * 1000.0).round() as u32 } else { 0 };
+    DISPLAY_MILLIHERTZ.store(m, Ordering::Relaxed);
+}
+
+/// The screen's refresh rate (millihertz), once the activity told it.
+pub fn display_millihertz() -> Option<u32> {
+    Some(DISPLAY_MILLIHERTZ.load(Ordering::Relaxed)).filter(|&m| m > 0)
+}
+
 /// Size of the game image the activity is to give its surface (width << 32 | height), 0 when
 /// it has not changed since the activity last read it.
 static WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -419,7 +434,16 @@ impl super::App {
     /// scaled, not on the window (as main.rs does for the mouse-less Mods page).
     fn on_menu_page(&self, x: f32, y: f32) -> (f32, f32) {
         let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
-        self.game.as_ref().map_or((x, y), |g| g.vm.menu_screen(size.width.max(1), size.height.max(1)).to_page((x, y)))
+        self.game.as_ref().map_or((x, y), |g| self.menu_screen(&g.vm, size.width.max(1), size.height.max(1)).to_page((x, y)))
+    }
+
+    /// The touched menu's page on the window: in split screen, the frame of the menu's own view
+    /// (gui.rs, menu_screen_of), else the whole window's.
+    fn menu_screen(&self, vm: &openxiii_vm::Vm, w: u32, h: u32) -> openxiii_vm::gui::MenuScreen {
+        match self.touch_controls.menu {
+            Some(ctrl) => vm.menu_screen_of(ctrl, w, h),
+            None => vm.menu_screen(w, h),
+        }
     }
 
     /// The menu control under a finger (window pixels), and how it is worked (gui.rs,
@@ -873,7 +897,7 @@ impl super::App {
         // finger: down shows the rows above), and the lift then clicks nothing.
         if kind == MenuTouch::List && !raised {
             let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
-            let page_h = self.game.as_ref().map_or(600, |g| g.vm.menu_screen(size.width.max(1), size.height.max(1)).size.1);
+            let page_h = self.game.as_ref().map_or(600, |g| self.menu_screen(&g.vm, size.width.max(1), size.height.max(1)).size.1);
             let step = (page_h as f32 / LIST_ROWS).max(1.0);
             let from = *scroll_from.get_or_insert(fy);
             let n = ((fy - from) / step).trunc() as i32;

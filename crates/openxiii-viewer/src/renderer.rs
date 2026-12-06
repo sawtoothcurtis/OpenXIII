@@ -2920,13 +2920,13 @@ impl Renderer {
             height: size.height.max(1),
             // V-sync of the Video menu, or OXIII_VSYNC when set; set_vsync follows later changes.
             present_mode: present_mode(openxiii_vm::video_settings::vsync_mode()),
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode: composite_alpha(&caps.alpha_modes),
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
             color_space: Default::default(),
         };
         surface.configure(&device, &config);
-        diag(&format!("window {}×{}, format {:?}, presentation {:?}", config.width, config.height, config.format, config.present_mode));
+        diag(&format!("window {}×{}, format {:?}, presentation {:?}, alpha {:?} (driver {:?})", config.width, config.height, config.format, config.present_mode, config.alpha_mode, caps.alpha_modes));
         diag(&vsync_line(openxiii_vm::video_settings::vsync_mode(), config.present_mode));
         #[cfg(target_os = "linux")]
         diag(&format!("presentation modes of the driver: {:?}", caps.present_modes));
@@ -9692,6 +9692,25 @@ impl Renderer {
 
 #[path = "dynamic_lights.rs"]
 mod dynamic_lights;
+
+/// How the window's compositor reads the frame's alpha: Opaque when the driver offers it (the
+/// 3D world writes an alpha that is not 1 everywhere, as Direct3D's frame buffer did), else
+/// Inherit (the window's own format: the Android activity marks its surface opaque), else the
+/// driver's first mode. Some Android Vulkan drivers (Adreno) offer no Opaque: with their first
+/// mode the world showed the black window behind it, the HUD alone visible.
+fn composite_alpha(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
+    use wgpu::CompositeAlphaMode as M;
+    [M::Opaque, M::Inherit].into_iter().find(|m| modes.contains(m)).or_else(|| modes.first().copied()).unwrap_or(M::Auto)
+}
+
+#[test]
+fn opaque_frame_when_the_driver_allows_it() {
+    use wgpu::CompositeAlphaMode as M;
+    assert_eq!(composite_alpha(&[M::Opaque, M::PreMultiplied, M::Inherit]), M::Opaque);
+    assert_eq!(composite_alpha(&[M::PreMultiplied, M::PostMultiplied, M::Inherit]), M::Inherit);
+    assert_eq!(composite_alpha(&[M::PreMultiplied]), M::PreMultiplied);
+    assert_eq!(composite_alpha(&[]), M::Auto);
+}
 
 /// Graphics adapter and device.
 ///

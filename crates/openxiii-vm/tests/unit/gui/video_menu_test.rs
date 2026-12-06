@@ -189,6 +189,12 @@ fn enhancements_accepted_and_default() {
         assert_eq!((p.rows.len(), p.top, p.focus), (crate::enhancements_page::ROWS, 0, 0));
         let sub = p.page.unwrap();
         assert_eq!(vm.controls(sub).into_iter().flatten().count(), crate::enhancements_page::ROWS);
+        // Touch screens: a finger dragged over the rows scrolls the list (gui.rs, menu_control_at);
+        // the page itself is no list.
+        for &r in &p.rows {
+            assert!(crate::improved::gui::is_list_row(&vm, r), "row {r:?} scrolls by touch");
+        }
+        assert!(!crate::improved::gui::is_list_row(&vm, sub));
     }
     done(player);
 }

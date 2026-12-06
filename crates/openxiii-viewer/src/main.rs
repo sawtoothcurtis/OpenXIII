@@ -1980,6 +1980,14 @@ impl App {
         self.run_loop.had_focus = false;
         if let Some(hx) = g.vm.audio.as_mut() {
             hx.pause_sound(0xFFF, false);
+            // The paused voices handed to the output at once: the output mixes on its own
+            // thread and only learns a voice's state from `Audio::sync`, which the frame calls;
+            // no frame runs once Android has paused the activity, so the sounds already playing
+            // (looping ambiences, effects, voices) went on behind the other app. The streamed
+            // channels stop by themselves (their pause is read on the output's thread).
+            if let Some(a) = &mut self.audio {
+                a.sync(&mut hx.engine);
+            }
         }
         // The video's sound too: Bink decodes it with the video's frames, which the game no
         // longer asks for.
@@ -2853,6 +2861,10 @@ impl App {
         if DISPLAY_READ.get().is_none_or(|t| t.elapsed().as_secs_f32() >= 1.0) {
             DISPLAY_READ.set(Some(Instant::now()));
             let millihertz = self.window.as_ref().and_then(|w| w.current_monitor()).and_then(|m| m.refresh_rate_millihertz());
+            // Android: winit knows no refresh rate; the activity tells it (an enhanced split-screen
+            // LAN host without a client otherwise stayed at the game's NetServerMaxTickRate, 45).
+            #[cfg(target_os = "android")]
+            let millihertz = millihertz.or_else(touch_controls::display_millihertz);
             g.vm.engine.client.display_hz = millihertz.map(|m| (m + 500) / 1000).filter(|&hz| hz > 0);
         }
         if let Some(r) = self.run_loop.after_tick() {

@@ -98,7 +98,20 @@ pub(crate) fn menu_part_at(vm: &Vm, x: f32, y: f32) -> Option<usize> {
 }
 
 pub(crate) fn is_list_row(vm: &Vm, control: ObjId) -> bool {
-    vm.improved.menu_boxes.select.is_row(control)
+    if vm.improved.menu_boxes.select.is_row(control) {
+        return true;
+    }
+    // The Enhancements page's rows (or a part of one): its list scrolls under them as the Select
+    // level page's does, by the wheel, so a finger dragged over them scrolls it too.
+    let mut c = Some(control);
+    for _ in 0..4 {
+        let Some(o) = c else { break };
+        if vm.improved.enhancements_page.is_row(o) {
+            return true;
+        }
+        c = vm.gof_pub(o, "MenuOwner");
+    }
+    false
 }
 
 pub(crate) fn overlay_open(vm: &Vm) -> bool {

@@ -225,6 +225,44 @@ pub struct WorldTarget {
     pub resolve: Option<wgpu::TextureView>,
     pub depth: wgpu::TextureView,
     group: wgpu::BindGroup,
+    /// MSAA only: a draw that writes nothing, made in the resolve pass (`Compositor::copy`).
+    resolve_draw: Option<wgpu::RenderPipeline>,
+}
+
+/// The resolve pass's draw: a triangle over the target whose colour writes are masked off.
+const RESOLVE_DRAW_SHADER: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(xy.x * 2.0 - 1.0, 1.0 - xy.y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+"#;
+
+/// Pipeline of the resolve pass's draw for `samples` samples of `format`: nothing written.
+fn resolve_draw_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("world resolve"), source: wgpu::ShaderSource::Wgsl(RESOLVE_DRAW_SHADER.into()) });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("world resolve"), bind_group_layouts: &[], immediate_size: 0 });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("world resolve"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// Pipeline that copies the world's target into the frame.
@@ -335,7 +373,8 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 2, resource: self.uniform.as_entire_binding() },
             ],
         });
-        WorldTarget { size, samples, color, resolve, depth, group }
+        let resolve_draw = (samples > 1).then(|| resolve_draw_pipeline(device, format, samples));
+        WorldTarget { size, samples, color, resolve, depth, group, resolve_draw }
     }
 
     /// Resolves the multisampled colour (if any), then copies the target's rectangle `src`
@@ -352,7 +391,10 @@ impl Compositor {
         dst: [f32; 4],
     ) {
         if let Some(resolve) = &target.resolve {
-            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            // The pass holds one draw (writing nothing): a pass without any draw was not resolved
+            // by some tile-based drivers (Adreno 840: the world stayed black with MSAA, the HUD
+            // and the comic panels, drawn without it, were shown).
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world resolve"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.color,
@@ -365,6 +407,10 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some(p) = &target.resolve_draw {
+                pass.set_pipeline(p);
+                pass.draw(0..3, 0..1);
+            }
         }
         let ratio = (src[2] / dst[2].max(1.0)).max(src[3] / dst[3].max(1.0));
         let params: [f32; 12] = [
@@ -452,6 +498,61 @@ mod tests {
     #[test]
     fn composite_shader_is_valid() {
         wgpu::naga::front::wgsl::parse_str(COMPOSITE_SHADER).expect("valid WGSL");
+        wgpu::naga::front::wgsl::parse_str(RESOLVE_DRAW_SHADER).expect("valid WGSL");
+    }
+
+    /// A multisampled world target cleared to red comes out red in the frame (resolve pass with
+    /// its draw, then the copy). Skipped without a graphics adapter.
+    #[test]
+    fn multisampled_world_reaches_the_frame() {
+        let Some((device, queue)) = pollster::block_on(async {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.ok()?;
+            adapter.request_device(&wgpu::DeviceDescriptor::default()).await.ok()
+        }) else {
+            eprintln!("no graphics adapter: nothing to check");
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let compositor = Compositor::new(&device, format);
+        let target = compositor.target(&device, format, (8, 8), 4);
+        let frame = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let frame_view = frame.create_view(&Default::default());
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256 * 8, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::RED), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        compositor.copy(&queue, &mut encoder, &target, &frame_view, (8, 8), [0.0, 0.0, 8.0, 8.0], [0.0, 0.0, 8.0, 8.0]);
+        encoder.copy_texture_to_buffer(
+            frame.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } },
+            wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+        assert_eq!(&bytes[4 * 4..4 * 4 + 4], &[255, 0, 0, 255], "the resolved world in the frame");
     }
 
     #[test]

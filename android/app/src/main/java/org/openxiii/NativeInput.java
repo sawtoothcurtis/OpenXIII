@@ -68,6 +68,9 @@ public final class NativeInput {
     /** The phone's screen in landscape (pixels): the game's resolutions are made from it. */
     public static native void screenSize(int width, int height);
 
+    /** The screen's refresh rate (Hz), again whenever it changes. */
+    public static native void displayRate(float hz);
+
     /**
      * Size the game image is to take (width << 32 | height), set by the game's Video menu or its
      * ini at startup; 0 when unchanged since the last call.

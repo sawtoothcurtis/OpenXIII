@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -59,6 +60,7 @@ public class GameActivityXiii extends GameActivity {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
         hideSystemBars();
+        preferHighestRefreshRate();
         // Black around a game image narrower than the screen (a 4:3 resolution).
         getWindow().getDecorView().setBackgroundColor(Color.BLACK);
         // Game image of RENDER_HEIGHT lines, scaled up to the screen by the phone (like a monitor
@@ -74,6 +76,10 @@ public class GameActivityXiii extends GameActivity {
         } catch (UnsatisfiedLinkError e) {
             // No game library: the image stays as below.
         }
+        // The game's surface is opaque: some Vulkan drivers (Adreno) offer no opaque composite
+        // alpha mode, and the alpha the 3D world writes (not 1 everywhere, as in Direct3D) then
+        // showed the black window behind it. Set before the surface is created.
+        mSurfaceView.getHolder().setFormat(PixelFormat.OPAQUE);
         if (screenH > RENDER_HEIGHT) {
             mSurfaceView.getHolder().setFixedSize(Math.round(screenW * (float) RENDER_HEIGHT / screenH), RENDER_HEIGHT);
         }
@@ -354,9 +360,68 @@ public class GameActivityXiii extends GameActivity {
         }
     }
 
+    /**
+     * Asks the screen's highest refresh rate at its current resolution for the game's window. A
+     * phone with several rates (60 / 90 / 120 Hz) otherwise picks one for the app, often the
+     * lowest, and a frame a little late waits a whole refresh. The game's own pace (60 steps a
+     * second) and its presentation are unchanged.
+     */
+    private void preferHighestRefreshRate() {
+        try {
+            android.view.Display display = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode current = display.getMode();
+            android.view.Display.Mode best = current;
+            for (android.view.Display.Mode m : display.getSupportedModes()) {
+                if (m.getPhysicalWidth() == current.getPhysicalWidth()
+                        && m.getPhysicalHeight() == current.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate()) {
+                    best = m;
+                }
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredDisplayModeId = best.getModeId();
+            getWindow().setAttributes(lp);
+            android.util.Log.i("OpenXIII", "display: refresh rate " + best.getRefreshRate()
+                    + " Hz asked (current " + current.getRefreshRate() + " Hz)");
+        } catch (RuntimeException e) {
+            android.util.Log.w("OpenXIII", "display: refresh rate not set: " + e);
+        }
+        // The game reads the screen's rate (winit does not know it on Android): now and whenever
+        // it changes (the mode asked above taking effect, the phone's own rate switching).
+        tellDisplayRate();
+        try {
+            android.hardware.display.DisplayManager dm =
+                    (android.hardware.display.DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            displayListener = new android.hardware.display.DisplayManager.DisplayListener() {
+                @Override public void onDisplayAdded(int id) {}
+                @Override public void onDisplayRemoved(int id) {}
+                @Override public void onDisplayChanged(int id) { tellDisplayRate(); }
+            };
+            dm.registerDisplayListener(displayListener, handler);
+        } catch (RuntimeException e) {
+            displayListener = null;
+        }
+    }
+
+    private android.hardware.display.DisplayManager.DisplayListener displayListener;
+
+    private void tellDisplayRate() {
+        try {
+            float hz = getWindowManager().getDefaultDisplay().getRefreshRate();
+            NativeInput.displayRate(hz);
+            android.util.Log.i("OpenXIII", "display: refresh rate " + hz + " Hz");
+        } catch (RuntimeException | UnsatisfiedLinkError e) {
+            // No game library or no display: the game keeps its own rates.
+        }
+    }
+
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(watchCapture);
+        if (displayListener != null) {
+            ((android.hardware.display.DisplayManager) getSystemService(Context.DISPLAY_SERVICE))
+                    .unregisterDisplayListener(displayListener);
+        }
         if (gamepads != null) gamepads.close();
         if (multicast != null && multicast.isHeld()) multicast.release();
         super.onDestroy();

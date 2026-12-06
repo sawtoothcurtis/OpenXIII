@@ -12,11 +12,14 @@ pub(crate) struct MenuLayout {
     pub(crate) last_frame: Option<MenuFrame>,
     /// Scale read from video settings at the start of a GUI frame.
     ui_scale: f32,
+    /// Split-screen menus drawn at the last GUI frames: the controller, its viewport's frame and
+    /// the canvas's size (ClipX, ClipY) it was laid out on (`Vm::menu_screen_of`).
+    split_frames: Vec<(ObjId, MenuFrame, (f32, f32))>,
 }
 
 impl Default for MenuLayout {
     fn default() -> Self {
-        Self { last_frame: None, ui_scale: 1.0 }
+        Self { last_frame: None, ui_scale: 1.0, split_frames: Vec::new() }
     }
 }
 
@@ -1318,6 +1321,21 @@ impl Vm {
         MenuScreen { frame, size, canvas: (w as f32, h as f32) }
     }
 
+    /// `menu_screen` for the menu of controller `ctrl` on a `w` × `h` window. A split-screen
+    /// player's menu is drawn in the frame of its own view (`split_menu_frame`), not on the whole
+    /// window: a finger is put on that page through the view's rectangle and its frame (on a phone
+    /// in split screen, a finger on a row of the pause menu chose a row lower down).
+    pub fn menu_screen_of(&self, ctrl: ObjId, w: u32, h: u32) -> MenuScreen {
+        let canvas = (w as f32, h as f32);
+        let split = self.split_screen_menus().then(|| self.menu_layout.split_frames.iter().find(|e| e.0 == ctrl)).flatten();
+        let slot = self.gof(ctrl, "ViewportOwner").and_then(|v| self.objects.get(v)?.as_ref()?.name.strip_prefix("WindowsViewport")?.parse::<u8>().ok());
+        let (Some(&(_, frame, clip)), Some(slot)) = (split, slot) else { return self.menu_screen(w, h) };
+        let rect = self.engine.client.last_viewport_rect(slot as usize);
+        let client = (self.viewport.0.max(1) as f32, self.viewport.1.max(1) as f32);
+        let frame = split_frame_on_window(frame, clip, rect, client, canvas);
+        MenuScreen { frame: Some(frame), size: (frame.virtual_size.0.max(1) as u32, frame.virtual_size.1.max(1) as u32), canvas }
+    }
+
     /// `menu_screen` for a page OpenXIII adds to the menus (the Mods and Gamepad pages): with the menus at their
     /// own size (Menu size Original), the page is no larger than the game's menus, the 800 × 600
     /// the PC menus are made for (fRatioX capped at 1.25), centred on the menus' page; with the
@@ -1411,6 +1429,12 @@ impl Vm {
         // The whole window's frame only: the GUI's MouseX / MouseY are on its page (canvas.rs,
         // cursor_menu_draw).
         self.menu_layout.last_frame = state.as_ref().filter(|s| s.whole_window).map(|s| s.frame);
+        // A split-screen player's menu: where a finger lands on its page (menu_screen_of).
+        self.menu_layout.split_frames.retain(|e| e.0 != ctrl);
+        if let Some(s) = state.as_ref().filter(|s| !s.whole_window) {
+            let clip = (s.saved[0].as_float(), s.saved[1].as_float());
+            self.menu_layout.split_frames.push((ctrl, s.frame, clip));
+        }
         // Improved build: the menus' characters at the size they were last shown (menu_figures.rs).
         edition::prepare_menu_figures(self);
         self.gui_controller_pre_render_in(ctrl, c, state.as_ref().map(|s| s.frame));
@@ -1997,6 +2021,46 @@ fn menu_tap_on_a_page_not_laid_out_yet_clicks() {
     assert!(!menu_tap_clicks(None, None, Some(1726), None, false));
     // Slid off a button onto another: nothing.
     assert!(!menu_tap_clicks(Some(1722), None, Some(1726), None, true));
+}
+
+/// A split-screen menu's `frame` (on its view's `clip`-sized canvas) moved onto the window: the
+/// view's rectangle `rect` (x, y, width, height on the `client`-sized screen) placed on the
+/// `window`-sized window.
+fn split_frame_on_window(frame: MenuFrame, clip: (f32, f32), rect: [i32; 4], client: (f32, f32), window: (f32, f32)) -> MenuFrame {
+    let [rx, ry, rw, _] = rect.map(|v| v as f32);
+    // Window pixels per pixel of the view's canvas.
+    let (sx, sy) = (window.0 / client.0, window.1 / client.1);
+    let k = if clip.0 > 0.0 { rw / clip.0 } else { 1.0 };
+    MenuFrame { x: (rx + frame.x * k) * sx, y: (ry + frame.y * k) * sy, scale: frame.scale * k * sx, ..frame }
+}
+
+#[cfg(test)]
+#[test]
+fn split_menu_finger_on_its_view() {
+    // Phone 2608 × 1200 in split screen, side by side: the left view is 1304 × 1200 at (0, 0),
+    // the right one at x = 1304. The menu's frame in a view: the 4:3 frame of the half.
+    let f = MenuFrame::of_window(1304, 1200, 1.0).or_else(|| MenuFrame::of_half(1304, 1200)).unwrap();
+    let left = MenuScreen { frame: Some(split_frame_on_window(f, (1304.0, 1200.0), [0, 0, 1304, 1200], (2608.0, 1200.0), (2608.0, 1200.0))), size: (0, 0), canvas: (2608.0, 1200.0) };
+    let right = MenuScreen { frame: Some(split_frame_on_window(f, (1304.0, 1200.0), [1304, 0, 1304, 1200], (2608.0, 1200.0), (2608.0, 1200.0))), size: (0, 0), canvas: (2608.0, 1200.0) };
+    // A point of the page drawn in a view is found back at the same point of the page.
+    for (vx, vy) in [(0.0, 0.0), (400.0, 300.0), (123.0, 456.0)] {
+        let (cx, cy) = f.to_canvas(vx, vy);
+        let l = left.to_page((cx, cy));
+        let r = right.to_page((cx + 1304.0, cy));
+        assert!((l.0 - vx).abs() < 1e-3 && (l.1 - vy).abs() < 1e-3, "{l:?} for {vx},{vy}");
+        assert!((r.0 - vx).abs() < 1e-3 && (r.1 - vy).abs() < 1e-3, "{r:?} for {vx},{vy}");
+    }
+    // The whole window's frame (what was used before) puts the same finger elsewhere on the page.
+    let whole = MenuScreen { frame: MenuFrame::of_window(2608, 1200, 1.0), size: (0, 0), canvas: (2608.0, 1200.0) };
+    let (cx, cy) = f.to_canvas(400.0, 300.0);
+    let w = whole.to_page((cx, cy));
+    assert!((w.1 - 300.0).abs() > 10.0 || (w.0 - 400.0).abs() > 10.0, "{w:?}");
+    // A render resolution below the window's (client half the window): the window's pixels.
+    let small = MenuFrame::of_half(652, 600).unwrap();
+    let on_window = MenuScreen { frame: Some(split_frame_on_window(small, (652.0, 600.0), [652, 0, 652, 600], (1304.0, 600.0), (2608.0, 1200.0))), size: (0, 0), canvas: (2608.0, 1200.0) };
+    let (cx, cy) = small.to_canvas(400.0, 300.0);
+    let p = on_window.to_page(((652.0 + cx) * 2.0, cy * 2.0));
+    assert!((p.0 - 400.0).abs() < 1e-3 && (p.1 - 300.0).abs() < 1e-3, "{p:?}");
 }
 
 #[cfg(test)]
