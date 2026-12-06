@@ -508,7 +508,7 @@ pub(crate) fn compute_pose_render(info: &MeshInfo, anims: &[Rc<AnimSet>], channe
             }
         }
     }
-    crate::improved::presentation::finish_pose(pose, info, &mut bases);
+    crate::improved::presentation::finish_pose(pose, info, channels, &mut bases);
     pose.bases = bases.clone();
     bases
 }

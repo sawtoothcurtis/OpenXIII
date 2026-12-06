@@ -3,9 +3,11 @@ package org.openxiii;
 import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -34,7 +36,7 @@ import java.nio.charset.StandardCharsets;
  * Afterwards the game starts directly. The icon's "Game folder" shortcut chooses it again.
  */
 public class LauncherActivity extends Activity {
-    static final String BRAND = "OpenXIII 0.1";
+    static final String BRAND = "OpenXIII";
     private static final String ACTION_CHANGE = "org.openxiii.CHANGE_FOLDER";
     private static final int PICK_FOLDER = 1;
     private static final int ASK_STORAGE = 2;
@@ -46,6 +48,8 @@ public class LauncherActivity extends Activity {
     private Button play;
     private Button updates;
     private boolean changing;
+    /** Why the last folder or XIII.exe chosen was refused; shown until a valid folder is chosen. */
+    private String notice;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -78,7 +82,7 @@ public class LauncherActivity extends Activity {
         box.setGravity(Gravity.CENTER_HORIZONTAL);
 
         TextView title = new TextView(this);
-        title.setText(BRAND);
+        title.setText(brandWithVersion());
         title.setTextColor(Color.WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
@@ -93,6 +97,13 @@ public class LauncherActivity extends Activity {
         text.setPadding(0, dp(16), 0, dp(16));
         box.addView(text);
 
+        // Right under the explanation, above the buttons: seen without scrolling, also in landscape.
+        status = new TextView(this);
+        status.setTextColor(0xFFE8B000);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        status.setPadding(0, 0, 0, dp(8));
+        box.addView(status);
+
         access = button("Allow access to files", v -> askAccess());
         box.addView(access);
         box.addView(button("Select the original game's XIII.exe", v -> pickExe()));
@@ -104,12 +115,6 @@ public class LauncherActivity extends Activity {
             refresh();
         });
         box.addView(updates);
-
-        status = new TextView(this);
-        status.setTextColor(0xFFE8B000);
-        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        status.setPadding(0, dp(16), 0, 0);
-        box.addView(status);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.BLACK);
@@ -135,7 +140,10 @@ public class LauncherActivity extends Activity {
         File dir = gameDir();
         play.setEnabled(ok && dir != null);
         updates.setText(UpdateNotice.enabled(prefs) ? "Say when a new version exists: on" : "Say when a new version exists: off");
-        if (!ok) {
+        if (notice != null && dir == null) {
+            // The last choice's problem stays shown (onResume follows onActivityResult).
+            status.setText(ok ? notice : "First, allow OpenXIII to read files on this device.\n\n" + notice);
+        } else if (!ok) {
             status.setText("First, allow OpenXIII to read files on this device.");
         } else if (dir == null) {
             status.setText("No game folder chosen yet.");
@@ -193,48 +201,66 @@ public class LauncherActivity extends Activity {
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
         File chosen;
         if (code == PICK_FOLDER) {
-            chosen = pathOfTree(data.getData());
+            chosen = pathOfTree(uri);
         } else if (code == PICK_EXE) {
-            File exe = pathOfDocument(data.getData());
+            File exe = pathOfDocument(uri);
             chosen = exe == null ? null : exe.getParentFile();
         } else {
             return;
         }
         File root = chosen == null ? null : findGame(chosen);
         if (root == null) {
-            status.setText("This does not look like the original XIII game folder "
-                    + "(System/Engine.u, System/XIII.ini or Maps/MapMenu.unr is missing)."
-                    + (chosen != null ? "\n\nChosen: " + chosen.getPath()
-                    : "\n\nPlease browse to it from the device's storage (not from \"Recent\" or \"Downloads\")."));
+            notice = chosen == null
+                    ? "Your choice could not be turned into a folder on this device:\n" + uri
+                        + "\n\nPlease browse to the game from the device's storage (not from \"Recent\" or \"Downloads\")."
+                    : "This does not look like the original XIII game folder.\n\nChosen: " + chosen.getPath()
+                        + "\n" + whatIsMissing(chosen);
+            refresh();
+            new AlertDialog.Builder(this).setTitle(BRAND).setMessage(notice).setPositiveButton("OK", null).show();
             return;
         }
+        notice = null;
         prefs.edit().putString("gameDir", root.getPath()).apply();
         refresh();
         if (hasAccess()) launchAfterNotice();
     }
 
     /** File-system folder of a folder chosen in Android's picker. */
-    private static File pathOfTree(Uri tree) {
+    private File pathOfTree(Uri tree) {
         try {
-            return pathOfId(DocumentsContract.getTreeDocumentId(tree));
+            String id = DocumentsContract.getTreeDocumentId(tree);
+            return pathOfId(id, DocumentsContract.buildDocumentUriUsingTree(tree, id));
         } catch (Exception e) {
             return null;
         }
     }
 
     /** File-system file of a file chosen in Android's picker. */
-    private static File pathOfDocument(Uri doc) {
+    private File pathOfDocument(Uri doc) {
         try {
-            return pathOfId(DocumentsContract.getDocumentId(doc));
+            return pathOfId(DocumentsContract.getDocumentId(doc), doc);
         } catch (Exception e) {
             return null;
         }
     }
 
-    /** "primary:Games/XIII" → /storage/emulated/0/Games/XIII; "1234-ABCD:…" → SD card. */
-    private static File pathOfId(String id) {
+    /**
+     * "primary:Games/XIII" → /storage/emulated/0/Games/XIII; "1234-ABCD:…" → SD card. Another
+     * form of id ("msf:…", "document:…", a number) whose path does not exist: the provider's "_data"
+     * column, when it gives one; otherwise null.
+     */
+    private File pathOfId(String id, Uri doc) {
+        File path = pathOfVolumeId(id);
+        if (path.exists()) return path;
+        File data = dataColumn(doc);
+        if (data != null) return data;
+        return isVolumeId(id) ? path : null;
+    }
+
+    private static File pathOfVolumeId(String id) {
         if (id.startsWith("raw:")) return new File(id.substring(4));
         int colon = id.indexOf(':');
         String volume = colon < 0 ? id : id.substring(0, colon);
@@ -246,28 +272,42 @@ public class LauncherActivity extends Activity {
         return rel.isEmpty() ? base : new File(base, rel);
     }
 
-    private static File child(File dir, String name) {
-        File[] list = dir.listFiles();
-        if (list == null) return null;
-        for (File f : list) if (f.getName().equalsIgnoreCase(name)) return f;
+    /** "raw:…", "primary:…", "home:…" or a storage volume ("1234-ABCD:…"). */
+    private static boolean isVolumeId(String id) {
+        if (id.startsWith("raw:")) return true;
+        int colon = id.indexOf(':');
+        String volume = colon < 0 ? id : id.substring(0, colon);
+        return volume.equals("primary") || volume.equals("home") || volume.matches("[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}");
+    }
+
+    /** The "_data" column (a file-system path) some providers give for a document; null otherwise. */
+    private File dataColumn(Uri doc) {
+        if (doc == null) return null;
+        try (Cursor c = getContentResolver().query(doc, new String[]{"_data"}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                String p = c.getString(0);
+                if (p != null && !p.isEmpty()) return new File(p);
+            }
+        } catch (Exception e) {
+            // The provider has no such column: no path.
+        }
         return null;
+    }
+
+    private static String whatIsMissing(File chosen) {
+        return GameFolder.whatIsMissing(chosen);
+    }
+
+    private static File child(File dir, String name) {
+        return GameFolder.child(dir, name);
     }
 
     private static boolean isGame(File root) {
-        File sys = child(root, "System");
-        File maps = child(root, "Maps");
-        return sys != null && maps != null && child(sys, "Engine.u") != null
-                && child(sys, "XIII.ini") != null && child(maps, "MapMenu.unr") != null;
+        return GameFolder.isGame(root);
     }
 
-    /** The game folder: the one chosen, its parent (System chosen) or one of its sub-folders. */
     private static File findGame(File chosen) {
-        if (isGame(chosen)) return chosen;
-        File parent = chosen.getParentFile();
-        if (parent != null && isGame(parent)) return parent;
-        File[] list = chosen.listFiles();
-        if (list != null) for (File f : list) if (f.isDirectory() && isGame(f)) return f;
-        return null;
+        return GameFolder.findGame(chosen);
     }
 
     private File gameDir() {
@@ -405,6 +445,16 @@ public class LauncherActivity extends Activity {
         if (am == null || am.getRunningAppProcesses() == null) return;
         for (ActivityManager.RunningAppProcessInfo p : am.getRunningAppProcesses()) {
             if (p.processName.equals(getPackageName() + ":game")) android.os.Process.killProcess(p.pid);
+        }
+    }
+
+    /** "OpenXIII 0.1.5": the app's own version name, as the PC window title shows it. */
+    private String brandWithVersion() {
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            return v == null || v.isEmpty() ? BRAND : BRAND + " " + v;
+        } catch (PackageManager.NameNotFoundException e) {
+            return BRAND;
         }
     }
 }

@@ -154,8 +154,7 @@ game), as the game's own events; everybody sees what they do.
 - `"actor"` needs an event that gives a character (`near`, `sees`, `death`, `damage`).
 - `near` does nothing during a cut-scene; `who` must be a character that is in the level at
   that moment (on Plage01, Janet dies in the opening scene).
-- A key does nothing: the game window keeps F3, F4, F8 and F9 (and F5, F6, F7, F11 in the test
-  builds), and the game's own settings use others (F1, F12, W, A, S, D…); `mods-log.txt` says so
+- A key does nothing: the game window keeps F3, F4, F8 and F9, and the game's own settings use others (F1, F12, W, A, S, D…); `mods-log.txt` says so
   when the game starts. Free keys: K, L, J, H, U, O, P, Insert, NumPad2 to NumPad9.
 - A given weapon is not in XIII's hands: it is in his inventory; press the weapon keys.
 - The other problems: [troubleshooting.md](troubleshooting.md).

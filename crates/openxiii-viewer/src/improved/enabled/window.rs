@@ -151,7 +151,9 @@ impl App {
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }
         }
-        if let Some(w) = &self.window {
+        // A restart asked by the Extras page: the window stays shown (black) and in the
+        // foreground until the new game's window is put in front (mods_page::restart_if_asked).
+        if let Some(w) = self.window.as_ref().filter(|_| !mods_page::restart_asked()) {
             w.set_visible(false);
         }
     }

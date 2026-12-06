@@ -1,4 +1,11 @@
-//! Improved build only: the Mods page, opened by the main menu's Mods box. Lists the mods of the
+//! Improved build only: the Extras page, opened by the main menu's Extras box. Two tabs on the
+//! left edge of the box: Mods (below) and Cut content (the levels cut from the game, rebuilt from
+//! the disc of another build the player owns: INSTALL asks for the build's folder, builds the level
+//! into the Mods folder on another thread (cut_install.rs) and the game restarts to load it;
+//! UNINSTALL removes what the install wrote). Left / Right, LB / RB, the d-pad or a click / tap
+//! on a tab change the tab.
+//!
+//! The Mods tab lists the mods of the
 //! Mods folder, each with a check box; turning one on or off writes the Mods folder's list of
 //! mods turned off (openxiii_mods::DISABLED_FILE), which the next launch honours (mods load at
 //! startup). Two checked mods that set the same thing are shown in red, live, with the other mod
@@ -28,6 +35,14 @@
 //! needed" in red under its name, until its box is set back. A mod in conflict with another
 //! checked one has a red "!" beside its box, on both rows of the pair.
 //!
+//! Classic XIII mods (folders of the Mods folder holding game files without mod.toml) are listed
+//! with the mods, under their folder name. The changes made straight in the XIII folder by a mod
+//! installed the original game's way come last, one row per added map or known mod and one for
+//! the other changes (openxiii_mods::installed): first as the startup told them (names and sizes),
+//! then, once a thread has checked every file of the game folder, with the files overwritten. A
+//! row of added files only can be turned off (they are left out at next launch, nothing is
+//! deleted); a row with an overwritten file is always on, and says how to make it switchable.
+//!
 //! It is a full-screen page: an opaque white background covers the whole screen, and while it is
 //! open the main menu behind gets no input (keys, buttons, wheel and gamepad go to the page;
 //! the cursor still moves, but the menu is not hovered: Vm::set_menu_overlay).
@@ -35,6 +50,7 @@
 use crate::choice_level::{ButtonsMenu, Finger};
 use openxiii_vm::added_text::{self, fill, Text};
 use openxiii_vm::canvas::HudDraw;
+use openxiii_mods::cut_content::Installed;
 use openxiii_vm::Vm;
 
 const FONT: &str = "XIIIFonts.PoliceF16";
@@ -109,7 +125,277 @@ pub enum Key {
     Down,
     Toggle,
     Back,
+    /// Previous / next tab.
+    Left,
+    Right,
 }
+
+/// Tabs of the Extras page, left to right in the keys' order (top to bottom on screen).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tab {
+    #[default]
+    Mods,
+    Cut,
+}
+
+impl Tab {
+    const ALL: [Tab; 2] = [Tab::Mods, Tab::Cut];
+
+    fn label(self) -> Text {
+        match self {
+            Tab::Mods => Text::ModsTitle,
+            Tab::Cut => Text::CutContentTab,
+        }
+    }
+
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|&t| t == self).unwrap_or(0)
+    }
+}
+
+/// An entry of the Cut content tab: a level cut from the game, made from another build.
+struct CutEntry {
+    /// Name, in English in every language like the tab names.
+    name: &'static str,
+    /// What it is made from and where it goes (openxiii_mods::cut_content); its map is written
+    /// small under the name.
+    item: &'static openxiii_mods::cut_content::Item,
+    /// The build it needs, under the map.
+    requires: Text,
+    /// Its description at the bottom of the box.
+    about: Text,
+    /// The wrong-disc message: this folder is not the build it needs.
+    not_the_disc: Text,
+}
+
+/// The Cut content tab's rows, top to bottom.
+const CUT_ENTRIES: [CutEntry; 1] = [CutEntry {
+    name: "Bar fight",
+    item: &openxiii_mods::cut_content::BAR01,
+    requires: Text::CutRequiresPs2Beta,
+    about: Text::CutBarfightAbout,
+    not_the_disc: Text::CutNotPs2Beta,
+}];
+const CUT_ROWS: usize = CUT_ENTRIES.len();
+
+/// Why an install or an uninstall failed, for its message box.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CutError {
+    /// A disc, not the one the level comes from.
+    WrongDisc,
+    /// Not a disc image nor a disc's folder.
+    NotADisc,
+    /// The level's folder is already in the Mods folder (put there by other means).
+    FolderTaken,
+    /// No Mods folder known.
+    NoModsFolder,
+    /// This system has no folder picker for the build (Android, for now).
+    NoPicker,
+    /// Reading or writing failed (the system's message).
+    Io(String),
+}
+
+impl From<openxiii_mods::cut_content::InstallError> for CutError {
+    fn from(e: openxiii_mods::cut_content::InstallError) -> CutError {
+        use openxiii_mods::cut_content::InstallError as E;
+        match e {
+            E::WrongDisc => CutError::WrongDisc,
+            E::NotADisc => CutError::NotADisc,
+            E::FolderTaken(_) => CutError::FolderTaken,
+            E::Io(m) => CutError::Io(m),
+        }
+    }
+}
+
+/// The Cut content install flow of the focused row: what the row and the page show.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum CutState {
+    /// INSTALL (or, installed, UNINSTALL) on the row.
+    #[default]
+    Idle,
+    /// The system's folder picker open for the build's folder.
+    Choosing,
+    /// The level being built: a progress bar (share done) in place of INSTALL.
+    Progress(f32),
+    /// A message box: installed.
+    Done,
+    /// A message box: the install failed, and why.
+    Error(CutError),
+    /// A message box asking to confirm the uninstall (Yes / No).
+    ConfirmUninstall,
+    /// A message box: uninstalled.
+    Uninstalled,
+}
+
+/// The page asked the game to start again once this run has quit (after an install or an
+/// uninstall: the mods are read at startup).
+static RESTART_AFTER_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game is to start again once this run has quit.
+pub fn ask_restart() {
+    RESTART_AFTER_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The game will start again once this run has quit.
+pub fn restart_asked() -> bool {
+    RESTART_AFTER_EXIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// End of the program: the game started again with the same arguments, if the page asked for
+/// it (desktop systems). On Windows the quitting window is still shown and in the foreground
+/// (window.rs leaves it visible when a restart is asked): Windows only lets the foreground
+/// process put another process' window in front, so the new game's window, which opens a few
+/// seconds later, is brought in front from here, then this run ends: otherwise it may open
+/// behind the other windows, as if the game had not started again.
+pub fn restart_if_asked() {
+    if !restart_asked() {
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    // No output inherited: this run's outputs may be the pipe of its log file, which closes when
+    // it ends; the new game then stopped at its first line written (a broken pipe).
+    match std::env::current_exe().and_then(|exe| {
+        use std::process::Stdio;
+        std::process::Command::new(exe).args(std::env::args_os().skip(1)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    }) {
+        Ok(child) => {
+            println!("restarted: pid {}", child.id());
+            #[cfg(windows)]
+            restart_foreground::hand_over(child.id());
+        }
+        Err(e) => eprintln!("restart failed: {e}"),
+    }
+}
+
+#[cfg(windows)]
+mod restart_foreground {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(process: u32) -> i32;
+        fn EnumWindows(callback: extern "system" fn(*mut c_void, isize) -> i32, data: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, process: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn GetWindow(hwnd: *mut c_void, command: u32) -> *mut c_void;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn GetForegroundWindow() -> *mut c_void;
+    }
+
+    /// GetWindow: the owner window.
+    const GW_OWNER: u32 = 4;
+    /// How long the new game's window is waited for (a slow disk, a first shader compilation).
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    struct Search {
+        process: u32,
+        found: *mut c_void,
+    }
+
+    extern "system" fn visit(hwnd: *mut c_void, data: isize) -> i32 {
+        // SAFETY: `data` is the address of the Search given to EnumWindows below, alive during
+        // the enumeration; the calls only read window attributes.
+        unsafe {
+            let search = &mut *(data as *mut Search);
+            let mut process = 0;
+            GetWindowThreadProcessId(hwnd as isize, &mut process);
+            if process == search.process && IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() {
+                search.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    /// The visible top-level window of `process`, if it has one yet.
+    fn window_of(process: u32) -> Option<*mut c_void> {
+        let mut search = Search { process, found: std::ptr::null_mut() };
+        // SAFETY: the callback only reads through the pointer to `search`, which outlives the call.
+        unsafe { EnumWindows(visit, &mut search as *mut Search as isize) };
+        (!search.found.is_null()).then_some(search.found)
+    }
+
+    /// The new game `process` may take the foreground; its window is put in front as soon as
+    /// it is shown, or nothing is done after WAIT if it never is (the new game still runs).
+    pub fn hand_over(process: u32) {
+        // SAFETY: plain user32 calls with a process id and window handles found by EnumWindows.
+        unsafe {
+            AllowSetForegroundWindow(process);
+            let start = std::time::Instant::now();
+            while start.elapsed() < WAIT {
+                if let Some(hwnd) = window_of(process) {
+                    if GetForegroundWindow() != hwnd {
+                        SetForegroundWindow(hwnd);
+                    }
+                    println!("restarted window in front: {}", GetForegroundWindow() == hwnd);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            println!("restarted window not seen in {} s", WAIT.as_secs());
+        }
+    }
+}
+
+/// How each Cut content row's level is in the Mods folder `mods`.
+fn cut_installed(mods: Option<&std::path::Path>) -> Vec<Installed> {
+    CUT_ENTRIES.iter().map(|e| mods.map_or(Installed::No, |m| openxiii_mods::cut_content::installed(e.item, m))).collect()
+}
+
+/// The buttons of a message box.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Buttons {
+    Ok,
+    YesNo,
+}
+
+/// The game restarts to read the Mods folder again (mods load at startup): after an install or
+/// an uninstall, on desktop systems.
+const RESTARTS: bool = cfg!(not(target_os = "android"));
+
+impl CutState {
+
+    /// The message box's title, text and buttons for row `e`, if this state shows one, in the
+    /// game's language `lang`.
+    fn message(&self, e: &CutEntry, lang: &str) -> Option<(String, String, Buttons)> {
+        let tr = |t: Text| added_text::text(lang, t);
+        let level = format!("{} ({})", e.name, e.item.map);
+        let then = |t: Text| format!("{} {}", fill(tr(t), &[&level]), tr(if RESTARTS { Text::RestartsNow } else { Text::RestartToApply }));
+        Some(match self {
+            // The cut levels are listed at the bottom of Select level (under Cut content).
+            CutState::Done => (tr(Text::CutDoneTitle).to_string(), then(Text::CutDone), Buttons::Ok),
+            CutState::Error(why) => {
+                let text = match why {
+                    // The player chooses a folder (the build's, or one holding its disc image).
+                    CutError::WrongDisc | CutError::NotADisc => tr(e.not_the_disc).to_string(),
+                    CutError::FolderTaken => fill(tr(Text::CutFolderTaken), &[e.item.folder]),
+                    CutError::NoModsFolder => tr(Text::NoModsFolder).to_string(),
+                    CutError::NoPicker => tr(Text::CutNoPicker).to_string(),
+                    CutError::Io(m) => fill(tr(Text::CutWriteFailed), &[m]),
+                };
+                (tr(Text::CutFailedTitle).to_string(), text, Buttons::Ok)
+            }
+            CutState::ConfirmUninstall => (tr(Text::CutUninstallTitle).to_string(), fill(tr(Text::CutConfirmUninstall), &[&level]), Buttons::YesNo),
+            CutState::Uninstalled => (tr(Text::CutUninstalledTitle).to_string(), then(Text::CutUninstalled), Buttons::Ok),
+            _ => return None,
+        })
+    }
+}
+
+/// Step between two Cut content rows (name, map, build: three lines), from the list's top (55),
+/// in 640 × 480 units.
+const CUT_STEP: f32 = 60.0;
+/// Tabs' left side (the Skills page's title tab) and the right limit they keep from the rows
+/// (the rows' band starts at 225).
+const TAB_LEFT: f32 = 80.0;
+const TAB_RIGHT_MAX: f32 = 222.0;
+/// Tabs' top (the title tab's), height and gap, in 640 × 480 units.
+const TAB_TOP: f32 = 110.0;
+const TAB_H: f32 = 40.0;
+const TAB_GAP: f32 = 10.0;
+/// XIIIWindow.Grey3Color: the text of a Yes / No box button without the focus
+/// (XIIIMenuYesNoWindow.Paint).
+const GREY3: [u8; 4] = [127, 127, 127, 255];
 
 /// The mods of the folder, which are turned off and the conflicts of the checked ones: the
 /// page's model, without drawing.
@@ -119,6 +405,11 @@ pub struct ModList {
     pub mods: Vec<openxiii_mods::Listing>,
     /// Every mod of the folder as the game reads it (turned off or not), for the conflicts.
     loaded: Vec<openxiii_mods::Mod>,
+    /// Every classic mod of the folder (turned off or not), for the conflicts.
+    classic: Vec<openxiii_mods::classic::ClassicMod>,
+    /// The classic mods also installed in the game folder, with their files there: one row each,
+    /// whose box turns both copies on or off (openxiii_mods::installed::AtStart).
+    pub copies: Vec<(String, Vec<String>)>,
     /// Conflicts between the checked mods.
     pub conflicts: Vec<openxiii_mods::Conflict>,
     /// What the game read at startup (None: no restart is ever asked for).
@@ -136,12 +427,53 @@ impl ModList {
         let mut mods = folder.as_deref().map(openxiii_mods::list_mods).unwrap_or_default();
         // Shown: the mods turned on first, then the others, by folder name with case ignored.
         mods.sort_by_cached_key(|m| (!m.enabled, m.folder_name.to_lowercase(), m.folder_name.clone()));
-        let coop = openxiii_mods::Listing { folder_name: COOP_ENTRY.into(), name: "Co-op".into(), version: String::new(), enabled: coop_enabled(folder.as_deref()) };
+        let coop = openxiii_mods::Listing { folder_name: COOP_ENTRY.into(), name: "Co-op".into(), version: String::new(), enabled: coop_enabled(folder.as_deref()), kind: Default::default() };
         mods.insert(0, coop);
-        let loaded = folder.as_deref().map(|f| openxiii_mods::discover_all(f).mods).unwrap_or_default();
-        let mut l = ModList { folder, mods, loaded, conflicts: Vec::new(), at_start };
+        let all = folder.as_deref().map(openxiii_mods::discover_all).unwrap_or_default();
+        let mut l = ModList { folder, mods, loaded: all.mods, classic: all.classic, copies: Vec::new(), conflicts: Vec::new(), at_start };
+        if let Some(start) = openxiii_mods::installed::at_start() {
+            l.set_in_game(start.entries.clone());
+            l.copies = start.copies.clone();
+        }
         l.recompute();
         l
+    }
+
+    /// The rows of the changes made straight in the game folder become `entries`: a row already
+    /// listed keeps its place (and its box), a new one comes last.
+    pub fn set_in_game(&mut self, entries: Vec<openxiii_mods::installed::Entry>) {
+        let disabled = self.folder.as_deref().map(openxiii_mods::read_disabled).unwrap_or_default();
+        self.mods.retain(|m| !matches!(&m.kind, openxiii_mods::ListingKind::InGame(e) if !entries.iter().any(|n| n.id.eq_ignore_ascii_case(&e.id))));
+        for e in entries {
+            match self.mods.iter_mut().find(|m| m.folder_name.eq_ignore_ascii_case(&e.id)) {
+                Some(row) => {
+                    if e.always_on() {
+                        row.enabled = true;
+                    }
+                    row.kind = openxiii_mods::ListingKind::InGame(e);
+                }
+                None => self.mods.push(openxiii_mods::Listing {
+                    folder_name: e.id.clone(),
+                    name: e.name.clone(),
+                    version: String::new(),
+                    enabled: e.always_on() || !openxiii_mods::is_disabled(&disabled, &e.id),
+                    kind: openxiii_mods::ListingKind::InGame(e),
+                }),
+            }
+        }
+    }
+
+    /// The game folder entry of row `i`, if it is one.
+    fn in_game(&self, i: usize) -> Option<&openxiii_mods::installed::Entry> {
+        match &self.mods.get(i)?.kind {
+            openxiii_mods::ListingKind::InGame(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Row `i` cannot be turned off (a game folder entry with an overwritten file).
+    pub fn always_on(&self, i: usize) -> bool {
+        self.in_game(i).is_some_and(|e| e.always_on())
     }
 
     /// Conflicts of the checked mods, loaded in folder order as at startup.
@@ -149,12 +481,22 @@ impl ModList {
         let on: Vec<openxiii_mods::Mod> =
             self.loaded.iter().filter(|m| self.mods.iter().any(|l| l.enabled && l.folder_name.eq_ignore_ascii_case(&m.folder_name))).cloned().collect();
         self.conflicts = openxiii_mods::find_conflicts(&on);
+        // Classic mods that bring the same game file (the later folder's is read).
+        let classic: Vec<openxiii_mods::classic::ClassicMod> =
+            self.classic.iter().filter(|m| self.mods.iter().any(|l| l.enabled && l.folder_name.eq_ignore_ascii_case(&m.folder_name))).cloned().collect();
+        if classic.len() > 1 {
+            let names = openxiii_mods::installed::at_start().map(|s| openxiii_mods::installed::names_index(&openxiii_mods::installed::scan_game(&s.game))).unwrap_or_default();
+            self.conflicts.extend(openxiii_mods::classic::overlay_files(&classic, &names).1);
+        }
     }
 
     /// Turns mod `i` on or off, checks the conflicts again and writes the list of the mods
     /// turned off. The folder names already in the file that are not listed (a mod folder
     /// removed since) are kept.
     pub fn toggle(&mut self, i: usize) -> std::io::Result<()> {
+        if self.always_on(i) {
+            return Ok(());
+        }
         let Some(m) = self.mods.get_mut(i) else { return Ok(()) };
         m.enabled = !m.enabled;
         self.recompute();
@@ -174,6 +516,9 @@ impl ModList {
     /// Row `i`'s box differs from what the game read at startup: a restart applies it.
     pub fn needs_restart(&self, i: usize) -> bool {
         let (Some(s), Some(m)) = (&self.at_start, self.mods.get(i)) else { return false };
+        if self.always_on(i) {
+            return false;
+        }
         match m.folder_name.as_str() {
             COOP_ENTRY => m.enabled != s.coop,
             f => m.enabled != s.mods.iter().any(|l| l.eq_ignore_ascii_case(f)),
@@ -199,6 +544,7 @@ impl ModList {
     fn shown_name(&self, i: usize, lang: &str) -> String {
         match self.mods.get(i) {
             Some(_) if self.is_builtin(i) => added_text::text(lang, Text::MenuCoop).to_string(),
+            Some(_) if self.in_game(i).is_some_and(|e| e.is_other()) => added_text::text(lang, Text::InGameOther).to_string(),
             Some(m) => m.name.clone(),
             None => String::new(),
         }
@@ -251,7 +597,16 @@ impl ModList {
             }
             return out;
         }
-        let mut out = vec![(self.shown_name(i, lang), BLACK), (self.about(i, lang), BLACK)];
+        let about = match (&self.mods[i].kind, self.in_game(i)) {
+            (openxiii_mods::ListingKind::Classic { files }, _) => fill(added_text::text(lang, Text::ClassicAbout), &[&file_list(files)]),
+            (_, Some(e)) if e.always_on() => fill(added_text::text(lang, Text::InGameAlwaysOnAbout), &[&file_list(&e.files())]),
+            (_, Some(e)) => fill(added_text::text(lang, Text::InGameAbout), &[&file_list(&e.files())]),
+            _ => self.about(i, lang),
+        };
+        let mut out = vec![(self.shown_name(i, lang), BLACK), (about, BLACK)];
+        if let Some((_, copy)) = self.copies.iter().find(|(n, _)| n.eq_ignore_ascii_case(&self.mods[i].folder_name)) {
+            out.push((fill(added_text::text(lang, Text::ClassicAlsoInGame), &[&file_list(copy)]), BLACK));
+        }
         if self.needs_restart(i) {
             out.push((added_text::text(lang, Text::RestartNeededAbout).to_string(), RED));
         }
@@ -263,14 +618,28 @@ impl ModList {
     }
 }
 
+/// The files `files` for the text at the bottom of the box: the first ones, then how many more.
+fn file_list(files: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let mut s = files.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if files.len() > SHOWN {
+        s.push_str(&format!(" (+{})", files.len() - SHOWN));
+    }
+    s
+}
+
 /// Layout of the last frame, in screen pixels (for the mouse and fingers).
 #[derive(Clone, Copy, Default)]
 struct Set {
     back: [f32; 4],
+    /// The tabs, in [`Tab::ALL`]'s order.
+    tabs: [[f32; 4]; 2],
     msgbox: [f32; 4],
     /// Rows: left, top of the first, right, row step.
     rows: [f32; 4],
     row_h: f32,
+    /// The INSTALL button of each Cut content row.
+    install: [[f32; 4]; CUT_ROWS],
 }
 
 fn inside(r: [f32; 4], (x, y): (f32, f32)) -> bool {
@@ -289,11 +658,18 @@ struct Press {
 pub struct ModsPage {
     /// Page open over the main menu.
     pub open: bool,
+    /// Tab shown.
+    tab: Tab,
     list: ModList,
     choice: usize,
     high: usize,
     set: Set,
     mouse: (f32, f32),
+    /// Where the page lies on the menus' page (Vm::added_page_screen: the menus at their own size
+    /// give a page no larger than theirs, centred), and the width of the menus' page (the mouse
+    /// cursor is drawn at the menus' size): `place_on`.
+    origin: (f32, f32),
+    menus_width: u32,
     /// Error of the last write (the system's message; shown on the page).
     error: Option<String>,
     /// Gamepads: previous state (edges); hidden from the game while open and until released.
@@ -310,20 +686,224 @@ pub struct ModsPage {
     ticks: u32,
     /// The row under the mouse at its last move (None: over no row).
     mouse_row: Option<usize>,
+    /// The tab under the mouse at its last move (None: over no tab).
+    mouse_tab: Option<Tab>,
+    /// The mouse over an INSTALL button at its last move.
+    mouse_install: bool,
+    /// Focused row of the Cut content tab.
+    cut_choice: usize,
+    /// The install flow of the focused Cut content row.
+    cut_state: CutState,
+    /// How each Cut content row's level is in the Mods folder (read when the page opens and
+    /// after an install or an uninstall; testing may set it).
+    cut_installed: Vec<Installed>,
+    /// The running install's news (cut_install.rs).
+    cut_job: Option<std::sync::mpsc::Receiver<super::cut_install::Event>>,
+    /// The message box's buttons: OK (or Yes), and No.
+    ok: [f32; 4],
+    no: [f32; 4],
+    /// Yes / No box: the focus on No.
+    no_focus: bool,
+    /// The game quits and starts again (after an install or an uninstall, on OK).
+    restart: bool,
+    /// The game's text language at the last draw (the message boxes, the folder picker's title).
+    lang: String,
+    /// Tests: the Mods folder and the disc used instead of the real ones (no folder picker).
+    #[cfg(test)]
+    test_cut: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// The check of the game folder's files, while it runs (mod_setup::check_game_folder).
+    game_check: Option<std::sync::mpsc::Receiver<Vec<openxiii_mods::installed::Entry>>>,
 }
 
 impl ModsPage {
 
-    /// Opens the page on the mods of the Mods folder.
+    /// The game is to quit and start again (after the OK of an install or an uninstall): asked
+    /// once.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart)
+    }
+
+    /// Tab `tab` shown; a change of tab is a focus tick.
+    fn select_tab(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.ticks += 1;
+            self.tab = tab;
+            self.press = None;
+            self.mouse_row = None;
+            self.mouse_tab = None;
+            self.mouse_install = false;
+        }
+    }
+
+    /// Opens the page on the mods of the Mods folder, always on the Mods tab.
     pub fn open(&mut self) {
+        self.reopen(ModList::read(openxiii_mods::mods_folder()), openxiii_vm::mod_setup::check_game_folder());
+    }
+
+    /// The page opened afresh on `list`: Mods tab, first row; only the gamepads' state and the
+    /// mouse are kept.
+    fn reopen(&mut self, list: ModList, game_check: Option<std::sync::mpsc::Receiver<Vec<openxiii_mods::installed::Entry>>>) {
+        let cut_installed = cut_installed(self.mods_dir().as_deref());
+        #[cfg(test)]
+        let test_cut = self.test_cut.take();
+        // An install still running (the page was closed meanwhile) goes on, shown on its tab.
+        let (cut_job, cut_state) = match self.cut_job.take() {
+            Some(job) => (Some(job), std::mem::take(&mut self.cut_state)),
+            None => (None, CutState::Idle),
+        };
         *self = ModsPage {
             open: true,
-            list: ModList::read(openxiii_mods::mods_folder()),
+            tab: Tab::Mods,
+            list,
+            game_check,
+            cut_installed,
+            cut_job,
+            cut_state,
             pad_mask: true,
             pad_before: self.pad_before,
             mouse: self.mouse,
+            #[cfg(test)]
+            test_cut,
             ..Default::default()
         };
+    }
+
+    /// How Cut content row `i`'s level is in the Mods folder.
+    fn installed_row(&self, i: usize) -> Installed {
+        self.cut_installed.get(i).copied().unwrap_or(Installed::No)
+    }
+
+    /// Where the page is pointed at: the mouse, or the finger held down on the screen (None: a
+    /// finger lifted).
+    fn pointer(&self, mouse: (f32, f32)) -> Option<(f32, f32)> {
+        match (self.finger, self.press) {
+            (Some(_), Some(p)) => Some(p.start),
+            (Some(_), None) => None,
+            _ => Some(mouse),
+        }
+    }
+
+    /// The tab pointed at among `tabs` (screen pixels).
+    fn pointed_tab(&self, tabs: &[[f32; 4]], mouse: (f32, f32)) -> Option<Tab> {
+        let at = self.pointer(mouse)?;
+        Tab::ALL.iter().zip(tabs).find(|(_, r)| inside(**r, at)).map(|(t, _)| *t)
+    }
+
+    /// The button of the focused Cut content row pressed (Enter, A, a click or a tap): INSTALL
+    /// asks for the build's folder (the system's folder picker) and builds the level on another
+    /// thread; UNINSTALL asks to confirm. A level put in the Mods folder by other means has no
+    /// button.
+    fn install(&mut self) {
+        if self.cut_state != CutState::Idle {
+            return;
+        }
+        let entry = &CUT_ENTRIES[self.cut_choice.min(CUT_ROWS - 1)];
+        let installed = self.installed_row(self.cut_choice);
+        if installed != Installed::Otherwise {
+            self.ticks += 1;
+        }
+        match installed {
+            Installed::ByInstall => {
+                self.no_focus = true;
+                self.cut_state = CutState::ConfirmUninstall;
+            }
+            Installed::Otherwise => {}
+            Installed::No => match self.mods_dir() {
+                None => self.cut_state = CutState::Error(CutError::NoModsFolder),
+                Some(mods) => match self.start_job(entry.item, mods) {
+                    Some(job) => {
+                        self.cut_job = Some(job);
+                        self.cut_state = CutState::Choosing;
+                    }
+                    None => self.cut_state = CutState::Error(CutError::NoPicker),
+                },
+            },
+        }
+    }
+
+    /// The Mods folder the Cut content levels go into.
+    fn mods_dir(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some((mods, _)) = &self.test_cut {
+            return Some(mods.clone());
+        }
+        openxiii_mods::mods_folder()
+    }
+
+    /// The install of `item` into `mods` started: the folder picker, then the install thread.
+    fn start_job(&self, item: &'static openxiii_mods::cut_content::Item, mods: std::path::PathBuf) -> Option<std::sync::mpsc::Receiver<super::cut_install::Event>> {
+        #[cfg(test)]
+        if let Some((_, disc)) = &self.test_cut {
+            return Some(super::cut_install::start(item, Some(disc.clone()), mods, None));
+        }
+        super::cut_install::start_with_picker(item, mods, added_text::text(&self.lang, Text::CutPickerTitle))
+    }
+
+    /// The running install's news: the progress bar, then the message box.
+    fn poll_install(&mut self) {
+        use super::cut_install::Event;
+        let Some(job) = &self.cut_job else { return };
+        loop {
+            match job.try_recv() {
+                Ok(Event::Progress(p)) => self.cut_state = CutState::Progress(p),
+                Ok(Event::Cancelled) => {
+                    self.cut_job = None;
+                    self.cut_state = CutState::Idle;
+                    return;
+                }
+                Ok(Event::Done(result)) => {
+                    self.cut_job = None;
+                    self.cut_state = match result {
+                        Ok(_) => CutState::Done,
+                        Err(e) => CutState::Error(e.into()),
+                    };
+                    self.cut_installed = cut_installed(self.mods_dir().as_deref());
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cut_job = None;
+                    self.cut_state = CutState::Error(CutError::Io("the install stopped".into()));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A button of the message box pressed: `yes` for OK and Yes. After an install or an
+    /// uninstall the game restarts (desktop systems); Yes of the uninstall box removes what the
+    /// install wrote.
+    fn answer_message(&mut self, yes: bool) {
+        self.ticks += 1;
+        let state = std::mem::take(&mut self.cut_state);
+        match state {
+            CutState::Done | CutState::Uninstalled => self.restart = RESTARTS,
+            CutState::ConfirmUninstall if yes => {
+                let item = CUT_ENTRIES[self.cut_choice.min(CUT_ROWS - 1)].item;
+                self.cut_state = match self.mods_dir() {
+                    None => CutState::Error(CutError::NoModsFolder),
+                    Some(mods) => match openxiii_mods::cut_content::uninstall(item, &mods) {
+                        Ok(_) => CutState::Uninstalled,
+                        Err(e) => CutState::Error(e.into()),
+                    },
+                };
+                self.cut_installed = cut_installed(self.mods_dir().as_deref());
+            }
+            _ => {}
+        }
+    }
+
+    /// The message box shown, if any (its title, text and buttons), in the game's language.
+    fn message(&self) -> Option<(String, String, Buttons)> {
+        self.cut_state.message(&CUT_ENTRIES[self.cut_choice.min(CUT_ROWS - 1)], &self.lang)
+    }
+
+    /// Focus on Cut content row `i`; a move to another row is a focus tick.
+    fn focus_cut(&mut self, i: usize) {
+        if i != self.cut_choice {
+            self.ticks += 1;
+        }
+        self.cut_choice = i;
     }
 
     /// Focus on row `i`; a move to another row is a focus tick, as on the game's own buttons.
@@ -350,9 +930,13 @@ impl ModsPage {
         std::mem::take(&mut self.ticks)
     }
 
-    /// Rows of the list: the built-in entries and the mods.
+    /// Rows of the list: the built-in entries and the mods (Mods tab), the cut levels (Cut
+    /// content tab).
     fn rows(&self) -> usize {
-        self.list.mods.len()
+        match self.tab {
+            Tab::Mods => self.list.mods.len(),
+            Tab::Cut => CUT_ROWS,
+        }
     }
 
     fn toggle(&mut self) {
@@ -363,6 +947,18 @@ impl ModsPage {
     /// row's text, then the on / off help in grey.
     fn bottom_paragraphs(&self, lang: &str, gamepad: bool) -> Vec<(String, [u8; 4])> {
         let mut out: Vec<(String, [u8; 4])> = Vec::new();
+        if self.tab == Tab::Cut {
+            let e = &CUT_ENTRIES[self.cut_choice.min(CUT_ROWS - 1)];
+            out.push((format!("{} ({})", e.name, e.item.map), BLACK));
+            out.push((added_text::text(lang, e.about).to_string(), BLACK));
+            match self.installed_row(self.cut_choice) {
+                Installed::No => out.push((fill(added_text::text(lang, Text::CutInstallHelp), &[added_text::text(lang, Text::CutInstall)]), BLACK)),
+                Installed::ByInstall => out.push((fill(added_text::text(lang, Text::CutUninstallHelp), &[added_text::text(lang, Text::CutUninstall)]), BLACK)),
+                Installed::Otherwise => {}
+            }
+            out.push((added_text::text(lang, if gamepad { Text::HelpTabsPad } else { Text::HelpTabsKeys }).to_string(), GREY));
+            return out;
+        }
         if let Some(e) = &self.error {
             out.push((fill(added_text::text(lang, Text::CannotWrite), &[openxiii_mods::DISABLED_FILE, e]), RED));
         } else if self.choice < self.list.mods.len() {
@@ -386,11 +982,39 @@ impl ModsPage {
     /// the last one and down from the last to the first.
     pub fn key(&mut self, k: Key) {
         let n = self.rows();
+        // Message box: Enter / A press the focused button, Esc / B answer No (or OK); Left /
+        // Right move between Yes and No.
+        if let Some((_, _, buttons)) = self.message() {
+            match k {
+                Key::Toggle => self.answer_message(buttons == Buttons::Ok || !self.no_focus),
+                Key::Back => self.answer_message(buttons == Buttons::Ok),
+                Key::Left | Key::Right if buttons == Buttons::YesNo => {
+                    self.no_focus = !self.no_focus;
+                    self.ticks += 1;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // An install running: only Esc / B (the page closes, the install goes on).
+        if matches!(self.cut_state, CutState::Choosing | CutState::Progress(_)) {
+            if k == Key::Back {
+                self.open = false;
+            }
+            return;
+        }
         match k {
+            Key::Left => self.select_tab(Tab::Mods),
+            Key::Right => self.select_tab(Tab::Cut),
+            Key::Back => self.open = false,
+            // Cut content: up / down move between the rows, Enter / A press the row's INSTALL.
+            Key::Up if self.tab == Tab::Cut => self.focus_cut((self.cut_choice + CUT_ROWS - 1) % CUT_ROWS),
+            Key::Down if self.tab == Tab::Cut => self.focus_cut((self.cut_choice + 1) % CUT_ROWS),
+            Key::Toggle if self.tab == Tab::Cut => self.install(),
+            _ if self.tab == Tab::Cut => return,
             Key::Up if n > 0 => self.focus_row((self.choice + n - 1) % n),
             Key::Down if n > 0 => self.focus_row((self.choice + 1) % n),
             Key::Toggle if n > 0 => self.toggle(),
-            Key::Back => self.open = false,
             _ => {}
         }
         self.follow();
@@ -399,6 +1023,11 @@ impl ModsPage {
     /// Row under screen point `pos`, if any.
     fn row_at(&self, pos: (f32, f32)) -> Option<usize> {
         let [left, top, right, step] = self.set.rows;
+        if self.tab == Tab::Cut {
+            // Every row shown: no scrolling.
+            let k = ((pos.1 - top) / step).floor();
+            return (pos.0 >= left && pos.0 < right && step > 0.0 && k >= 0.0 && (k as usize) < CUT_ROWS).then_some(k as usize);
+        }
         if pos.0 < left || pos.0 >= right || step <= 0.0 {
             return None;
         }
@@ -414,8 +1043,23 @@ impl ModsPage {
     /// A tap or a click released at `pos`: a row turns its mod on or off; Back closes the page
     /// (elsewhere on the page: nothing).
     fn tap(&mut self, pos: (f32, f32)) {
+        if let Some((_, _, buttons)) = self.message() {
+            if inside(self.ok, pos) {
+                self.answer_message(true);
+            } else if buttons == Buttons::YesNo && inside(self.no, pos) {
+                self.answer_message(false);
+            }
+            return;
+        }
         if inside(self.set.back, pos) {
             self.open = false;
+        } else if let Some(&tab) = Tab::ALL.iter().find(|t| inside(self.set.tabs[t.index()], pos)) {
+            self.select_tab(tab);
+        } else if self.tab == Tab::Cut {
+            if let Some(i) = self.set.install.iter().position(|r| inside(*r, pos)) {
+                self.focus_cut(i);
+                self.install();
+            }
         } else if let Some(i) = self.row_at(pos) {
             self.focus_row(i);
             self.toggle();
@@ -426,6 +1070,13 @@ impl ModsPage {
     fn moves(&mut self, pos: (f32, f32)) {
         let step = self.set.row_h.max(1.0);
         let max = self.rows().saturating_sub(ROWS);
+        if self.tab == Tab::Cut {
+            // One row: nothing scrolls (the Mods tab keeps its own place in its list).
+            if let Some(p) = &mut self.press {
+                p.slides |= (pos.1 - p.start.1).abs() > step * 0.5 || (pos.0 - p.start.0).abs() > step * 0.5;
+            }
+            return;
+        }
         if let Some(p) = &mut self.press {
             let dy = pos.1 - p.start.1;
             if !p.slides && (dy.abs() > step * 0.5 || (pos.0 - p.start.0).abs() > step * 0.5) {
@@ -466,6 +1117,7 @@ impl ModsPage {
     /// Touch screen, page open: a tap acts as a click, a drag scrolls the list. True if the
     /// page takes the finger.
     pub fn touch(&mut self, id: u64, phase: Finger, pos: (f32, f32)) -> bool {
+        let pos = (pos.0 - self.origin.0, pos.1 - self.origin.1);
         match phase {
             Finger::Pose if self.open && self.finger.is_none() => {
                 self.finger = Some(id);
@@ -494,12 +1146,15 @@ impl ModsPage {
 
     /// Mouse wheel, page open.
     pub fn wheel(&mut self, notches: f32) {
+        if self.tab == Tab::Cut {
+            return;
+        }
         let max = self.rows().saturating_sub(ROWS) as i32;
         self.high = (self.high as i32 - notches.round() as i32).clamp(0, max) as usize;
     }
 
-    /// Gamepads: d-pad up / down, A toggles, B goes back. Returns whether the gamepads are hidden
-    /// from the game this frame.
+    /// Gamepads: d-pad up / down, A toggles, B goes back, d-pad left / right and LB / RB change
+    /// the tab. Returns whether the gamepads are hidden from the game this frame.
     pub fn pad(&mut self, b: ButtonsMenu) -> bool {
         let before = std::mem::replace(&mut self.pad_before, b);
         let held = [self.open && b.high, self.open && b.low_value, false, false];
@@ -513,6 +1168,10 @@ impl ModsPage {
                 self.key(Key::Toggle);
             } else if b.return_value && !before.return_value {
                 self.key(Key::Back);
+            } else if (b.left && !before.left) || (b.previous && !before.previous) {
+                self.key(Key::Left);
+            } else if (b.right && !before.right) || (b.next_one && !before.next_one) {
+                self.key(Key::Right);
             }
         }
         if !self.open && b == ButtonsMenu::default() {
@@ -533,14 +1192,34 @@ impl ModsPage {
         self.draw_page(vm, w, h, gamepad, quads);
     }
 
+    /// The page lies at `origin` on a menus' page `menus_width` pixels wide (the GUI's MouseX /
+    /// MouseY and a finger are on that page): Vm::added_page_screen.
+    pub fn place_on(&mut self, origin: (f32, f32), menus_width: u32) {
+        (self.origin, self.menus_width) = (origin, menus_width);
+    }
+
     pub(crate) fn draw_page(&mut self, vm: &mut Vm, w: u32, h: u32, gamepad: bool, quads: &mut Vec<HudDraw>) {
+        // The game folder checked: its rows get the overwritten files.
+        if let Some(entries) = self.game_check.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.game_check = None;
+            self.list.set_in_game(entries);
+        }
+        self.poll_install();
         let (wf, hf) = (w as f32, h as f32);
         // fRatioX / fRatioY of the menus: 640 × 480 units stretched over the screen; the fonts
         // grow by whole steps.
         let (rx, ry) = (wf / 640.0, hf / 480.0);
         let s = (h / 480).max(1) as f32;
-        // On the page (main.rs lays it out on Vm::menu_screen and places it with the menus).
-        let cursor = vm.cursor_menu_page(w);
+        // On the page (laid out on Vm::added_page_screen and placed with the menus); the cursor
+        // as the menus draw it, moved from the menus' page onto this one.
+        let (ox, oy) = self.origin;
+        let cursor = vm.cursor_menu_page(if self.menus_width > 0 { self.menus_width } else { w }).map(|(p, tile)| {
+            let tile = tile.map(|mut t| {
+                openxiii_vm::gui::place_scaled(&mut t, 1.0, [-ox, -oy]);
+                t
+            });
+            ((p.0 - ox, p.1 - oy), tile)
+        });
         let mouse = cursor.as_ref().map_or(self.mouse, |c| c.0);
         let moved = mouse != self.mouse;
         self.mouse = mouse;
@@ -554,104 +1233,147 @@ impl ModsPage {
         msgbox_background(quads, px(ox, oy, bw, bh), lw * rx, lh * ry, wf, hf);
         self.set.msgbox = px(ox, oy, bw, bh);
 
-        // Title on its white tab, black text centred.
+        // The tabs, one under the other on the box's left edge where the Skills page has its
+        // title tab, both always framed. The game's buttons (XIIIButton) are opaque with a black
+        // frame and black text when they have the focus, half transparent (bGlassLook) when
+        // they do not; they take the focus when watched (bFocusOnWatch) and have no pressed
+        // look. The shown tab has the focus look and is open on the box. The other is white
+        // with a full Grey3Color frame (so it closes the bands' lines it covers) and Grey3Color
+        // text (the game's unfocused button text, XIIIMenuYesNoWindow.Paint); while the mouse
+        // is over it (or a finger is down on it) it takes the focus look, the mouse entering it
+        // playing the focus tick (XIIIGUIBaseButton.MouseEnter).
         let lang = vm.text_language().to_string();
+        self.lang.clone_from(&lang);
         let tr = |t: Text| added_text::text(&lang, t);
-        let title = tr(Text::ModsTitle);
-        let (tw, th) = text(vm, FONT, 0.0, 0.0, s, title, BLACK, &mut Vec::new());
-        let tab = [80.0 * rx, 110.0 * ry, 80.0 * rx + tw + 40.0 * rx, 150.0 * ry];
-        bordered(quads, tab, WHITE);
-        text(vm, FONT, tab[0] + 20.0 * rx, tab[1] + (tab[3] - tab[1] - th) / 2.0, s, title, BLACK, quads);
+        let (_, th) = text(vm, FONT, 0.0, 0.0, s, tr(Text::ModsTitle), BLACK, &mut Vec::new());
+        let tabs = tab_layout(vm, s, rx, ry, &Tab::ALL.map(|t| tr(t.label())));
+        let rects: Vec<[f32; 4]> = tabs.iter().map(|(r, _)| *r).collect();
+        if moved && self.press.is_none() {
+            let under = Tab::ALL.iter().zip(&rects).find(|(_, r)| inside(**r, mouse)).map(|(t, _)| *t);
+            if under.is_some_and(|t| t != self.tab) && under != self.mouse_tab {
+                self.ticks += 1;
+            }
+            self.mouse_tab = under;
+        }
+        let pointed = self.pointed_tab(&rects, mouse);
+        for (k, (r, lines)) in tabs.iter().enumerate() {
+            let shown = Tab::ALL[k] == self.tab;
+            let focus = shown || pointed == Some(Tab::ALL[k]);
+            button_box(quads, *r, focus);
+            if shown {
+                // Open on the box: no border on the side inside it.
+                quads.push(Vm::rectangle_free(r[2] - 1.0, r[1], r[2] + 2.0, r[3], WHITE));
+            }
+            let lh = th * 0.95;
+            let mut y = r[1] + (r[3] - r[1] - lh * lines.len() as f32) / 2.0 + (lh - th) / 2.0;
+            for line in lines {
+                let lw = width_of(vm, FONT, s, line);
+                text(vm, FONT, r[0] + ((r[2] - r[0]) - lw) / 2.0, y, s, line, if focus { BLACK } else { GREY3 }, quads);
+                y += lh;
+            }
+            self.set.tabs[k] = *r;
+        }
 
         // Rows: centre line at 75 + 40 k; arrow at 230, check box at 260, name at 300.
         let step = 40.0 * ry;
         self.set.rows = [225.0 * rx, 55.0 * ry, (ox + bw) * rx, step];
         self.set.row_h = step;
-        let n = self.list.mods.len();
-        let rows = self.rows();
-        self.high = self.high.min(rows.saturating_sub(ROWS));
-        if moved && self.press.is_none() {
-            let under = self.row_at(mouse);
-            if let Some(i) = under {
-                self.hover_row(i);
-            }
-            self.mouse_row = under;
-        }
-        let right = (ox + bw - 10.0) * rx;
-        // No mod besides the built-in entries: the message on the row below them.
-        let builtin = self.list.builtin_count();
-        let no_mods = match &self.list.folder {
-            Some(f) if f.is_dir() => tr(Text::NoMods),
-            _ => tr(Text::NoModsFolder),
-        };
-        if n == builtin && self.high == 0 {
-            text(vm, FONT, 160.0 * rx, (75.0 + 40.0 * builtin as f32) * ry - th / 2.0, s, no_mods, BLACK, quads);
-        }
-        for k in 0..ROWS.min(rows.saturating_sub(self.high)) {
-            let i = self.high + k;
-            let yc = (75.0 + 40.0 * k as f32) * ry;
-            let cell = |x: f32| [x * rx, yc - 10.0 * ry, (x + 20.0) * rx, yc + 10.0 * ry];
-            if i == self.choice {
-                let a = cell(230.0);
-                quads.push(Vm::rectangle_free(a[0], a[1], a[2], a[3], WHITE));
-                match vm.texture_free(ARROW_TEX, a[0], a[1], a[2], a[3], WHITE) {
-                    Some(t) => quads.push(t),
-                    None => {
-                        text(vm, FONT, a[0] + 4.0 * rx, yc - th / 2.0, s, ">", BLACK, quads);
-                    }
+        if self.tab == Tab::Mods {
+            let n = self.list.mods.len();
+            let rows = self.rows();
+            self.high = self.high.min(rows.saturating_sub(ROWS));
+            if moved && self.press.is_none() {
+                let under = self.row_at(mouse);
+                if let Some(i) = under {
+                    self.hover_row(i);
                 }
+                self.mouse_row = under;
             }
-            let b = cell(260.0);
-            bordered(quads, b, WHITE);
-            let m = &self.list.mods[i];
-            if m.enabled {
-                match vm.texture_free(VALID_TEX, b[0], b[1], b[2], b[3], BLACK) {
-                    Some(t) => quads.push(t),
-                    None => {
-                        text(vm, FONT, b[0] + 4.0 * rx, yc - th / 2.0, s, "X", BLACK, quads);
-                    }
-                }
-            }
-            let enabled = m.enabled;
-            let conflicts = self.list.conflicts_of(i);
-            let builtin = self.list.is_builtin(i);
-            // A mod in conflict: a red "!" between its box and its name.
-            if self.list.conflict_mark(i) {
-                text(vm, FONT, 284.0 * rx, yc - th / 2.0, s, "!", RED, quads);
-            }
-            // The line under the name: "Restart needed" and the first conflict in red, else the
-            // built-in tag in grey.
-            let mut below: Vec<String> = Vec::new();
-            if self.list.needs_restart(i) {
-                below.push(tr(Text::RestartNeeded).to_string());
-            }
-            if let Some((other, what, _)) = conflicts.first() {
-                let more = if conflicts.len() > 1 { fill(tr(Text::ConflictMore), &[&(conflicts.len() - 1).to_string()]) } else { String::new() };
-                below.push(fill(tr(Text::ConflictShort), &[other, &added_text::what(&lang, what)]) + &more);
-            }
-            let (below, below_color) = match (below.is_empty(), builtin) {
-                (false, _) => (below.join(" - "), RED),
-                (true, true) => (tr(Text::IncludedWithGame).to_string(), GREY),
-                (true, false) => (String::new(), GREY),
+            let right = (ox + bw - 10.0) * rx;
+            // No mod besides the built-in entries: the message on the row below them, from the
+            // rows' left side (the tabs stand left of it).
+            let builtin = self.list.builtin_count();
+            let no_mods = match &self.list.folder {
+                Some(f) if f.is_dir() => tr(Text::NoMods),
+                _ => tr(Text::NoModsFolder),
             };
-            let name = fit(vm, FONT, s, &self.list.shown_name(i, &lang), right - 300.0 * rx);
-            // With a line below it, the name moves up to leave room for it.
-            let ny = if below.is_empty() { yc - th / 2.0 } else { yc - th + 2.0 * ry };
-            text(vm, FONT, 300.0 * rx, ny, s, &name, if enabled { BLACK } else { GREY }, quads);
-            if !below.is_empty() {
-                let line = fit(vm, SMALL_FONT, s, &below, right - 300.0 * rx);
-                text(vm, SMALL_FONT, 300.0 * rx, yc + 2.0 * ry, s, &line, below_color, quads);
+            if n == builtin && self.high == 0 {
+                text(vm, FONT, ROW_LEFT * rx, (75.0 + 40.0 * builtin as f32) * ry - th / 2.0, s, no_mods, BLACK, quads);
             }
-        }
-        // "more above" / "more below": in the left column of the box, where no row text goes
-        // (the arrow starts at 230, the names at 260 and 300).
-        if self.high > 0 {
-            let (x, y) = more_label_at(true, rx, ry);
-            text(vm, SMALL_FONT, x, y, s, tr(Text::MoreAbove), GREY, quads);
-        }
-        if self.high + ROWS < rows {
-            let (x, y) = more_label_at(false, rx, ry);
-            text(vm, SMALL_FONT, x, y, s, tr(Text::MoreBelow), GREY, quads);
+            for k in 0..ROWS.min(rows.saturating_sub(self.high)) {
+                let i = self.high + k;
+                let yc = (75.0 + 40.0 * k as f32) * ry;
+                let cell = |x: f32| [x * rx, yc - 10.0 * ry, (x + 20.0) * rx, yc + 10.0 * ry];
+                if i == self.choice {
+                    let a = cell(230.0);
+                    quads.push(Vm::rectangle_free(a[0], a[1], a[2], a[3], WHITE));
+                    match vm.texture_free(ARROW_TEX, a[0], a[1], a[2], a[3], WHITE) {
+                        Some(t) => quads.push(t),
+                        None => {
+                            text(vm, FONT, a[0] + 4.0 * rx, yc - th / 2.0, s, ">", BLACK, quads);
+                        }
+                    }
+                }
+                let b = cell(260.0);
+                bordered(quads, b, WHITE);
+                let m = &self.list.mods[i];
+                if m.enabled {
+                    match vm.texture_free(VALID_TEX, b[0], b[1], b[2], b[3], BLACK) {
+                        Some(t) => quads.push(t),
+                        None => {
+                            text(vm, FONT, b[0] + 4.0 * rx, yc - th / 2.0, s, "X", BLACK, quads);
+                        }
+                    }
+                }
+                let enabled = m.enabled;
+                let conflicts = self.list.conflicts_of(i);
+                let builtin = self.list.is_builtin(i);
+                // A mod in conflict: a red "!" between its box and its name.
+                if self.list.conflict_mark(i) {
+                    text(vm, FONT, 284.0 * rx, yc - th / 2.0, s, "!", RED, quads);
+                }
+                // The line under the name: "Restart needed" and the first conflict in red, else the
+                // built-in tag in grey.
+                let mut below: Vec<String> = Vec::new();
+                if self.list.needs_restart(i) {
+                    below.push(tr(Text::RestartNeeded).to_string());
+                }
+                if let Some((other, what, _)) = conflicts.first() {
+                    let more = if conflicts.len() > 1 { fill(tr(Text::ConflictMore), &[&(conflicts.len() - 1).to_string()]) } else { String::new() };
+                    below.push(fill(tr(Text::ConflictShort), &[other, &added_text::what(&lang, what)]) + &more);
+                }
+                let tag = match (&m.kind, self.list.always_on(i)) {
+                    _ if builtin => tr(Text::IncludedWithGame),
+                    (openxiii_mods::ListingKind::Classic { .. }, _) => tr(Text::ClassicTag),
+                    (openxiii_mods::ListingKind::InGame(_), true) => tr(Text::InGameAlwaysOnTag),
+                    (openxiii_mods::ListingKind::InGame(_), false) => tr(Text::InGameTag),
+                    _ => "",
+                };
+                let (below, below_color) = match below.is_empty() {
+                    false => (below.join(" - "), RED),
+                    true => (tag.to_string(), GREY),
+                };
+                let name = fit(vm, FONT, s, &self.list.shown_name(i, &lang), right - 300.0 * rx);
+                // With a line below it, the name moves up to leave room for it.
+                let ny = if below.is_empty() { yc - th / 2.0 } else { yc - th + 2.0 * ry };
+                text(vm, FONT, 300.0 * rx, ny, s, &name, if enabled { BLACK } else { GREY }, quads);
+                if !below.is_empty() {
+                    let line = fit(vm, SMALL_FONT, s, &below, right - 300.0 * rx);
+                    text(vm, SMALL_FONT, 300.0 * rx, yc + 2.0 * ry, s, &line, below_color, quads);
+                }
+            }
+            // "more above" / "more below": in the left column of the box, where no row text goes
+            // (the arrow starts at 230, the names at 260 and 300).
+            if self.high > 0 {
+                let (x, y) = more_label_at(true, rx, ry);
+                text(vm, SMALL_FONT, x, y, s, tr(Text::MoreAbove), GREY, quads);
+            }
+            if self.high + ROWS < rows {
+                let (x, y) = more_label_at(false, rx, ry);
+                text(vm, SMALL_FONT, x, y, s, tr(Text::MoreBelow), GREY, quads);
+            }
+        } else {
+            self.draw_cut_rows(vm, s, rx, ry, th, mouse, moved, &lang, quads);
         }
 
         // Back tab, across the bottom edge of the box (taps and clicks; Esc / B too).
@@ -669,10 +1391,213 @@ impl ModsPage {
         for l in bottom_layout(vm, s, &BottomArea::of(rx, ry, tab), &paragraphs) {
             text(vm, SMALL_FONT, l.x, l.y, l.scale, &l.text, l.color, quads);
         }
+        if let Some((title, body, buttons)) = self.message() {
+            self.draw_message(vm, s, rx, ry, &title, &body, buttons, mouse, moved, quads);
+        }
         if let Some((_, Some(tile))) = cursor {
             quads.push(tile);
         }
     }
+
+    /// A message box over the page, in the look of the game's Yes / No box
+    /// (XIIIMenuYesNoWindow: FondMenu with a border, the text centred in black, the focused
+    /// button bordered with black text, the other one without border in Grey3Color, the mouse
+    /// over a button giving it the focus), wider for the texts: title, text, then OK or Yes / No.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_message(&mut self, vm: &mut Vm, s: f32, rx: f32, ry: f32, title: &str, body: &str, buttons: Buttons, mouse: (f32, f32), moved: bool, quads: &mut Vec<HudDraw>) {
+        let b = [170.0 * rx, 150.0 * ry, 470.0 * rx, 330.0 * ry];
+        bordered(quads, b, WHITE);
+        let (tw, th) = text(vm, FONT, 0.0, 0.0, s, title, BLACK, &mut Vec::new());
+        let cx = (b[0] + b[2]) / 2.0;
+        text(vm, FONT, cx - tw / 2.0, b[1] + 20.0 * ry, s, title, BLACK, quads);
+        // The text, cut at the spaces into lines as wide as the box less its margins.
+        let room = b[2] - b[0] - 40.0 * rx;
+        let mut lines: Vec<String> = Vec::new();
+        for word in body.split_whitespace() {
+            // French puts a space before ? ! : ; and %: the mark stays with the word before it.
+            let mark = matches!(word, "?" | "!" | ":" | ";" | "%");
+            match lines.last_mut() {
+                Some(l) if mark || width_of(vm, SMALL_FONT, s, &format!("{l} {word}")) <= room => {
+                    l.push(' ');
+                    l.push_str(word);
+                }
+                _ => lines.push(word.to_string()),
+            }
+        }
+        let (_, sh) = text(vm, SMALL_FONT, 0.0, 0.0, s, "A", BLACK, &mut Vec::new());
+        let mut y = b[1] + 20.0 * ry + th + 20.0 * ry;
+        for l in &lines {
+            let lw = width_of(vm, SMALL_FONT, s, l);
+            text(vm, SMALL_FONT, cx - lw / 2.0, y, s, l, BLACK, quads);
+            y += sh;
+        }
+        // The buttons on the box's bottom line: OK alone (so focused), or Yes and No, in the
+        // original game's words (XIDInterf: the Yes / No box's, the password box's OK), in capitals.
+        let word = |vm: &mut Vm, section: &str, key: &str, fallback: &str| vm.original_text(section, key, "XIDInterf").unwrap_or_else(|| fallback.into()).to_uppercase();
+        let labels: Vec<String> = match buttons {
+            Buttons::Ok => vec![word(vm, "XIIIMenuEnterPasswordWindow", "OKText", "OK")],
+            Buttons::YesNo => vec![word(vm, "XIIIMenuYesNoWindow", "YesText", "YES"), word(vm, "XIIIMenuYesNoWindow", "NoText", "NO")],
+        };
+        let n = labels.len() as f32;
+        let mut rects = Vec::new();
+        for (i, label) in labels.iter().enumerate() {
+            let (kw, _) = text(vm, FONT, 0.0, 0.0, s, label, BLACK, &mut Vec::new());
+            let w = (kw + 30.0 * rx).max(70.0 * rx);
+            let x = cx + (i as f32 - (n - 1.0) / 2.0) * 110.0 * rx;
+            rects.push([x - w / 2.0, b[3] - 50.0 * ry, x + w / 2.0, b[3] - 20.0 * ry]);
+        }
+        if buttons == Buttons::YesNo && moved {
+            if let Some(i) = rects.iter().position(|r| inside(*r, mouse)) {
+                if (i == 1) != self.no_focus {
+                    self.no_focus = i == 1;
+                    self.ticks += 1;
+                }
+            }
+        }
+        for (i, (label, r)) in labels.iter().zip(&rects).enumerate() {
+            let focus = buttons == Buttons::Ok || (i == 1) == self.no_focus;
+            let (kw, kh) = text(vm, FONT, 0.0, 0.0, s, label, BLACK, &mut Vec::new());
+            if focus {
+                bordered(quads, *r, WHITE);
+            }
+            text(vm, FONT, (r[0] + r[2]) / 2.0 - kw / 2.0, r[1] + (r[3] - r[1] - kh) / 2.0, s, label, if focus { BLACK } else { GREY3 }, quads);
+        }
+        self.ok = rects[0];
+        self.no = rects.get(1).copied().unwrap_or([0.0; 4]);
+    }
+
+    /// The Cut content tab's rows, from [`CUT_ENTRIES`], laid out like the mods' (arrow on the
+    /// focused row) without a check box: the name, the map small and grey under it, then the
+    /// build it needs; INSTALL at the right of each row.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cut_rows(&mut self, vm: &mut Vm, s: f32, rx: f32, ry: f32, th: f32, mouse: (f32, f32), moved: bool, lang: &str, quads: &mut Vec<HudDraw>) {
+        let tr = |t: Text| added_text::text(lang, t);
+        let step = CUT_STEP * ry;
+        self.set.rows[3] = step;
+        self.set.row_h = step;
+        if moved && self.press.is_none() {
+            let under = self.row_at(mouse);
+            if let Some(i) = under {
+                self.focus_cut(i);
+            }
+            self.mouse_row = under;
+        }
+        let right = (MSGBOX[0] + MSGBOX[4] - 10.0) * rx;
+        let (_, kh) = text(vm, FONT, 0.0, 0.0, s, tr(Text::CutInstall), BLACK, &mut Vec::new());
+        let (_, sh) = text(vm, SMALL_FONT, 0.0, 0.0, s, "Bar01", BLACK, &mut Vec::new());
+        let pointer = self.pointer(mouse);
+        let mut over_any = false;
+        for (k, e) in CUT_ENTRIES.iter().enumerate() {
+            let yc = 55.0 * ry + step * (k as f32 + 0.5);
+            let top = yc - (th + 2.0 * sh) / 2.0;
+            let installed = self.installed_row(k);
+            let progress = match self.cut_state {
+                CutState::Choosing if k == self.cut_choice => Some(0.0),
+                CutState::Progress(p) if k == self.cut_choice => Some(p),
+                _ => None,
+            };
+            // The row's button: INSTALL, or UNINSTALL once installed (none for a level put in
+            // the Mods folder by other means).
+            let label = match installed {
+                Installed::No => Some(tr(Text::CutInstall)),
+                Installed::ByInstall => Some(tr(Text::CutUninstall)),
+                Installed::Otherwise => None,
+            };
+            let mut room_right = right;
+            self.set.install[k] = [0.0; 4];
+            if let Some(p) = progress {
+                // The level being built: a bar in place of INSTALL, the step written under it.
+                let bar = [right - 150.0 * rx, top + th * 0.25, right, top + th * 0.75];
+                bordered(quads, bar, WHITE);
+                quads.push(Vm::rectangle_free(bar[0], bar[1], bar[0] + (bar[2] - bar[0]) * p.clamp(0.0, 1.0), bar[3], BLACK));
+                let line = if self.cut_state == CutState::Choosing {
+                    tr(Text::CutChoosing).to_string()
+                } else {
+                    fill(tr(Text::CutBuilding), &[&(p * 100.0).floor().to_string()])
+                };
+                let lw = width_of(vm, SMALL_FONT, s, &line);
+                text(vm, SMALL_FONT, right - lw, top + th, s, &line, GREY, quads);
+                room_right = bar[0].min(right - lw);
+            } else if let Some(label) = label {
+                // Beside the name and map lines (the build line below runs the row's whole
+                // width), a button in the tabs' states: framed in Grey3Color with Grey3Color
+                // text, the focus look (black frame and text) while the mouse is over it or a
+                // finger is down on it, the mouse entering it playing the tick.
+                let (kw, _) = text(vm, FONT, 0.0, 0.0, s, label, BLACK, &mut Vec::new());
+                let button = [right - kw - 30.0 * rx, top, right, top + th + sh];
+                room_right = button[0];
+                over_any |= inside(button, mouse);
+                let focus = pointer.is_some_and(|at| inside(button, at));
+                button_box(quads, button, focus);
+                text(vm, FONT, button[0] + 15.0 * rx, button[1] + (button[3] - button[1] - kh) / 2.0, s, label, if focus { BLACK } else { GREY3 }, quads);
+                self.set.install[k] = button;
+            }
+            if k == self.cut_choice {
+                let a = [230.0 * rx, yc - 10.0 * ry, 250.0 * rx, yc + 10.0 * ry];
+                quads.push(Vm::rectangle_free(a[0], a[1], a[2], a[3], WHITE));
+                match vm.texture_free(ARROW_TEX, a[0], a[1], a[2], a[3], WHITE) {
+                    Some(t) => quads.push(t),
+                    None => {
+                        text(vm, FONT, a[0] + 4.0 * rx, yc - th / 2.0, s, ">", BLACK, quads);
+                    }
+                }
+            }
+            let room = room_right - 10.0 * rx - 260.0 * rx;
+            let mut y = top;
+            let name = fit(vm, FONT, s, e.name, room);
+            text(vm, FONT, 260.0 * rx, y, s, &name, BLACK, quads);
+            y += th;
+            let map = fit(vm, SMALL_FONT, s, e.item.map, room);
+            text(vm, SMALL_FONT, 260.0 * rx, y, s, &map, GREY, quads);
+            y += sh;
+            if installed != Installed::No {
+                text(vm, SMALL_FONT, 260.0 * rx, y, s, tr(Text::CutInstalled), GREY, quads);
+            } else {
+                // A little below the button's frame, which ends where this line would start.
+                let requires = fit(vm, SMALL_FONT, s, tr(e.requires), right - 260.0 * rx);
+                text(vm, SMALL_FONT, 260.0 * rx, y + 4.0 * ry, s, &requires, BLACK, quads);
+            }
+        }
+        if moved && self.press.is_none() {
+            if over_any && !self.mouse_install {
+                self.ticks += 1;
+            }
+            self.mouse_install = over_any;
+        }
+    }
+}
+
+/// The tabs on the box's left edge, in screen pixels, each with its label's lines: one under the
+/// other from the title tab's place, all as wide as the widest label (with the title tab's 20
+/// units each side, less for a word too wide), never into the rows (from 225). A label too wide is
+/// written on two lines, cut at the space nearest its middle, and the tab grows to hold them.
+fn tab_layout(vm: &mut Vm, s: f32, rx: f32, ry: f32, labels: &[&str]) -> Vec<([f32; 4], Vec<String>)> {
+    // The title tab's margins (20 units each side), down to 4 for a word that needs it.
+    let full = (TAB_RIGHT_MAX - TAB_LEFT) * rx;
+    let room = full - 8.0 * rx;
+    let (_, th) = text(vm, FONT, 0.0, 0.0, s, "MODS", BLACK, &mut Vec::new());
+    let split = |vm: &mut Vm, label: &str| -> Vec<String> {
+        if width_of(vm, FONT, s, label) <= room || !label.contains(' ') {
+            return vec![fit(vm, FONT, s, label, room)];
+        }
+        let middle = label.len() / 2;
+        let cut = label.match_indices(' ').map(|(i, _)| i).min_by_key(|&i| i.abs_diff(middle)).unwrap_or(0);
+        [&label[..cut], &label[cut + 1..]].iter().map(|l| fit(vm, FONT, s, l.trim(), room)).collect()
+    };
+    let lines: Vec<Vec<String>> = labels.iter().map(|&l| split(vm, l)).collect();
+    let widest = lines.iter().flatten().map(|l| width_of(vm, FONT, s, l)).fold(0.0f32, f32::max);
+    let pad = (20.0 * rx).min((full - widest) / 2.0);
+    let (left, right) = (TAB_LEFT * rx, (TAB_LEFT * rx + widest + 2.0 * pad).min(TAB_RIGHT_MAX * rx));
+    let mut top = TAB_TOP * ry;
+    lines
+        .into_iter()
+        .map(|l| {
+            let h = (TAB_H * ry).max(th * 0.95 * l.len() as f32 + 10.0 * ry);
+            let r = [left, top, right, top + h];
+            top += h + TAB_GAP * ry;
+            (r, l)
+        })
+        .collect()
 }
 
 /// UCanvas::DrawMsgboxBackground (the canvas.rs native) with `only_center` false:
@@ -857,6 +1782,21 @@ fn split_word(vm: &mut Vm, scale: f32, word: &str, width: f32) -> (String, Strin
     (chars[..n].iter().collect(), chars[n..].iter().collect())
 }
 
+/// A framed button of the page (the tabs, INSTALL), white and opaque: with the focus, the game's
+/// focused XIIIButton (black border); without it, a Grey3Color frame.
+fn button_box(quads: &mut Vec<HudDraw>, r: [f32; 4], focus: bool) {
+    if focus {
+        bordered(quads, r, WHITE);
+        return;
+    }
+    let (x1, y1, x2, y2) = (r[0] - 2.0, r[1] - 2.0, r[2] + 2.0, r[3] + 2.0);
+    quads.push(Vm::rectangle_free(r[0], r[1], r[2], r[3], WHITE));
+    quads.push(Vm::rectangle_free(x1, y1, x2, r[1], GREY3));
+    quads.push(Vm::rectangle_free(x1, r[3], x2, y2, GREY3));
+    quads.push(Vm::rectangle_free(x1, r[1], r[0], r[3], GREY3));
+    quads.push(Vm::rectangle_free(r[2], r[1], x2, r[3], GREY3));
+}
+
 /// A rectangle of colour `c` with the menus' black border (bUseBorder).
 fn bordered(quads: &mut Vec<HudDraw>, r: [f32; 4], c: [u8; 4]) {
     quads.push(Vm::rectangle_free(r[0] - 2.0, r[1] - 2.0, r[2] + 2.0, r[3] + 2.0, BLACK));
@@ -927,6 +1867,54 @@ mod tests {
         l.toggle(2).unwrap();
         assert_eq!(openxiii_mods::read_disabled(&dir), ["gone"]);
         assert!(ModList::read(Some(dir.clone())).mods.iter().all(|m| m.enabled));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A classic XIII mod is listed under its folder name with its files; the changes made
+    /// straight in the XIII folder come last: a row of added files turns off like a mod (its
+    /// line in the list of mods turned off), a row with an overwritten file stays on and asks
+    /// for no restart. Negative control: a folder of other files is not listed.
+    #[test]
+    fn classic_and_game_folder_rows() {
+        use openxiii_mods::installed::{Entry, ENTRY_PREFIX, OTHER};
+        let dir = temp("classic");
+        write_mod(&dir, "alpha", "Alpha", "");
+        std::fs::create_dir_all(dir.join("MyMap").join("Maps")).unwrap();
+        std::fs::write(dir.join("MyMap").join("Maps").join("MyMap.unr"), b"map").unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("notes").join("readme.txt"), b"text").unwrap();
+        let at_start = AtStart { mods: vec!["alpha".into(), "MyMap".into(), format!("{ENTRY_PREFIX}DM_Mine")], coop: true };
+        let mut l = ModList::read_with(Some(dir.clone()), Some(at_start));
+        assert_eq!(l.mods.iter().map(|m| m.folder_name.as_str()).collect::<Vec<_>>(), [COOP_ENTRY, "alpha", "MyMap"]);
+        assert_eq!(l.details(2, "int")[1].0, "Mod made for the original game: Maps/MyMap.unr. On: these files are read instead of the game's files of the same name, or in addition to them. The XIII folder is not changed.");
+        l.copies = vec![("MyMap".into(), vec!["sounds/pc/mymap.hsc".into()])];
+        assert_eq!(l.details(2, "frt")[2].0, "Aussi installé dans le dossier de XIII (sounds/pc/mymap.hsc) : cette case active et désactive les deux copies ensemble.");
+        let entry = |name: &str, added: &[&str], overwritten: &[&str]| Entry {
+            id: format!("{ENTRY_PREFIX}{name}"),
+            name: name.into(),
+            added: added.iter().map(|s| s.to_string()).collect(),
+            overwritten: overwritten.iter().map(|s| s.to_string()).collect(),
+        };
+        l.set_in_game(vec![entry("DM_Mine", &["mapsuser/dm_mine.unr"], &[]), entry(OTHER, &["texturespc/hd.utx"], &["maps/plage01.unr"])]);
+        assert_eq!(l.mods.len(), 5);
+        assert_eq!(l.shown_name(4, "frt"), "Autres changements");
+        assert!(l.always_on(4) && !l.always_on(3));
+        assert!(!l.needs_restart(3) && !l.needs_restart(4));
+        assert!(l.details(4, "int")[1].0.starts_with("Installed straight in the XIII folder, always on: it replaced files of the game (maps/plage01.unr, texturespc/hd.utx)."));
+        // Always on: the box does not move.
+        l.toggle(4).unwrap();
+        assert!(l.mods[4].enabled);
+        assert!(openxiii_mods::read_disabled(&dir).is_empty());
+        // Added files only: turned off like a mod.
+        l.toggle(3).unwrap();
+        assert_eq!(openxiii_mods::read_disabled(&dir), [format!("{ENTRY_PREFIX}DM_Mine")]);
+        assert!(l.needs_restart(3));
+        l.toggle(2).unwrap();
+        assert_eq!(openxiii_mods::read_disabled(&dir), ["MyMap".to_string(), format!("{ENTRY_PREFIX}DM_Mine")]);
+        // A second check keeps the rows in place.
+        l.set_in_game(vec![entry(OTHER, &["texturespc/hd.utx"], &["maps/plage01.unr"]), entry("DM_Mine", &["mapsuser/dm_mine.unr"], &[])]);
+        assert_eq!(l.mods[3].name, "DM_Mine");
+        assert!(!l.mods[3].enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1117,7 +2105,7 @@ mod tests {
     }
 
     fn page(n: usize) -> ModsPage {
-        let mods = (0..n).map(|i| openxiii_mods::Listing { folder_name: format!("m{i}"), name: format!("M{i}"), version: "1".into(), enabled: true }).collect();
+        let mods = (0..n).map(|i| openxiii_mods::Listing { folder_name: format!("m{i}"), name: format!("M{i}"), version: "1".into(), enabled: true, kind: Default::default() }).collect();
         ModsPage { open: true, list: ModList { mods, ..Default::default() }, ..Default::default() }
     }
 
@@ -1215,7 +2203,7 @@ mod tests {
     #[test]
     fn taps_and_drags() {
         let mut p = page(12);
-        p.set = Set { back: [400.0, 420.0, 500.0, 460.0], msgbox: [120.0, 50.0, 540.0, 440.0], rows: [225.0, 55.0, 540.0, 40.0], row_h: 40.0 };
+        p.set = Set { back: [400.0, 420.0, 500.0, 460.0], msgbox: [120.0, 50.0, 540.0, 440.0], rows: [225.0, 55.0, 540.0, 40.0], row_h: 40.0, ..Default::default() };
         assert!(p.touch(1, Finger::Pose, (320.0, 120.0)));
         assert!(p.touch(1, Finger::Raised, (320.0, 120.0)));
         assert_eq!(p.choice, 1);
@@ -1229,11 +2217,212 @@ mod tests {
         p.touch(3, Finger::Raised, (450.0, 440.0));
         assert!(!p.open);
         let mut p = page(2);
-        p.set = Set { back: [400.0, 420.0, 500.0, 460.0], msgbox: [120.0, 50.0, 540.0, 440.0], rows: [225.0, 55.0, 540.0, 40.0], row_h: 40.0 };
+        p.set = Set { back: [400.0, 420.0, 500.0, 460.0], msgbox: [120.0, 50.0, 540.0, 440.0], rows: [225.0, 55.0, 540.0, 40.0], row_h: 40.0, ..Default::default() };
         p.touch(1, Finger::Pose, (20.0, 20.0));
         p.touch(1, Finger::Raised, (20.0, 20.0));
         assert!(p.open, "outside the box: the page stays open");
         assert!(p.list.mods.iter().all(|m| m.enabled));
+    }
+
+    /// Tabs: Left / Right (keys and gamepad, d-pad or LB / RB) and a tap on a tab change the
+    /// tab, each change one tick; on Cut content the keys move and toggle nothing, and the Mods
+    /// tab keeps its focus and scroll. Negative control: Right on Cut content (already shown)
+    /// changes nothing and ticks nothing.
+    #[test]
+    fn tabs_change_with_keys_pad_and_taps() {
+        let mut p = page(12);
+        let dir = temp("cut-tabs");
+        p.test_cut = Some((dir.join("Mods"), dir.join("missing.iso")));
+        for _ in 0..9 {
+            p.key(Key::Down);
+        }
+        let (choice, high) = (p.choice, p.high);
+        p.take_ticks();
+        p.key(Key::Right);
+        assert_eq!((p.tab, p.take_ticks()), (Tab::Cut, 1));
+        p.key(Key::Right);
+        assert_eq!((p.tab, p.take_ticks()), (Tab::Cut, 0), "negative control: already shown");
+        p.key(Key::Down);
+        p.key(Key::Toggle);
+        p.wheel(-3.0);
+        assert_eq!(p.take_ticks(), 1, "Enter presses INSTALL: the menu sound, the install started");
+        assert_eq!((p.choice, p.high), (choice, high), "Cut content moves nothing of the Mods tab");
+        assert!(p.list.mods.iter().all(|m| m.enabled), "Cut content toggles no mod");
+        assert_eq!(p.bottom_paragraphs("int", false)[0].0, "Bar fight (Bar01)");
+        assert_eq!(p.bottom_paragraphs("frt", true).last().map(|d| d.1), Some(GREY));
+        // The install's failure (no disc there) closed, as the tab keys wait for it.
+        wait_install(&mut p);
+        assert!(matches!(p.cut_state, CutState::Error(_)), "{:?}", p.cut_state);
+        p.key(Key::Back);
+        p.take_ticks();
+        p.key(Key::Left);
+        assert_eq!((p.tab, p.choice, p.high, p.take_ticks()), (Tab::Mods, choice, high, 1));
+        // Gamepad: d-pad right, then LB.
+        p.pad(ButtonsMenu { right: true, ..Default::default() });
+        p.pad(ButtonsMenu::default());
+        assert_eq!(p.tab, Tab::Cut);
+        p.pad(ButtonsMenu { previous: true, ..Default::default() });
+        assert_eq!(p.tab, Tab::Mods);
+        p.pad(ButtonsMenu { next_one: true, ..Default::default() });
+        assert_eq!(p.tab, Tab::Cut);
+        // Taps on the tabs; a tap on the Cut content row toggles nothing.
+        p.set = Set { tabs: [[80.0, 110.0, 200.0, 150.0], [80.0, 160.0, 200.0, 200.0]], back: [400.0, 420.0, 500.0, 460.0], msgbox: [120.0, 50.0, 540.0, 440.0], rows: [225.0, 55.0, 540.0, 40.0], row_h: 40.0, ..Default::default() };
+        p.touch(1, Finger::Pose, (320.0, 70.0));
+        p.touch(1, Finger::Raised, (320.0, 70.0));
+        assert!(p.list.mods.iter().all(|m| m.enabled) && p.tab == Tab::Cut);
+        p.touch(2, Finger::Pose, (100.0, 130.0));
+        p.touch(2, Finger::Raised, (100.0, 130.0));
+        assert_eq!(p.tab, Tab::Mods);
+        p.touch(3, Finger::Pose, (100.0, 180.0));
+        p.touch(3, Finger::Raised, (100.0, 180.0));
+        assert_eq!(p.tab, Tab::Cut);
+        assert!(p.open);
+    }
+
+    /// The page always opens on the Mods tab, first row, whatever was shown when it closed.
+    /// Negative control: the tab and row before the reopening are the Cut content tab and row 2.
+    #[test]
+    fn opens_on_the_mods_tab() {
+        let mut p = page(3);
+        p.key(Key::Down);
+        p.key(Key::Down);
+        p.key(Key::Right);
+        p.key(Key::Back);
+        assert_eq!((p.open, p.tab, p.choice), (false, Tab::Cut, 2));
+        p.reopen(ModList::default(), None);
+        assert_eq!((p.open, p.tab, p.choice, p.high), (true, Tab::Mods, 0, 0));
+        assert_eq!(ModsPage::default().tab, Tab::Mods);
+    }
+
+    /// Waits for the running install's end (its message box), at most 30 s.
+    fn wait_install(p: &mut ModsPage) {
+        let start = std::time::Instant::now();
+        while p.cut_job.is_some() && start.elapsed().as_secs() < 30 {
+            p.poll_install();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The tab pointed at: under the mouse, or under a finger held down (not where the mouse
+    /// was left); a lifted finger points at nothing. INSTALL tapped, or Enter on Cut content,
+    /// starts the install (one tick; the disc asked for, here a file that is no disc: the
+    /// failure's message box), toggles nothing and changes no tab; a tap beside it plays
+    /// nothing (negative control).
+    #[test]
+    fn pointed_tab_and_install() {
+        let tabs = [[80.0, 110.0, 200.0, 150.0], [80.0, 160.0, 200.0, 200.0]];
+        let mut p = page(2);
+        let dir = temp("cut-pointed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"not a disc").unwrap();
+        p.test_cut = Some((dir.join("Mods"), dir.join("notes.txt")));
+        assert_eq!(p.pointed_tab(&tabs, (100.0, 180.0)), Some(Tab::Cut));
+        assert_eq!(p.pointed_tab(&tabs, (100.0, 130.0)), Some(Tab::Mods));
+        assert_eq!(p.pointed_tab(&tabs, (300.0, 130.0)), None);
+        p.touch(1, Finger::Pose, (100.0, 180.0));
+        assert_eq!(p.pointed_tab(&tabs, (300.0, 130.0)), Some(Tab::Cut), "the finger, not the mouse");
+        p.touch(1, Finger::Cancels, (100.0, 180.0));
+        assert_eq!(p.pointed_tab(&tabs, (300.0, 130.0)), None);
+        p.key(Key::Right);
+        p.take_ticks();
+        p.set = Set { tabs, install: [[440.0, 70.0, 530.0, 100.0]], back: [400.0, 420.0, 500.0, 460.0], msgbox: [120.0, 50.0, 540.0, 440.0], rows: [225.0, 55.0, 540.0, 40.0], row_h: 40.0 };
+        p.touch(3, Finger::Pose, (400.0, 85.0));
+        p.touch(3, Finger::Raised, (400.0, 85.0));
+        assert_eq!((p.take_ticks(), p.cut_state.clone()), (0, CutState::Idle), "negative control: beside INSTALL");
+        p.touch(2, Finger::Pose, (480.0, 85.0));
+        p.touch(2, Finger::Raised, (480.0, 85.0));
+        assert_eq!((p.open, p.tab, p.take_ticks()), (true, Tab::Cut, 1));
+        assert!(p.cut_job.is_some(), "the install started");
+        wait_install(&mut p);
+        assert_eq!(p.cut_state, CutState::Error(CutError::NotADisc));
+        assert!(p.message().is_some_and(|(_, text, b)| text == "This folder is not the XIII PS2 prototype build (22 May 2003)." && b == Buttons::Ok));
+        p.key(Key::Toggle);
+        assert_eq!((p.cut_state.clone(), p.take_ticks(), p.take_restart()), (CutState::Idle, 1, false), "OK after a failure: no restart");
+        p.key(Key::Toggle);
+        assert_eq!((p.tab, p.take_ticks()), (Tab::Cut, 1));
+        wait_install(&mut p);
+        assert!(p.list.mods.iter().all(|m| m.enabled));
+        assert!(!dir.join("Mods").join("Barfight").exists(), "nothing written");
+        p.key(Key::Back);
+        let bottom = p.bottom_paragraphs("frt", false);
+        assert!(bottom.iter().any(|(t, _)| t.contains("sur INSTALLER et") && t.contains("build prototype PS2")), "{bottom:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The install flow's message boxes: the wrong-disc text names the disc; Done and
+    /// Uninstalled close on OK (a tap on it, or Enter) and ask for the restart; a failure closes
+    /// without. Installed by the page: UNINSTALL asks Yes / No with No focused, No keeps the
+    /// level, Yes removes the install's files only. A level put there by other means has no
+    /// button.
+    #[test]
+    fn install_and_uninstall_flow() {
+        use openxiii_mods::cut_content::{write_install, BAR01};
+        let dir = temp("cut-flow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mods = dir.join("Mods");
+        let mut p = page(1);
+        p.test_cut = Some((mods.clone(), dir.join("none.iso")));
+        p.key(Key::Right);
+        p.cut_state = CutState::Error(CutError::WrongDisc);
+        assert!(p.message().is_some_and(|(_, text, _)| text == "This folder is not the XIII PS2 prototype build (22 May 2003)."));
+        p.cut_state = CutState::Done;
+        assert!(p.message().is_some_and(|(_, text, _)| text.starts_with("Bar fight (Bar01) has been added at the bottom of the level selection.")));
+        // In the game's language: every box translated, the level's name kept.
+        p.lang = "frt".into();
+        assert_eq!(p.message().map(|(title, _, _)| title), Some("Installation terminée".to_string()));
+        assert!(p.message().is_some_and(|(_, text, _)| text.starts_with("Bar fight (Bar01) a été ajouté en bas de la sélection des niveaux.")));
+        for lang in openxiii_vm::added_text::LANGUAGES {
+            p.lang = lang.into();
+            for state in [CutError::WrongDisc, CutError::FolderTaken, CutError::NoModsFolder, CutError::NoPicker, CutError::Io("x".into())].map(CutState::Error).into_iter().chain([CutState::Done, CutState::ConfirmUninstall, CutState::Uninstalled]) {
+                p.cut_state = state;
+                let (title, text, _) = p.message().unwrap();
+                assert!(!title.is_empty() && !text.contains('{') && (lang == "int" || !text.contains("level")), "{lang}: {title} / {text}");
+            }
+        }
+        p.lang = String::new();
+        p.cut_state = CutState::Done;
+        p.ok =[280.0, 280.0, 360.0, 310.0];
+        p.take_ticks();
+        p.key(Key::Left);
+        p.touch(1, Finger::Pose, (100.0, 100.0));
+        p.touch(1, Finger::Raised, (100.0, 100.0));
+        assert_eq!((p.tab, p.cut_state.clone(), p.take_ticks()), (Tab::Cut, CutState::Done, 0), "the box takes only its buttons");
+        p.touch(2, Finger::Pose, (300.0, 290.0));
+        p.touch(2, Finger::Raised, (300.0, 290.0));
+        assert_eq!((p.cut_state.clone(), p.take_ticks(), p.take_restart()), (CutState::Idle, 1, RESTARTS));
+        assert!(!p.take_restart(), "asked once");
+        // Installed by the page (its list of files): UNINSTALL, its help, then Yes / No.
+        let installed = write_install(&BAR01, &mods, &[("maps/Bar01.unr".into(), b"map".to_vec())]).unwrap();
+        std::fs::write(installed.join("mine.txt"), b"mine").unwrap();
+        let list = std::mem::take(&mut p.list);
+        p.reopen(list, None);
+        p.key(Key::Right);
+        assert_eq!(p.installed_row(0), Installed::ByInstall);
+        assert!(p.bottom_paragraphs("frt", false).iter().any(|(t, _)| t.contains("DÉSINSTALLER")));
+        p.take_ticks();
+        p.key(Key::Toggle);
+        assert_eq!((p.cut_state.clone(), p.no_focus), (CutState::ConfirmUninstall, true));
+        p.key(Key::Toggle);
+        assert_eq!((p.cut_state.clone(), p.installed_row(0)), (CutState::Idle, Installed::ByInstall), "No keeps it");
+        p.key(Key::Toggle);
+        p.key(Key::Back);
+        assert_eq!(p.cut_state, CutState::Idle, "Esc answers No");
+        p.key(Key::Toggle);
+        p.key(Key::Left);
+        assert!(!p.no_focus);
+        p.key(Key::Toggle);
+        assert_eq!(p.cut_state, CutState::Uninstalled);
+        assert!(!installed.join("maps").exists() && !installed.join("mod.toml").exists());
+        assert!(installed.join("mine.txt").is_file(), "a file the install did not write stays");
+        assert_eq!(p.installed_row(0), Installed::Otherwise);
+        p.key(Key::Toggle);
+        assert_eq!((p.cut_state.clone(), p.take_restart()), (CutState::Idle, RESTARTS));
+        // Put there by other means: no button, Enter does nothing.
+        p.take_ticks();
+        p.key(Key::Toggle);
+        assert_eq!((p.cut_state.clone(), p.take_ticks()), (CutState::Idle, 0));
+        assert!(!p.bottom_paragraphs("frt", false).iter().any(|(t, _)| t.contains("INSTALLER")), "no button: no help");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the layout test checks: every character of the paragraphs drawn (no line dropped,
@@ -1297,6 +2486,9 @@ mod tests {
                     p.error = Some("Access is denied. (os error 5)".into());
                     sets.push(p.bottom_paragraphs(lang, gamepad));
                     p.error = None;
+                    p.tab = Tab::Cut;
+                    sets.push(p.bottom_paragraphs(lang, gamepad));
+                    p.tab = Tab::Mods;
                     for paragraphs in &sets {
                         let lines = bottom_layout(&mut vm, s, &area, paragraphs);
                         if let Err(e) = check_bottom(paragraphs, &lines, &area) {
@@ -1324,6 +2516,24 @@ mod tests {
                     assert!(470.0 * rx < names[1] && 470.0 * rx + lw > names[0], "negative control: the old place is in the names' column");
                     assert!(!(x < names[1] && x + lw > names[0]), "{lang} {w}x{h}: {label:?} in the names' column");
                 }
+            }
+        }
+        // The tabs: their labels whole (never cut with "..."), inside the tab, left of the rows
+        // and above "more below", in every language and size, the 4:3 page of the wide screens
+        // (1440 × 1080) included.
+        for lang in openxiii_vm::added_text::LANGUAGES {
+            for (w, h) in [(640u32, 480u32), (854, 480), (800, 600), (1024, 576), (1024, 768), (1280, 720), (1440, 1080)] {
+                let (rx, ry, s) = (w as f32 / 640.0, h as f32 / 480.0, (h / 480).max(1) as f32);
+                let labels = Tab::ALL.map(|t| added_text::text(lang, t.label()));
+                let tabs = tab_layout(&mut vm, s, rx, ry, &labels);
+                for ((r, lines), label) in tabs.iter().zip(labels) {
+                    assert_eq!(lines.join(" "), label, "{lang} {w}x{h}: tab label cut");
+                    assert!(r[2] <= TAB_RIGHT_MAX * rx + 0.5 && r[3] < more_label_at(false, rx, ry).1, "{lang} {w}x{h}: tab {r:?} reaches the rows");
+                    for l in lines {
+                        assert!(width_of(&mut vm, FONT, s, l) <= r[2] - r[0], "{lang} {w}x{h}: {l:?} wider than its tab {r:?}");
+                    }
+                }
+                assert!(tabs[0].0[3] < tabs[1].0[1], "{lang} {w}x{h}: tabs overlap");
             }
         }
         eprintln!("{cases} texts laid out; smallest size used: {smallest:.1} of the menus' own");

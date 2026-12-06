@@ -17,7 +17,7 @@ pub(crate) fn bone_rotation(_vm: &mut Vm, _pawn: ObjId, _bone: &str, _head: bool
     rotation
 }
 
-pub(crate) fn finish_pose(_pose: &PoseState, _info: &MeshInfo, _bases: &mut [Coords]) {}
+pub(crate) fn finish_pose(_pose: &PoseState, _info: &MeshInfo, _channels: &[crate::anim::Channel], _bases: &mut [Coords]) {}
 
 pub(crate) fn menu_sound(_vm: &mut Vm, _path: &str) -> Option<Option<SoundRef>> {
     None

@@ -179,6 +179,12 @@ impl Vm {
         self.runaway = 0;
         let data = std::fs::read(path)?;
         let package = Package::parse(&data).map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Mods build only: a mod's PlayStation 2 packages named like the game's are read only
+        // for a PS2 map (licensee 52), before its imports are resolved.
+        #[cfg(feature = "mods")]
+        if let Some(l) = self.library.as_mut() {
+            l.set_ps2_map(package.header.licensee == 52);
+        }
         // Package name: that of the file on disk, not the URL's case ("banque01.unr"
         // from Plage01's travel gives the Banque01 package, as in the original XIII.log).
         let typed = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -418,6 +424,10 @@ impl Vm {
         // gc_log.rs): the packages that only the old map used.
         let unloaded = self.gc_pending_unload.take().unwrap_or_default();
         self.gc_log(&unloaded);
+        // Mods build only: on a PlayStation 2 map, the collision of every placed mesh is made
+        // now, during the loading, instead of the first time something touches it.
+        #[cfg(feature = "mods")]
+        self.ps2_prewarm_collisions(&map_name, &actors);
         Ok(actors)
     }
 
@@ -728,7 +738,7 @@ impl Vm {
     fn iterator_items_of(&mut self, call: &Expr, frame: &mut Frame, this: ObjId) -> Result<(Vec<Value>, Place, Vec<Place>, Option<crate::actor_iter::LazyIter>)> {
         let (name, params) = match &call.kind {
             Kind::NativeFunction(index, params) => {
-                let f = *self.native_index.get(index).ok_or_else(|| VmError::UnknownFunction(format!("native({index})")))?;
+                let f = self.native_for(frame.package, *index).ok_or_else(|| VmError::UnknownFunction(format!("native({index})")))?;
                 (self.functions[f].name.clone(), params)
             }
             Kind::FinalFunction(r, params) => (self.ref_name(frame.package, *r), params),

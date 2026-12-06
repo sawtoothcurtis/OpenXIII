@@ -119,7 +119,7 @@ fn parse_args() -> Result<Options, String> {
         match launcher::game_gives(Path::new(&args[0])) {
             Some(d) => Some(d),
             None => {
-                launcher::message(launcher::MARK, "This does not look like the original XIII game folder (System/Engine.u, System/XIII.ini or Maps/MapMenu.unr is missing).");
+                launcher::message(launcher::MARK, "This does not look like the original XIII game folder (System/Engine.u, System/XIII.ini or Default.ini, or Maps/MapMenu.unr is missing).");
                 std::process::exit(1)
             }
         }
@@ -133,7 +133,7 @@ fn parse_args() -> Result<Options, String> {
     if args.iter().all(|a| a == "--gamepad-settings") || game_linux.is_some() {
         // Released game only: says when a newer official version exists, before the game starts.
         #[cfg(not(target_os = "android"))]
-        openxiii_update::at_launch(&launcher::folder_data(), launcher::MARK);
+        openxiii_update::at_launch(&launcher::folder_data(), launcher::MARK, UPDATE_PACKAGE);
         let Some(game) = game_linux.or_else(launcher::folder_game) else { std::process::exit(0) };
         // Linux: the desktop entry that gives the window its icon in the taskbar.
         #[cfg(target_os = "linux")]
@@ -306,7 +306,11 @@ fn headless_travel(
         Some(reuse),
         Default::default(),
     ) {
-        Ok(g) => Some((world, library, g)),
+        Ok(g) => {
+            // Prolonged first-person arms made behind the loading screen.
+            g.prepare_first_person_models(&mut library);
+            Some((world, library, g))
+        }
         Err(e) => {
             eprintln!("travel to {map}: {e}");
             None
@@ -861,6 +865,12 @@ fn character_screen_on(g: &game::Game) -> bool {
     character_selection_active(g)
 }
 
+/// The view of `controller` is under water: its volume (the one that gives the view's fog) is a
+/// water volume.
+fn view_in_water(g: &game::Game, controller: Option<openxiii_vm::value::ObjId>) -> bool {
+    g.vm.view_volume(controller).is_some_and(|v| g.vm.propr(v, "bWaterVolume").as_bool())
+}
+
 fn draw_viewport_view(
     r: &mut Renderer,
     g: &mut game::Game,
@@ -954,6 +964,8 @@ fn draw_viewport_frame(
         r.view_size = Some([f.rect[2].max(1) as f32, f.rect[3].max(1) as f32]);
         r.set_weather(weather.as_ref(), &c2w);
         r.view_size = None;
+        // Prolonged arms: poses made for this view's own 4:3 picture.
+        openxiii_assets::arm_extension::set_screen_view(usize::from(slot));
         let verts = g.character_frame(c);
         g.character_cartoon_in(c, &verts, r.cartoon_mut());
         let light_views = g.scene_light_leaves(c);
@@ -965,7 +977,7 @@ fn draw_viewport_frame(
         if let Some(w) = g.replaced_world(library, false) {
             r.set_replaced(w.as_ref());
         }
-        r.update_sine(library, Some(&g.sine_drawn()));
+        r.update_sine(library, Some(&g.sine_drawn()), view_in_water(g, f.player));
         r.set_bsp_visible(g.bsp_visible());
         let mut jobs = lockstep_play::LOCKSTEP_SHADOW_JOBS.with(|l| std::mem::take(&mut *l.borrow_mut()));
         let preview = lockstep_play::LOCKSTEP_STEP_SCENE.with(|l| l.borrow_mut().take()).map(|step| g.vm.swap_view_output(step));
@@ -995,6 +1007,7 @@ fn draw_viewport_frame(
     // The scene in its own rectangle when it has one (the character screen's live-view panel).
     let rect = f.rect.map(|k| k as f32);
     r.draw_view_in(target, &camera, rect, f.scene.map(|s| s.map(|k| k as f32)), library);
+    openxiii_assets::arm_extension::set_screen_view(0);
     r.lens = [0.0; 2];
     r.in_panel = false;
     Some(camera)
@@ -1017,7 +1030,7 @@ fn render_targets(r: &mut Renderer, g: &mut game::Game, characters: Option<&game
     }
     let t2 = std::time::Instant::now();
     for (key, views) in targets {
-        r.render_target(key, views, library);
+        r.render_target(key, views, library, &mut |camera| g.particle_sprites_other_view(camera));
     }
     let t3 = std::time::Instant::now();
     if let Some((c, _)) = targets_list {
@@ -1348,6 +1361,10 @@ impl ApplicationHandler for App {
             // return. Without this, the locked cursor and exclusive video mode blocked Windows.
             WindowEvent::Focused(focused) if self.game.is_some() => {
                 self.focused = focused;
+                #[cfg(target_os = "android")]
+                if !focused {
+                    self.background_sound_pause();
+                }
                 if focused {
                     // Window minimized: winit no longer redraws, whereas MainLoop was still running (OldTime tracked
                     // on each iteration, without Tick); the first frame on return only counts its own time.
@@ -1506,13 +1523,6 @@ impl ApplicationHandler for App {
                             }
                             return;
                         }
-                    }
-                    // "Cheats" build: F5, F6, F7 and F11 (cheats.rs); nothing in the normal build.
-                    if let Some(t) = cheats::of_key(code) {
-                        if pressed && !event.repeat && self.game.is_some() {
-                            self.toggle_cheat(t);
-                        }
-                        return;
                     }
                     if let Some(g) = &mut self.game {
                         // Play mode: keys go to the window as on Windows. The keyboard
@@ -1690,6 +1700,13 @@ impl ApplicationHandler for App {
                             }
                             if f.resume_sound {
                                 hx.resume_sound(0xFFF, false);
+                            }
+                        }
+                        // Back from the background (background_sound_pause): the video's sound
+                        // goes on with the game's frames.
+                        if f.tick {
+                            if let Some(v) = &mut self.video_sound {
+                                v.set_background(false);
                             }
                         }
                         f.tick
@@ -1881,6 +1898,7 @@ impl ApplicationHandler for App {
         if let Some(r) = &mut self.renderer {
             r.drop_surface();
         }
+        self.background_sound_pause();
         // A network co-op session: the game loop stops while in the background; the other
         // machine is told, so that it waits for this one instead of ending the session after
         // its usual timeout (the player came back to the menus).
@@ -1944,6 +1962,31 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+
+    /// The application leaves the foreground (Android: focus lost, or the surface taken away when
+    /// another app comes in front): what MainLoop does on its next frame without the foreground,
+    /// done at once, since Android runs no more frames once the activity is paused. In single
+    /// player the sound is paused (Audio->PauseSound(0xFFF, 0))
+    /// and resumed by the first frame back in the foreground (ClientLoop::frame); the world does
+    /// not advance meanwhile, as no frame runs. A network game keeps its sound, as in MainLoop.
+    fn background_sound_pause(&mut self) {
+        let in_session = self.lockstep.is_some();
+        let Some(g) = self.game.as_mut() else { return };
+        let network = g.vm.ipdrv.net_driver.is_some() || in_session;
+        let always_active = false;
+        if always_active || !openxiii_vm::main_loop::allow_being_not_ticked(false, network) || !self.run_loop.had_focus {
+            return;
+        }
+        self.run_loop.had_focus = false;
+        if let Some(hx) = g.vm.audio.as_mut() {
+            hx.pause_sound(0xFFF, false);
+        }
+        // The video's sound too: Bink decodes it with the video's frames, which the game no
+        // longer asks for.
+        if let Some(v) = &mut self.video_sound {
+            v.set_background(true);
+        }
+    }
 
     /// The travel, with the loading picture shown again at a steady rate while it loads
     /// (improved build, Renderer::hold_start): a variable refresh rate screen never waits on
@@ -2256,9 +2299,11 @@ impl App {
             if self.gamepad_page.open {
                 let gamepad = self.pads.as_ref().is_some_and(|p| p.count() > 0);
                 let config = self.gamepad_config;
-                // Laid out on the menus' screen and placed like them (gui.rs, MenuScreen).
-                let screen = g.vm.menu_screen(size.width.max(1), size.height.max(1));
-                self.gamepad_page.draw_on_screen(&mut g.vm, &config, screen, gamepad, &mut quads);
+                // Laid out on the menus' screen and placed like them (gui.rs, MenuScreen); no larger
+                // than the menus when they keep their own size.
+                let menus = g.vm.menu_screen(size.width.max(1), size.height.max(1));
+                let page = g.vm.added_page_screen(size.width.max(1), size.height.max(1));
+                self.gamepad_page.draw_on_screen(&mut g.vm, &config, page, menus.size.0, gamepad, &mut quads);
             }
             cheats::draw_message(&self.cheats, g, &mut quads);
             quads.extend(std::mem::take(&mut self.lockstep_sign_now));
@@ -2355,7 +2400,7 @@ impl App {
             r.frame.count = r.frame.count.wrapping_add(1);
             r.frame.delta = dt;
             let drawn = self.game.as_ref().map(|g| g.sine_drawn());
-            r.update_sine(library, drawn.as_deref());
+            r.update_sine(library, drawn.as_deref(), self.game.as_ref().is_some_and(|g| view_in_water(g, g.controller)));
             r.set_bsp_visible(self.game.as_ref().and_then(|g| g.bsp_visible()));
             mark_step(&mut self.perf_steps, 7);
             if let Err(e) = r.render_to_surface(&self.camera, library) {
@@ -2704,7 +2749,11 @@ impl App {
             reuse,
             Default::default(),
         ) {
-            Ok(g) => g,
+            Ok(g) => {
+                // Prolonged first-person arms made behind the loading screen.
+                g.prepare_first_person_models(&mut library);
+                g
+            }
             Err(e) => {
                 eprintln!("travel to {map}: {e}");
                 return;
@@ -3031,6 +3080,8 @@ extern "system" {
     fn GetStdHandle(which: u32) -> std::os::windows::io::RawHandle;
     fn SetStdHandle(which: u32, handle: std::os::windows::io::RawHandle) -> i32;
     fn CreatePipe(read: *mut std::os::windows::io::RawHandle, write: *mut std::os::windows::io::RawHandle, attributes: *const std::ffi::c_void, size: u32) -> i32;
+    fn GetFileType(handle: std::os::windows::io::RawHandle) -> u32;
+    fn GetConsoleMode(handle: std::os::windows::io::RawHandle, mode: *mut u32) -> i32;
 }
 
 /// Log of this run, in the data folder (launcher::folder_data), when the game has no console
@@ -3162,7 +3213,16 @@ fn local_stamp(t: std::time::SystemTime) -> String {
 fn log_to_file_without_console() {
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
-    let missing = |h: std::os::windows::io::RawHandle| h.is_null() || h as isize == -1;
+    // The NUL device counts as no output: the game started again by its Extras page gets it
+    // (mods_page::restart_if_asked), so that it writes its own log instead of the pipe of the
+    // run that quit.
+    const FILE_TYPE_CHAR: u32 = 2;
+    let nul_device = |h: std::os::windows::io::RawHandle| {
+        let mut mode = 0;
+        // SAFETY: plain queries on a standard handle of this process.
+        unsafe { GetFileType(h) == FILE_TYPE_CHAR && GetConsoleMode(h, &mut mode) == 0 }
+    };
+    let missing = |h: std::os::windows::io::RawHandle| h.is_null() || h as isize == -1 || nul_device(h);
     if !missing(unsafe { GetStdHandle(STD_ERROR_HANDLE) }) {
         return;
     }
@@ -3362,7 +3422,7 @@ fn mod_key_name(code: KeyCode) -> Option<String> {
 }
 
 /// Mods build: true if no one else uses key `name`: not a key the game window keeps for itself
-/// (cheats::tool_keys of this build) nor a key the player's bindings (User.ini) give to the game. Otherwise the
+/// (cheats::this_build_tool_keys) nor a key the player's bindings (User.ini) give to the game. Otherwise the
 /// mod action is not run, and a warning says so once.
 #[cfg(feature = "mods")]
 fn mod_key_free(name: &str, g: &mut game::Game) -> bool {
@@ -3413,11 +3473,12 @@ fn log_hooking_files() {
     }
 }
 
-/// The original game folder in the log: its language (XIII.ini), the size of its XIII.exe (tells
-/// the release apart) and the folders searched for packages, in order (a mod may change them).
+/// The original game folder in the log: its language (XIII.ini, or Default.ini before the game's
+/// first start), the size of its XIII.exe (tells the release apart) and the folders searched for
+/// packages, in order (a mod may change them).
 fn log_game_folder(game: &Path) {
     let system = openxiii_package::system_dir(game);
-    let ini = std::fs::read(openxiii_package::child_any_case(&system, "XIII.ini")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let ini = std::fs::read(openxiii_package::system_ini(&system)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let language = ini.lines().find_map(|l| l.trim().strip_prefix("Language=")).unwrap_or("?").trim().to_string();
     let exe = std::fs::metadata(openxiii_package::child_any_case(&system, "XIII.exe")).map_or("missing".to_string(), |m| format!("{} bytes", m.len()));
     eprintln!("game folder: {} (language {language}, XIII.exe {exe})", game.display());
@@ -3429,6 +3490,9 @@ fn log_game_folder(game: &Path) {
 }
 
 fn main() {
+    // Windows: started as the update's helper (openxiii-update), before anything else.
+    #[cfg(not(target_os = "android"))]
+    openxiii_update::run_helper_if_asked();
     // Linux: a Wayland desktop with XWayland runs the game as an X11 window (tested the most).
     // OXIII_WAYLAND=1 (the desktop entry's "Wayland" action) keeps native Wayland: through
     // XWayland a fullscreen window is shown without the desktop's compositing, and with NVIDIA's
@@ -3608,6 +3672,9 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
                 // onomatopoeias redrawn on other cores while the first frames are prepared.
         let mut g = g;
         refresh_level_graphics(&mut g, &options.game);
+                // Prolonged first-person arms made behind the loading screen (the Graphics
+                // setting now known).
+                g.prepare_first_person_models(&mut library);
                 // Mods build only: classes named by mods that are not loaded.
                 #[cfg(feature = "mods")]
                 let mut g = g;
@@ -3893,6 +3960,7 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
     // The ini files are written (exiting), the log emptied: the process ends here. Freeing the
     // loaded game piece by piece took more than a minute after Alt+F4 or "Quit", with nothing
     // left to save.
+    restart_after_exit();
     end_process(app);
 }
 
@@ -4008,7 +4076,7 @@ async fn capture_shot(
         // --camera: the forced view is not that of the game's scene, all visible
         // sections ripple.
         let drawn = options.camera.is_none().then(|| g.sine_drawn());
-        r.update_sine(library, drawn.as_deref());
+        r.update_sine(library, drawn.as_deref(), view_in_water(g, g.controller));
         // Scenery cut by the player's view (not with --camera, forced view).
         r.set_bsp_visible(options.camera.is_none().then(|| g.bsp_visible()).flatten());
         // Shadows: the cartoon direction comes from a first computation of the passes (previous

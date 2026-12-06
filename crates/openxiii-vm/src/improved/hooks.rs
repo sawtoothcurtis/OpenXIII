@@ -18,7 +18,9 @@ macro_rules! edition_hooks {
 
 edition_hooks! {
     BEFORE_VERSUS {
+        SpeechBubble ["DrawDlg"];
         BankKey ["Timer"];
+        CarringtonCell ["Trigger"];
     }
     BEFORE_COMIC_FRAME {
         MenuMouse ["FocusFirst"];
@@ -32,17 +34,30 @@ edition_hooks! {
         Controls ["Created", "Paint", "BeforePaint", "InternalOnClick", "InternalOnKeyEvent"];
         PauseVideo ["Created", "Paint", "InternalOnClick"];
         VideoMenu ["BeforePaint", "Created", "Paint", "ShowWindow", "InternalOnKeyEvent"];
+        DialogLayout ["DrawDlg"];
+        ObjectiveLayout ["DrawMsg"];
+        ComboResize ["Update"];
+        OpeningPanels ["DrawCartoonWindowBis"];
+        PanelShot ["Timer"];
     }
 }
 
 impl Hook {
     pub(crate) fn run(self, vm: &mut Vm, f: FuncId, this: ObjId, mut args: Arguments) -> ControlFlow<CallResult, Arguments> {
         match self {
+            Self::SpeechBubble => {
+                // Around the co-op and solo layout hooks: the call runs them again.
+                args = match vm.speech_bubble_call(f, this, args) {
+                    Ok(r) => return Break(r),
+                    Err(args) => args,
+                };
+            }
             Self::BankKey => {
                 if vm.bank_key_timer(f, this) {
                     return Break(Ok((Value::Void, vec![None; args.len()])));
                 }
             }
+            Self::CarringtonCell => vm.carrington_cell_unlock(f, this),
             Self::MenuMouse => {
                 if vm.menu_mouse_focus_first(f, this, &args) {
                     let r = vm.call(f, this, args);
@@ -107,12 +122,87 @@ impl Hook {
                     Err(args) => args,
                 };
             }
+            Self::DialogLayout => {
+                // Co-op has its own hook (CoopDialog) around the same layout.
+                if !vm.coop.on {
+                    if let Some(layout) = vm.coop_dialog_layout_before(f, this, &args) {
+                        vm.coop.dialog_layout_busy = true;
+                        let r = vm.call(f, this, args);
+                        vm.coop.dialog_layout_busy = false;
+                        vm.coop_dialog_layout_after(this, layout);
+                        return Break(r);
+                    }
+                }
+            }
+            Self::ObjectiveLayout => vm.objective_layout_follow_canvas(f, this, &args),
+            Self::ComboResize => vm.combo_resize_before_update(f, this),
+            Self::OpeningPanels => vm.opening_panels_follow_canvas(f, this, &args),
+            Self::PanelShot => {
+                // Last hook of the list: the script body itself, as HudSetup.
+                if let Some((hud, pc, default_fov, factors)) = vm.panel_shot_fov_begin(f, this) {
+                    let r = vm.call_inner(f, this, args);
+                    vm.set_prop(pc, "DefaultFOV", default_fov);
+                    vm.panel_shot_end(hud, factors);
+                    return Break(r);
+                }
+            }
         }
         Continue(args)
     }
 }
 
+/// Hual02, Carrington's second script (Cine2.tabActions2): the lines this fix expects.
+const CELL_ON_UNLOCK: usize = 13;
+const CELL_DIAL: usize = 16;
+const CELL_PORTE1: usize = 36;
+const CELL_LINES: [(usize, &str); 3] = [
+    (CELL_ON_UNLOCK, "on event Carrington_CellDoorUnlocked deverrouillage_porte1"),
+    (CELL_DIAL, "dial dial_liberation"),
+    (CELL_PORTE1, "' deverrouillage_porte1"),
+];
+
 impl Vm {
+    /// Improved build, solo and co-op: Hual02, Carrington's cell (CineController2.Trigger). When
+    /// XIII reaches the cell door (NearCellDoor), the script registers "on event
+    /// Carrington_CellDoorUnlocked deverrouillage_porte1", rises for 2 s, then starts
+    /// dial_liberation. The porte1 branch freezes the player and waits for the warning sent by that
+    /// dialogue. A door unlocked during those 2 s (a pick begun before XIII stepped into the
+    /// trigger) jumps there before the dialogue has started: no warning ever comes and the frozen
+    /// cinematic view stays forever. Only in that window, the dialogue line the jump skips is run
+    /// just before the jump; the script and every other moment are left as they are.
+    pub(crate) fn carrington_cell_unlock(&mut self, f: FuncId, this: ObjId) {
+        if !self.classes[self.functions[f].owner].name.eq_ignore_ascii_case("CineController2") {
+            return;
+        }
+        if !self.prop(this, "Tag").as_name().eq_ignore_ascii_case("Carrington_CellDoorUnlocked") {
+            return;
+        }
+        let Some(pawn) = self.prop(this, "Pawn").as_object() else { return };
+        let Some(o) = self.objects.get(pawn).and_then(|o| o.as_ref()) else { return };
+        if !o.outer.split('.').next().unwrap_or("").eq_ignore_ascii_case("Hual02") || !o.name.eq_ignore_ascii_case("Cine2") {
+            return;
+        }
+        if self.prop(pawn, "CurrentTabActionIndex").as_int() != 2 {
+            return;
+        }
+        let Value::Array(lines) = self.propr(pawn, "tabActions2") else { return };
+        if !CELL_LINES.iter().all(|&(i, text)| lines.get(i).is_some_and(|l| matches!(l, Value::Str(s) if s == text))) {
+            return;
+        }
+        // The porte1 jump is armed and the dialogue line not run yet (the index is the next line).
+        let Value::Array(jumps) = self.propr(this, "nOnJump") else { return };
+        if !jumps.iter().any(|j| j.as_int() == CELL_PORTE1 as i32) {
+            return;
+        }
+        let index = self.prop(this, "ScriptedActionIndex");
+        if !(CELL_ON_UNLOCK as i32 + 1..=CELL_DIAL as i32).contains(&index.as_int()) {
+            return;
+        }
+        let _ = self.call_named(this, "Interpret", vec![Value::Str("dial dial_liberation".into())]);
+        self.set_prop(this, "ScriptedActionIndex", index);
+        self.log.push("Log: Hual02 Carrington: cell door unlocked before dial_liberation, dialogue started".to_string());
+    }
+
     /// Improved build, solo and co-op: Banque01.STA_DonneCle.Timer, when the clerk takes the key
     /// back. The original puts the key away with XPC.NextWeapon + ChangedWeapon + PlayDown, made
     /// for a player holding the key or fists (the campaign gives no weapon before this point);
@@ -158,3 +248,7 @@ impl Vm {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/improved/carrington_cell_test.rs"]
+mod carrington_cell_test;

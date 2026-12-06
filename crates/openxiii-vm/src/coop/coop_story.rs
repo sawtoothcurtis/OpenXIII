@@ -561,10 +561,13 @@ impl Vm {
 
     /// HudDialog.DrawDlg lays its line out once, on the first canvas it is drawn on
     /// (ProcessMessage when MyMessage.NumLines == 0: box width fXSize from ClipX, line breaks
-    /// "#N" written into StringMessage). In solo the canvas keeps its size during a line; in
-    /// co-op the picture goes from split screen to one view (and back) at flashbacks and
-    /// cinematics, and the line kept the other canvas's layout: one line running past the
-    /// edge of the screen, its end wrapped to the left outside the box (SPADS02a). When the
+    /// "#N" written into StringMessage). In co-op the picture goes from split screen to one view
+    /// (and back) at flashbacks and cinematics, and the line kept the other canvas's layout: one
+    /// line running past the edge of the screen, its end wrapped to the left outside the box
+    /// (SPADS02a). The improved build does the same in solo (improved/hooks.rs, DialogLayout):
+    /// the window can change size during a line (the pause menu's Video line, Alt+Enter, a
+    /// window dragged smaller), and a line laid out on 1920 pixels stayed one line, past the
+    /// edge of a 640-pixel window (Kello01b's flashback). When the
     /// canvas size changed since the layout, the original text is given back with NumLines = 0
     /// and fXSize = 0 (as SetUpLocalizedMessage leaves them), so ProcessMessage runs again.
     /// Returns the canvas size and the text to remember once DrawDlg has laid it out.

@@ -175,11 +175,26 @@ final class Gamepads implements InputManager.InputDeviceListener {
         }
     }
 
+    /**
+     * A real gamepad: a gamepad or joystick source, not virtual, not one of the "uinput-" devices
+     * some phones create for their own sensors and keys (uinput-xiaomi, uinput-fpc, uinput-goodix:
+     * they report gamepad sources with no gamepad behind them), and with gamepad buttons or a
+     * stick. Built-in controls of handheld consoles count: they are not external devices.
+     */
     static boolean isGamepad(InputDevice d) {
-        if (d == null || d.isVirtual()) return false;
+        if (d == null || d.isVirtual() || d.getId() < 0) return false;
+        String name = d.getName();
+        if (name != null && name.toLowerCase(java.util.Locale.ROOT).startsWith("uinput-")) return false;
         int s = d.getSources();
-        return (s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                || (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+        boolean gamepad = (s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+        boolean joystick = (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+        if (!gamepad && !joystick) return false;
+        for (boolean has : d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_X,
+                KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_1)) {
+            if (has) return true;
+        }
+        return joystick && d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null
+                && d.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null;
     }
 
     private static boolean fromGamepad(int source) {
@@ -321,7 +336,7 @@ final class Gamepads implements InputManager.InputDeviceListener {
 
     /** A gamepad key: taken (true) or left to the rest of the activity. */
     boolean onKey(KeyEvent e) {
-        if (!fromGamepad(e.getSource())) return false;
+        if (!fromGamepad(e.getSource()) || !isGamepad(e.getDevice())) return false;
         int b = bit(e.getKeyCode());
         // Triggers reported as buttons by some gamepads.
         int code = e.getKeyCode();
@@ -346,7 +361,7 @@ final class Gamepads implements InputManager.InputDeviceListener {
 
     /** Sticks, triggers and d-pad (HAT axes) of a gamepad. */
     boolean onMotion(MotionEvent e) {
-        if (!fromGamepad(e.getSource()) || e.getAction() != MotionEvent.ACTION_MOVE) return false;
+        if (!fromGamepad(e.getSource()) || e.getAction() != MotionEvent.ACTION_MOVE || !isGamepad(e.getDevice())) return false;
         int i = slot(e.getDeviceId());
         if (i < 0) return true;
         Pad p = slots[i];

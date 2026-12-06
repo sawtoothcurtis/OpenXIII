@@ -48,10 +48,37 @@ impl Vm {
             }
         }
         files.sort();
+        // Mods build only: a classic mod's script package is read instead of the game's of the
+        // same path, one it adds comes after the game's, and one turned off is left out.
+        if let Some(o) = openxiii_package::overlay::get() {
+            files = files.into_iter().filter_map(|p| o.read_path(p)).collect();
+            for (game_path, file) in o.files_under(dir) {
+                if game_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("u")) && !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+        }
         // Mods build only: the script packages a mod brings in its maps folder (compiled by the
         // original UCC), after the game's own; a name the game already has is not taken.
         #[cfg(feature = "mods")]
-        files.extend(openxiii_package::library::extra_script_packages());
+        let mut replaced: Vec<std::path::PathBuf> = Vec::new();
+        #[cfg(feature = "mods")]
+        for extra in openxiii_package::library::extra_script_packages() {
+            // A script package of the PlayStation 2 build (licensee 52) named like one of the
+            // game's takes its place, at the same rank: a PS2 map then runs the PS2 scripts.
+            use std::io::Read;
+            let mut head = [0u8; 8];
+            let ps2 = std::fs::File::open(&extra).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head[..4] == [0xC1, 0x83, 0x2A, 0x9E] && u16::from_le_bytes([head[6], head[7]]) == 52;
+            let stem = |p: &std::path::Path| p.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+            match files.iter().position(|f| ps2 && stem(f) == stem(&extra)) {
+                Some(k) => {
+                    self.log.push(format!("mods: {} (PlayStation 2) is used instead of {}", extra.display(), files[k].display()));
+                    replaced.push(std::mem::replace(&mut files[k], extra));
+                }
+                None => files.push(extra),
+            }
+        }
+
         for path in files {
             let data = std::fs::read(&path)?;
             let Ok(package) = Package::parse(&data) else {
@@ -64,6 +91,29 @@ impl Vm {
             self.identify_find_label_package(&name, &data, self.packages.len());
             self.packages.push(LoadedPackage { name, package, data });
         }
+        // Mods build only: the native numbers the replaced game packages declared, by owner
+        // class and name. The game's own packages (interface, multiplayer…) were compiled
+        // against those numbers; the PS2 ones replacing them number some natives otherwise.
+        #[cfg(feature = "mods")]
+        for path in &replaced {
+            let Ok(data) = std::fs::read(path) else { continue };
+            let Ok(p) = Package::parse(&data) else { continue };
+            for e in 0..p.exports.len() {
+                if p.export_class(e) != "Function" {
+                    continue;
+                }
+                let Ok(f) = objects::read_function(&p, &data, e) else { continue };
+                if f.native == 0 {
+                    continue;
+                }
+                let owner = match openxiii_package::ObjectRef::from(p.exports[e].package) {
+                    openxiii_package::ObjectRef::Export(o) => p.name(p.exports[o].object_name).to_string(),
+                    _ => continue,
+                };
+                let name = p.name(p.exports[e].object_name).to_string();
+                self.game_natives.insert(f.native, (owner, name));
+            }
+        }
         self.canonical_package_names();
         // GConfig: the game's ini, the player's and the language files of the System folder.
         // UPCSaveGameDevice: profiles in "save" next to the game folder (never the game folder itself).
@@ -71,7 +121,13 @@ impl Vm {
             if let Some(game) = dir.parent() {
                 let root = game.parent().unwrap_or(game);
                 let dir = crate::save::folder_saves().unwrap_or_else(|| root.join("save"));
-                self.engine.save = Some(crate::save::SaveDevice::new(dir, Some(game.join("Save"))));
+                #[allow(unused_mut)]
+                let mut device = crate::save::SaveDevice::new(dir, Some(game.join("Save")));
+                #[cfg(feature = "mods")]
+                {
+                    device.hide_slots_without_level = true;
+                }
+                self.engine.save = Some(device);
             }
         }
         if self.config.is_none() {
@@ -227,6 +283,29 @@ impl Vm {
                 self.native_index.entry(n).or_insert(id);
             }
         }
+        // The game numbering of the replaced packages, resolved by owner class and name in the
+        // loaded (PS2) ones: used by the game's own packages (`native_for`).
+        let wanted: Vec<(u16, String, String)> = self.game_natives.iter().map(|(&n, (o, f))| (n, o.clone(), f.clone())).collect();
+        for (n, owner, name) in wanted {
+            let found = self.functions.iter().position(|f| f.state.is_none() && f.name.eq_ignore_ascii_case(&name) && self.classes[f.owner].name.eq_ignore_ascii_case(&owner));
+            match found {
+                Some(id) => {
+                    self.game_native_index.insert(n, id);
+                }
+                None => self.log.push(format!("mods: game native {n} {owner}.{name} has no function of that name in the PlayStation 2 packages")),
+            }
+        }
+    }
+
+    /// The function of native number `index` for bytecode of package `package`: the game's
+    /// numbering for the game's own packages when PS2 packages replaced some of them.
+    pub(crate) fn native_for(&self, package: usize, index: u16) -> Option<FuncId> {
+        if !self.game_native_index.is_empty() && self.packages.get(package).is_some_and(|p| p.package.header.licensee != 52) {
+            if let Some(&f) = self.game_native_index.get(&index) {
+                return Some(f);
+            }
+        }
+        self.native_index.get(&index).copied()
     }
 
     /// Index of the exports whose class is a script class: subobjects of the default

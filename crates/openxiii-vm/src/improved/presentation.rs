@@ -30,9 +30,41 @@ pub(crate) fn bone_rotation(vm: &mut Vm, pawn: ObjId, bone: &str, head: bool, dt
     vm.coop_lean_limited(pawn, bone, rotation)
 }
 
-pub(crate) fn finish_pose(pose: &PoseState, info: &MeshInfo, bases: &mut [Coords]) {
+pub(crate) fn finish_pose(pose: &PoseState, info: &MeshInfo, channels: &[crate::anim::Channel], bases: &mut [Coords]) {
     if pose.body_turn != 0 {
         turn_skeleton(bases, info, &pose.scale_coords, pose.body_turn);
+    }
+    hide_thrown_ashtray(info, channels, bases);
+}
+
+/// The ashtray's bone in the first-person ashtray mesh (XIIIArmes.FpsCendrierM).
+const ASHTRAY_BONE: &str = "cendrier";
+/// Its throw animation (DecoAshTray's AltFire), 41 frames at 30 per second.
+const ASHTRAY_THROW: &str = "FireLanc";
+/// Last key of FireLanc with the ashtray still in the hand (key 8 of 41, AnimFrame 0…1).
+const ASHTRAY_RELEASE: f32 = 8.0 / 41.0;
+
+/// Improved build only: the ashtray thrown with AltFire. The flying ashtray (AshTrayFlying) is
+/// spawned 0.25 s after the press (DecoAshTrayAmmo.fThrowDelay), at the right of the view, while
+/// FireLanc keeps the first-person ashtray in the hand until its key 8 (0.267 s). After that key
+/// the animation sends the "cendrier" bone along a path of its own, which sweeps it across the
+/// view (keys 9 and 10) before it leaves the screen: in the original, the frame drawn there shows
+/// a second, stray ashtray away from the real throw. From that key on, the bone is shrunk to
+/// nothing, as a mod's FirstPersonHideBones (the renderer drops its outline): the hand lets go of
+/// the ashtray the frame the flying one has taken over. Nothing else of the pose changes.
+fn hide_thrown_ashtray(info: &MeshInfo, channels: &[crate::anim::Channel], bases: &mut [Coords]) {
+    if !channels.iter().any(|c| c.frame > ASHTRAY_RELEASE && c.sequence.eq_ignore_ascii_case(ASHTRAY_THROW)) {
+        return;
+    }
+    let bone = crate::skel::match_ref_bone(info, ASHTRAY_BONE);
+    if let Some(b) = usize::try_from(bone).ok().and_then(|b| bases.get_mut(b)) {
+        #[cfg(feature = "mods")]
+        let s = openxiii_assets::mod_skeletal::HIDDEN_BONE_SCALE;
+        #[cfg(not(feature = "mods"))]
+        let s = 1.0 / 1024.0;
+        b.x = b.x.map(|c| c * s);
+        b.y = b.y.map(|c| c * s);
+        b.z = b.z.map(|c| c * s);
     }
 }
 

@@ -188,6 +188,9 @@ struct MapScope {
     /// `[map.<Map>.checkpoint.<N>.start]`.
     #[serde(default)]
     checkpoint: BTreeMap<String, CheckpointScope>,
+    /// `[map.<Map>.select_level]`: a map the mod brings, listed by Select level.
+    #[serde(default)]
+    select_level: Option<Spanned<toml::Table>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,7 +213,43 @@ pub struct ModFile {
     pub models: Vec<crate::own_models::OwnModel>,
     pub arms: Vec<crate::own_arms::OwnArms>,
     pub new_classes: Vec<crate::new_classes::NewClass>,
+    pub select_levels: Vec<SelectLevelEntry>,
     pub problems: Vec<Problem>,
+}
+
+/// `[map.<Map>.select_level]`: a map the mod brings, listed by the Select level page as one
+/// start, opened as a new map (its own start, nothing carried over).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectLevelEntry {
+    pub map: String,
+    /// The line's text (`name`).
+    pub name: String,
+    /// The map after whose starts it stands (`after`); the end of the list without it.
+    pub after: Option<String>,
+}
+
+/// One `[map.<Map>.select_level]` table.
+fn select_level_entry(text: &str, file: &Path, map: &str, t: Spanned<toml::Table>, out: &mut Vec<SelectLevelEntry>, problems: &mut Vec<Problem>) {
+    let line = Some(line_of(text, t.span().start));
+    let mut err = |m: &str| problems.push(Problem::Error { file: file.to_path_buf(), line, message: format!("map {map}: select_level: {m}; table skipped") });
+    if map.contains('*') || ["solo", "multi"].iter().any(|s| map.eq_ignore_ascii_case(s)) {
+        return err("needs one map name");
+    }
+    let t = t.into_inner();
+    if let Some(k) = t.keys().find(|k| !["name", "after"].contains(&k.as_str())) {
+        return err(&format!("unknown key {k} (name, after)"));
+    }
+    let Some(name) = t.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        return err("name = \"…\" is missing");
+    };
+    let after = match t.get("after") {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => return err("after = \"<Map>\" must be a map name"),
+        },
+    };
+    out.push(SelectLevelEntry { map: map.to_string(), name: name.to_string(), after });
 }
 
 /// Reads the `[class."Package.Class"]` tables of one file. A value that cannot be used gives an
@@ -244,6 +283,7 @@ pub fn parse_mod_file_in(text: &str, file: &Path, mod_name: &str, mod_dir: &Path
     loads.extend(crate::content::list(text, file, mod_name, None, parsed.load_sound_banks.as_ref(), parsed.load_packages.as_ref(), parsed.preload.as_ref(), &mut problems));
     let ctx = Ctx { text, file, mod_name };
     let mut characters = Vec::new();
+    let mut select_levels = Vec::new();
     for (class, props) in parsed.class {
         ctx.table(&class, props, None, &mut out, &mut problems);
     }
@@ -256,7 +296,10 @@ pub fn parse_mod_file_in(text: &str, file: &Path, mod_name: &str, mod_dir: &Path
             });
             continue;
         }
-        let MapScope { class, add, remove, replace, start, say, change, replace_sounds, when, load_sound_banks, load_packages, preload, checkpoint } = scope;
+        let MapScope { class, add, remove, replace, start, say, change, replace_sounds, when, load_sound_banks, load_packages, preload, checkpoint, select_level } = scope;
+        if let Some(t) = select_level {
+            select_level_entry(text, file, &map, t, &mut select_levels, &mut problems);
+        }
         let checkpoint_start = checkpoint.into_iter().filter_map(|(n, c)| c.start.map(|s| (n, s))).collect();
         loads.extend(crate::content::list(text, file, mod_name, Some(&map), load_sound_banks.as_ref(), load_packages.as_ref(), preload.as_ref(), &mut problems));
         for (class, props) in class {
@@ -298,7 +341,7 @@ pub fn parse_mod_file_in(text: &str, file: &Path, mod_name: &str, mod_dir: &Path
     crate::own_arms::read(text, file, mod_name, parsed.arms, &mut arms, &mut problems);
     let mut new_classes = Vec::new();
     crate::new_classes::read(text, file, mod_name, parsed.classes, &mut new_classes, &mut problems);
-    ModFile { overrides: out, edits, actions, characters, loads, sounds, textures, models, arms, new_classes, problems }
+    ModFile { overrides: out, edits, actions, characters, loads, sounds, textures, models, arms, new_classes, select_levels, problems }
 }
 
 fn first_line(text: &str, tables: &ClassTables) -> Option<usize> {
@@ -545,7 +588,34 @@ List = [1, 2, 3]
             models: Vec::new(),
             arms: Vec::new(),
             new_classes: Vec::new(),
+            select_levels: Vec::new(),
             scripts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn select_level_tables() {
+        let f = parse_mod_file("[map.Foo01.select_level]
+name = \"Foo\"
+after = \"Amos01\"
+
+[map.Bar02.select_level]
+name = \"Bar\"
+", Path::new("m/mod.toml"), "m");
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        assert_eq!(f.select_levels.len(), 2);
+        assert!(f.select_levels.contains(&SelectLevelEntry { map: "Foo01".into(), name: "Foo".into(), after: Some("Amos01".into()) }));
+        assert!(f.select_levels.contains(&SelectLevelEntry { map: "Bar02".into(), name: "Bar".into(), after: None }));
+        for bad in ["[map.Foo01.select_level]
+after = \"Amos01\"
+", "[map.\"Hual*\".select_level]
+name = \"x\"
+", "[map.Foo01.select_level]
+name = \"x\"
+where = 1
+"] {
+            let f = parse_mod_file(bad, Path::new("m/mod.toml"), "m");
+            assert!(f.select_levels.is_empty() && f.problems.len() == 1, "{bad}: {:?}", f.problems);
         }
     }
 

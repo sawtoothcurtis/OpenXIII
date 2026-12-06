@@ -665,6 +665,18 @@ impl Vm {
         screen
     }
 
+    /// Improved build, speech bubbles (speech_bubbles.rs): what `world_to_screen` sees for a
+    /// console, without opening any lockstep anchor: the camera (location, rotation), the point
+    /// on the canvas and the W of its projection (not above 0 behind the camera).
+    pub(crate) fn console_projection(&mut self, console: ObjId, world: V) -> Option<(V, [i32; 3], [f32; 2], f32)> {
+        let args = [Value::vector(world[0], world[1], world[2])];
+        let Some((Some(_), cam, rot, node)) = self.interaction_scene(console, &args, &[true]) else { return None };
+        let p = node.project(world);
+        let m = crate::visibility::SceneNode::matrix_inverse(&self.canvas_to_screen());
+        let s = openxiii_assets::coords::transform_fvector(&m, [p[0], p[1], p[2]]);
+        Some((cam, rot, [s[0], s[1]], p[3]))
+    }
+
     /// UInteraction::execScreenToWorld: viewport point through CanvasToScreen,
     /// Deproject with W = 5, point − camera. The engine calls FVector::SafeNormal (result through a hidden pointer) but
     /// returns the non-normalized vector (Result = [ebp − 0x1C…], not SafeNormal's result).

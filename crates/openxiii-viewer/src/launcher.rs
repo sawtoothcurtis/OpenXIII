@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Mark of the playable version (window title, corner of the main menu).
-pub const MARK: &str = "OpenXIII 0.1.3";
+/// Mark of the playable version (window title, dialog boxes).
+pub const MARK: &str = concat!("OpenXIII ", env!("CARGO_PKG_VERSION"));
 
 /// Folder of OpenXIII's settings and saves.
 pub fn folder_data() -> PathBuf {
@@ -36,12 +36,14 @@ fn file_settings() -> PathBuf {
 
 /// A XIII folder: System\Engine.u, System\XIII.ini and Maps\MapMenu.unr, each name in any case
 /// (the GOG release has system\engine.u; Linux and macOS file systems tell the cases apart).
+/// A never-started install has System\Default.ini instead of XIII.ini (XIII.exe creates XIII.ini
+/// from it on its first start): accepted too.
 fn valid_game(root: &Path) -> bool {
     use openxiii_package::child_any_case;
     let system = openxiii_package::system_dir(root);
     // MapMenu.unr in Maps, or where the game's XIII.ini sends the maps (XIII+: Maps\BaseSP).
     let menu = child_any_case(&child_any_case(root, "Maps"), "MapMenu.unr").is_file() || openxiii_package::library::map_path(root, "MapMenu.unr").is_file();
-    child_any_case(&system, "Engine.u").is_file() && child_any_case(&system, "XIII.ini").is_file() && menu
+    child_any_case(&system, "Engine.u").is_file() && openxiii_package::system_ini(&system).is_file() && menu
 }
 
 fn game_kept() -> Option<PathBuf> {
@@ -304,6 +306,23 @@ mod tests {
         assert_eq!(game_of_folder(&game.join("system")).as_deref(), Some(game.as_path()), "system");
         // Negative control: without the engine package the folder is refused.
         std::fs::remove_file(game.join("system").join("engine.u")).unwrap();
+        assert_eq!(game_of_folder(&game), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A never-started install (fresh GOG or Steam copy): System\Default.ini, no XIII.ini yet.
+    /// Accepted from the root and from its System folder; with neither ini, refused.
+    #[test]
+    fn game_folder_before_the_first_start() {
+        let base = std::env::temp_dir().join(format!("oxiii-game-folder-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let game = base.join("XIII");
+        fake_game(&game);
+        std::fs::rename(game.join("System").join("XIII.ini"), game.join("System").join("Default.ini")).unwrap();
+        assert_eq!(game_of_folder(&game).as_deref(), Some(game.as_path()), "root");
+        assert_eq!(game_of_folder(&game.join("System")).as_deref(), Some(game.as_path()), "System");
+        // Negative control: without any ini the folder is refused.
+        std::fs::remove_file(game.join("System").join("Default.ini")).unwrap();
         assert_eq!(game_of_folder(&game), None);
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1235,6 +1235,7 @@ impl Vm {
         self.water_planes = fresh.water_planes;
         self.brush_boxes = fresh.brush_boxes;
         self.brush_box_keys = fresh.brush_box_keys;
+        self.ladder_exits.clear();
         self.level_bsp = None;
         self.terrains = fresh.terrains;
         self.sm_shapes = fresh.sm_shapes;

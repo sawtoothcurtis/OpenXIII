@@ -169,3 +169,239 @@ pub(crate) fn track_cursor_motion(vm: &mut Vm, ctrl: ObjId, old: (i32, i32), new
         vm.gui_look_under_cursor(ctrl, (new.0 - old.0) as f32, (new.1 - old.1) as f32);
     }
 }
+
+impl Vm {
+    /// Before XIIIComboControl.Update. Update fits a combo box's two boxes to its window's ratio
+    /// when that ratio changes, but sizes the caption box (FirstBoxWidth, in pixels) only once
+    /// (bCalculateSize); afterwards the value box takes whatever width is left. When the window
+    /// changes size with a page open (Alt+Enter, the pause menu's Video line, a window dragged to
+    /// another size), the caption box kept the old window's width: on the Enhancements page taken
+    /// from 640 x 448 to 1920 x 1200, captions in boxes a third of their width and values in
+    /// boxes far too wide. The caption box is scaled by the ratio's change before Update runs, so
+    /// both boxes keep the share the page gave them.
+    pub(crate) fn combo_resize_before_update(&mut self, f: crate::types::FuncId, this: ObjId) {
+        if !self.classes[self.functions[f].owner].name.eq_ignore_ascii_case("XIIIComboControl") {
+            return;
+        }
+        let (old, new) = (self.propr(this, "OldRatioX").as_float(), self.propr(this, "fRatioX").as_float());
+        if old <= 0.0 || new <= 0.0 || old == new || self.propr(this, "bCalculateSize").as_bool() || self.propr(this, "Text").as_name().is_empty() {
+            return;
+        }
+        let first = self.propr(this, "FirstBoxWidth").as_float();
+        self.set_prop(this, "FirstBoxWidth", crate::value::Value::Float(first * new / old));
+    }
+}
+
+/// The opening comic panels' picture of one HUD (CWndFullScreen.Timer into its CWndMat): the
+/// game's DefaultFOV at that moment and the factors it was widened by, to take it again when the
+/// player changes them while the panels are shown.
+#[derive(Clone, Debug)]
+pub(crate) struct PanelShot {
+    hud: ObjId,
+    base_fov: f32,
+    factors: PanelFactors,
+}
+
+/// Factors of the live view the picture is taken as: on the tangent of its horizontal half angle,
+/// the Enhancements page's field of view (display_format::world_widen) and the view's own widening
+/// (a whole window's Hor+, display_format::hor_plus; a split-screen view's coop::split_view_fov_of);
+/// then the picture's `RenderView::stretch`, the view's ratio to 4:3 (its height a 4:3 view's).
+type PanelFactors = (Option<f32>, Option<f32>, Option<f32>);
+
+/// The panels' picture rectangle (CWndFullScreen.Timer: Update(0, 0, 255, 255, ...)).
+const PANEL_SHOT_RECT: [i32; 4] = [0, 0, 255, 255];
+
+/// ViewFOV of the picture: `base` (DefaultFOV) widened by both factors, as the live view.
+fn panel_shot_angle(base: f32, (fov, view, _): PanelFactors) -> f32 {
+    let k = fov.unwrap_or(1.0) as f64 * view.unwrap_or(1.0) as f64;
+    let half = (base.clamp(1.0, 170.0) as f64).to_radians() * 0.5;
+    ((half.tan() * k).atan() * 2.0).to_degrees() as f32
+}
+
+impl Vm {
+    fn panel_shot_factors(&self, pc: ObjId) -> PanelFactors {
+        let widen = self.player_world_widen(Some(pc));
+        if self.local_split() {
+            return (widen, self.split_panel_view_widen(pc), self.split_panel_stretch(pc));
+        }
+        let hor = crate::display_format::hor_plus(self.view_widen_window().0, self.view_widen_window().1, self.engine.client.session_graphics);
+        (widen, hor, hor)
+    }
+
+    /// Size of player `pc`'s split-screen view (`viewport_rect_of`, as its live view is drawn).
+    fn split_panel_view(&self, pc: ObjId) -> Option<(u32, u32)> {
+        let rect = self.viewport_rect_of(pc, self.display_window);
+        (rect[2] > 0 && rect[3] > 0).then_some((rect[2] as u32, rect[3] as u32))
+    }
+
+    /// Split screen: a player's live view is not widened by the window's Hor+ (view_widen_window)
+    /// but takes the angle of `split_view_angle` on its own view (110 degrees across a 32:9 half),
+    /// the same factor on the tangent of any angle of that player's. The picture under the opening
+    /// panels was taken at the game's DefaultFOV, so the grey panels were framed much narrower
+    /// than the live one beside them. That factor, `None` when it changes nothing.
+    fn split_panel_view_widen(&self, pc: ObjId) -> Option<f32> {
+        let (w, h) = self.split_panel_view(pc)?;
+        let base = Some(self.propr(pc, "DefaultFOV").as_float()).filter(|&f| f > 0.0).unwrap_or(85.0).clamp(1.0, 170.0);
+        let live = self.split_view_angle(Some(pc), base, w, h);
+        let k = ((live as f64).to_radians() * 0.5).tan() / ((base as f64).to_radians() * 0.5).tan();
+        ((k - 1.0).abs() > 1e-6).then_some(k as f32)
+    }
+
+    /// Split screen: the picture's height is a 4:3 view's of the player's own view, as a whole
+    /// window's picture keeps a 4:3 window's (`panel_shot_end`).
+    fn split_panel_stretch(&self, pc: ObjId) -> Option<f32> {
+        let (w, h) = self.split_panel_view(pc)?;
+        crate::display_format::hor_plus_factor(w, h)
+    }
+
+    /// Before CWndFullScreen.Timer: the level's opening comic panels (XIIIBaseHud.DrawCartoonWindowBis)
+    /// are pieces of one picture of the player's view, taken by this Timer into the HUD's CWndMat with
+    /// ViewFOV = DefaultFOV, around a hole that shows the live view itself. In the original (4:3 only,
+    /// no field of view setting) both show the same view. The improved build widens the live view only,
+    /// with the field of view chosen on the Enhancements page (display_format::world_widen) and on a
+    /// window wider than 4:3 (Hor+), so the grey pictured panels were framed narrower than the live one
+    /// beside them. For the length of the Timer, DefaultFOV is the angle whose tangent carries the same
+    /// factors, so the picture is taken as the live view is drawn; it is restored right after (the
+    /// returned controller and value), and `panel_shot_end` keeps a 4:3 window's height in the picture.
+    /// The picture is recorded with its factors so `panel_shot_follow` takes it again when they change.
+    pub(crate) fn panel_shot_fov_begin(&mut self, f: crate::types::FuncId, this: ObjId) -> Option<(ObjId, ObjId, crate::value::Value, PanelFactors)> {
+        if !self.classes[self.functions[f].owner].name.eq_ignore_ascii_case("CWndFullScreen") {
+            return None;
+        }
+        let hud = self.propr(this, "MyHudForFX").as_object().filter(|&h| self.objects.get(h).is_some_and(|o| o.is_some()))?;
+        let pc = self.propr(hud, "XIIIPlayerOwner").as_object()?;
+        let factors = self.panel_shot_factors(pc);
+        let default_fov = self.propr(pc, "DefaultFOV").clone();
+        let mut shots = std::mem::take(&mut self.improved.panel_shots);
+        shots.retain(|s| s.hud != hud && self.objects.get(s.hud).is_some_and(|o| o.is_some()));
+        shots.push(PanelShot { hud, base_fov: default_fov.as_float(), factors });
+        self.improved.panel_shots = shots;
+        if (factors.0, factors.1) != (None, None) {
+            self.set_prop(pc, "DefaultFOV", crate::value::Value::Float(panel_shot_angle(default_fov.as_float(), factors)));
+        }
+        Some((hud, pc, default_fov, factors))
+    }
+
+    /// After CWndFullScreen.Timer: the picture's vertical angle is a 4:3 window's (Hor+ widens the
+    /// width only), as the live view's.
+    pub(crate) fn panel_shot_end(&mut self, hud: ObjId, (_, _, stretch): PanelFactors) {
+        let Some(material) = self.propr(hud, "CWndMat").as_object() else { return };
+        if let Some(view) = self.render_views.get_mut(&material).and_then(|v| v.iter_mut().find(|v| v.rect == PANEL_SHOT_RECT)) {
+            view.stretch = stretch.unwrap_or(1.0);
+        }
+    }
+
+    /// While the opening comic panels are shown: when the field of view (Enhancements page) or the
+    /// window's shape changed since their picture was taken, the live panel follows at once but the
+    /// grey pictured ones kept the old framing until the level was started again. The picture is
+    /// taken again from the same place and direction, with the new factors (as panel_shot_fov_begin
+    /// would have taken it).
+    fn panel_shot_follow(&mut self, hud: ObjId) {
+        let Some(i) = self.improved.panel_shots.iter().position(|s| s.hud == hud) else { return };
+        let Some(pc) = self.propr(hud, "XIIIPlayerOwner").as_object().filter(|&p| self.objects.get(p).is_some_and(|o| o.is_some())) else { return };
+        let factors = self.panel_shot_factors(pc);
+        let shot = &self.improved.panel_shots[i];
+        if factors == shot.factors {
+            return;
+        }
+        let base = shot.base_fov;
+        let Some(material) = self.propr(hud, "CWndMat").as_object() else { return };
+        self.render_serial += 1;
+        let serial = self.render_serial;
+        let Some(view) = self.render_views.get_mut(&material).and_then(|v| v.iter_mut().find(|v| v.rect == PANEL_SHOT_RECT)) else { return };
+        view.fov = if (factors.0, factors.1) == (None, None) { base } else { panel_shot_angle(base, factors) };
+        view.stretch = factors.2.unwrap_or(1.0);
+        view.serial = serial;
+        let (location, rotation, fov, scene) = (view.location, view.rotation, view.fov, view.filter[3] < 0xff);
+        self.improved.panel_shots[i].factors = factors;
+        if scene {
+            self.render_target_scene(material, location, rotation, fov, (255, 255));
+        }
+    }
+
+    /// Before HudObjectifMessage.DrawMsg (solo and split screen, each HUD's copy on its own canvas): an
+    /// objective message is laid out once, on the canvas of its first frame (ProcessMessage when
+    /// MyMessage.NumLines == 0: box width fXSize from ClipX, line breaks "#N" written into StringMessage).
+    /// When the window changes size while it is shown (the opening comic panels' "Follow Major Jones.", the
+    /// pause menu's Video line, Alt+Enter), the box kept the old window's width. When the canvas changed
+    /// since the layout, the original text is given back with NumLines = 0 and fXSize = 0 (as
+    /// SetUpLocalizedMessage leaves them), so ProcessMessage runs again on this canvas. In split screen a
+    /// view's canvas also changes with the window and when the picture goes from split views to one view
+    /// (cinematics, flashbacks), as the dialogue boxes' (coop_dialog_layout_before).
+    pub(crate) fn objective_layout_follow_canvas(&mut self, f: crate::types::FuncId, this: ObjId, args: &[Option<crate::value::Value>]) {
+        use crate::value::Value;
+        if !self.functions[f].name.eq_ignore_ascii_case("DrawMsg") || !self.is_a(this, "HudObjectifMessage") {
+            return;
+        }
+        let Some(c) = args.first().and_then(|a| a.as_ref()).and_then(Value::as_object) else { return };
+        let clip = (self.cf(c, "ClipX"), self.cf(c, "ClipY"));
+        // HUDLocalizedMessage: Message, Switch, RelatedPRI, OptionalObject, EndOfLife, StartOfLife,
+        // LifeTime, bDrawing, numLines, StringMessage, DrawColor, bCenter, fXSize.
+        let Value::Struct(name, mut fields) = self.prop(this, "MyMessage") else { return };
+        if fields.len() < 13 {
+            return;
+        }
+        let mut layouts = std::mem::take(&mut self.improved.objective_layouts);
+        if fields[8].as_int() == 0 {
+            layouts.retain(|l| l.0 != this && self.objects.get(l.0).is_some_and(|o| o.is_some()));
+            layouts.push((this, clip.0, clip.1, fields[9].as_name()));
+        } else if let Some(l) = layouts.iter_mut().find(|l| l.0 == this) {
+            if (l.1, l.2) != clip {
+                (l.1, l.2) = clip;
+                fields[8] = Value::Int(0);
+                fields[9] = Value::Str(l.3.clone());
+                fields[12] = Value::Float(0.0);
+                self.set_prop(this, "MyMessage", Value::Struct(name, fields));
+            }
+        }
+        self.improved.objective_layouts = layouts;
+    }
+}
+
+impl Vm {
+    /// Before XIIIBaseHud.DrawCartoonWindowBis: the level's opening comic panels are placed once,
+    /// at the first frame (HudCartoonInit), in pixels of the canvas of that frame (X[0] = ClipX *
+    /// 0.08, Y[0] = ClipY * 0.08 in every layout), while the black frame around the live panel
+    /// follows the canvas of each frame. When the window changes size during these panels
+    /// (Alt+Enter, a size chosen in the menus, the first frame drawn before the window took its
+    /// size), they kept the old window's place: laid out for 1920 x 1200 and drawn on 1024 x 768,
+    /// they went off the right and bottom of the screen. The panels' places (X, Y, W, H and their
+    /// starting places InitX...InitH, from which the pictured pieces are cut) are scaled to the
+    /// new canvas, as if they had been laid out on it.
+    pub(crate) fn opening_panels_follow_canvas(&mut self, f: crate::types::FuncId, this: ObjId, args: &[Option<crate::value::Value>]) {
+        if !self.functions[f].name.eq_ignore_ascii_case("DrawCartoonWindowBis") || !self.propr(this, "HudCartoonInit").as_bool() {
+            return;
+        }
+        self.panel_shot_follow(this);
+        {
+            self.opening_panels_scale(this, args);
+        }
+    }
+
+    fn opening_panels_scale(&mut self, this: ObjId, args: &[Option<crate::value::Value>]) {
+        use crate::value::Value;
+        let Some(c) = args.first().and_then(|a| a.as_ref()).and_then(|a| a.as_object()) else { return };
+        let first = |vm: &Self, name: &str| match vm.propr(this, name) {
+            Value::Array(v) => v.first().map(|x| x.as_float()),
+            _ => None,
+        };
+        let (Some(x0), Some(y0)) = (first(self, "InitX"), first(self, "InitY")) else { return };
+        let (old_w, old_h) = (x0 / 0.08, y0 / 0.08);
+        let (w, h) = (self.cf(c, "ClipX"), self.cf(c, "ClipY"));
+        if old_w <= 0.0 || old_h <= 0.0 || w <= 0.0 || h <= 0.0 || ((old_w - w).abs() < 0.5 && (old_h - h).abs() < 0.5) {
+            return;
+        }
+        for (names, k) in [(["X", "W", "InitX", "InitW"], w / old_w), (["Y", "H", "InitY", "InitH"], h / old_h)] {
+            for name in names {
+                if let Value::Array(v) = self.propr(this, name).clone() {
+                    let scaled = v.iter().map(|x| Value::Float(x.as_float() * k)).collect();
+                    self.set_prop(this, name, Value::Array(scaled));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/gui/opening_panels_test.rs"]
+mod opening_panels_tests;

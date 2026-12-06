@@ -133,6 +133,7 @@ pub fn read_inner(package: &Package, data: &[u8], index: usize) -> Result<(Stati
     let n = r.compact()?;
     r.take(n.max(0) as usize * 24)?;
     r.i32()?;
+    crate::static_mesh::skip_old_colour_streams(&mut r, package.header.licensee)?;
     // UV streams.
     for _ in 0..r.compact()? {
         let n = r.compact()?;

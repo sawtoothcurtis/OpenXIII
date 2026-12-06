@@ -47,11 +47,17 @@ pub struct VideoSound {
     /// Output that follows the system's device (reopened when headphones are unplugged, etc.).
     output: Output,
     playing: Option<(Sink, Child)>,
+    /// BinkPause(1) in force (the game's own pause of the video).
+    paused: bool,
+    /// The application is in the background (Android): the game no longer runs its frames, so
+    /// Bink, which decodes a video's sound with its frames, has none to play; the decoder here
+    /// runs on its own and is held until the game runs again.
+    background: bool,
 }
 
 impl VideoSound {
     pub fn new() -> Option<Self> {
-        Some(VideoSound { output: Output::new()?, playing: None })
+        Some(VideoSound { output: Output::new()?, playing: None, paused: false, background: false })
     }
 
     fn stop(&mut self) {
@@ -67,6 +73,25 @@ impl VideoSound {
         if self.playing.is_some() {
             eprintln!("video sound: stopped, its video is no longer open");
             self.stop();
+        }
+    }
+
+    /// The sink plays unless the game paused the video or the application is in the background.
+    fn update_sink(&self) {
+        if let Some((sink, _)) = &self.playing {
+            if self.paused || self.background {
+                sink.pause();
+            } else {
+                sink.play();
+            }
+        }
+    }
+
+    /// The application goes to the background (`true`) or runs its frames again (`false`).
+    pub fn set_background(&mut self, on: bool) {
+        if self.background != on {
+            self.background = on;
+            self.update_sink();
         }
     }
 
@@ -98,14 +123,13 @@ impl VideoSound {
                     self.output.play_raw(queue);
                     sink.append(Pipe { rx, block: Vec::new(), at: 0 });
                     self.playing = Some((sink, child));
+                    self.paused = false;
+                    self.update_sink();
                 }
                 VideoAudio::Pause(pause) => {
-                    if let Some((sink, _)) = &self.playing {
-                        if pause {
-                            sink.pause();
-                        } else {
-                            sink.play();
-                        }
+                    if self.playing.is_some() {
+                        self.paused = pause;
+                        self.update_sink();
                     }
                 }
                 // BinkSetVolume: 32768 = normal volume (up to 65536, double).

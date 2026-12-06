@@ -157,6 +157,7 @@ pub fn build(parts: &[Part]) -> Result<(StaticMesh, Vec<String>), String> {
         indices: Vec::new(),
         materials: Vec::new(),
         material_flags: Vec::new(),
+        ps2_packets: Vec::new(),
     };
     let mut materials = Vec::new();
     for p in parts {

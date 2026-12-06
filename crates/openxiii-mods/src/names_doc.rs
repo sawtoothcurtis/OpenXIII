@@ -113,7 +113,7 @@ pub fn words_page() -> String {
     keys.push("0 … 9".into());
     keys.push("NumPad0 … NumPad9".into());
     keys.extend(["Insert", "Delete", "Home", "End", "PageUp", "PageDown"].iter().map(|s| s.to_string()));
-    out.push_str("## Key names\n\nThe setting `key = \"…\"` of a `[[shortcut]]` block (the cheat build of the game already uses F5, F6, F7 and F11).\n\n");
+    out.push_str("## Key names\n\nThe setting `key = \"…\"` of a `[[shortcut]]` block.\n\n");
     out.push_str(&format!("{}\n\n", keys.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")));
     words(
         &mut out,

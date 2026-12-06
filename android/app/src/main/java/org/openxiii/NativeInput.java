@@ -108,4 +108,29 @@ public final class NativeInput {
 
     /** Player's aim assist: 0 off, 1 on, 2 no game loaded. */
     public static native int autoAim();
+
+    /**
+     * True once when the game asks for a folder (the Extras page's INSTALL: the XIII PS2 build's
+     * folder); the files it wants from it are folderFiles, the answer goes to pickedFolderFile
+     * then pickedFolderEnd.
+     */
+    public static native boolean wantedFolderPicker();
+
+    /**
+     * The files the game wants from the chosen folder, one path per line ("SOUNDS/PS2/FIX.HX2",
+     * any case). The build is the folder chosen, or the one folder in it holding the first file.
+     */
+    public static native String folderFiles();
+
+    /**
+     * One file of folderFiles, in their order: a file descriptor the game now owns (it closes it),
+     * or -1 when the file is not there.
+     */
+    public static native void pickedFolderFile(int fd);
+
+    /**
+     * The end of the answer: chosen is false when no folder was chosen; image is the descriptor
+     * of the chosen folder's one .iso disc image, or -1.
+     */
+    public static native void pickedFolderEnd(boolean chosen, int image);
 }

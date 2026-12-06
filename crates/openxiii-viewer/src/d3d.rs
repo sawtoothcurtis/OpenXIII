@@ -136,6 +136,8 @@ struct VOut {
     @location(4) tc3: vec4<f32>,
     @location(5) tc4: vec4<f32>,
     @location(6) depth: f32,
+    // Camera-space x (with `depth`: the side of the view a fragment lies on, `set_near_cut_box`).
+    @location(7) side: f32,
 };
 
 // Coordinates of a stage: UV stream, or generated in camera space (D3DTSS_TCI_*), then
@@ -168,6 +170,18 @@ fn stage_coord(s: StageU, uv0: vec2<f32>, uv1: vec2<f32>, pc: vec3<f32>, nc: vec
     return c;
 }
 
+// A position relative to the eye (`origin`), Unreal axes, moved across the view axis so that the
+// widened projection of `view_proj` draws it where the unwidened one would (renderer.rs,
+// `near_framed`): sideways offsets scaled by `ambient.x` (the widening) up to the view depth
+// `ambient.y`, by 1 past `ambient.z`, smoothly in between. The depth is kept.
+fn near_framed(rel: vec3<f32>) -> vec3<f32> {
+    // Camera axis X (the view direction) in world space: the third row of the D3D view matrix.
+    let f = vec3<f32>(fr.view[0].z, fr.view[1].z, fr.view[2].z);
+    let depth = dot(rel, f);
+    let s = mix(fr.ambient.x, 1.0, smoothstep(fr.ambient.y, fr.ambient.z, depth));
+    return f * depth + (rel - f * depth) * s;
+}
+
 @vertex
 fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) color: vec4<f32>,
            @location(3) uv0: vec2<f32>, @location(4) uv1: vec2<f32>) -> VOut {
@@ -193,7 +207,10 @@ fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) co
     // taken relative to `origin` first: with world coordinates of several thousand units the
     // projection's depth loses the small gaps between surfaces lying against each other
     // (Direct3D cancels the camera's position in World x View, before the projection).
-    let rel = wp - fr.origin.xyz;
+    var rel = wp - fr.origin.xyz;
+    // Models the script pins next to the eye (renderer.rs, `near_framed`): only the frame
+    // uniform of their draws sets `ambient.w`.
+    if (fr.ambient.w != 0.0) { rel = near_framed(rel); }
     let org = vec4<f32>(fr.origin.x, -fr.origin.y, fr.origin.z, 1.0);
     o.pos = fr.view_proj * vec4<f32>(rel.x, -rel.y, rel.z, 0.0) + fr.view_proj * org;
     if ((bits & 512u) != 0u) {
@@ -261,6 +278,7 @@ fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) co
     if (STAGE_COUNT > 3u) { o.tc3 = stage_coord(pu.st[3], uv0, uv1, pc, nc, nl); }
     if (STAGE_COUNT > 4u) { o.tc4 = stage_coord(pu.st[4], uv0, uv1, pc, nc, nl); }
     o.depth = pc.z;
+    o.side = pc.x;
     return o;
 }
 
@@ -371,6 +389,21 @@ fn sample_fine(uv: vec2<f32>) -> vec4<f32> {
     return clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
+// PlayStation 2 maps (frame uniform fog_color.w = 1): the PS2 draws into a 16-bit frame buffer
+// (FRAME.PSM CT16S, 5 bits per channel) with dithering on (DTHE = 1): each pass's colour gets
+// the DIMX entry of its pixel (x & 3, y & 3) added, then loses its 3 low bits, and the next pass
+// reads that. DIMX as a PS2 map sets it (GS dump of the PCSX2 thread: DM00 3, DM01 -3, ...).
+// Measured there, ceiling pixel (320, 28): texture x vertex 55.5/13.0/0.9 -> frame 56/8/0, then
+// x lightmap 29.1/4.2/0 -> 24/0/0.
+fn ps2_frame(c: vec4<f32>, pos: vec4<f32>) -> vec4<f32> {
+    if (fr.fog_color.w == 0.0) { return c; }
+    let dimx = array<f32, 16>(3.0, -3.0, 2.0, -4.0, -1.0, 1.0, -2.0, 0.0, 2.0, -4.0, 3.0, -3.0, -2.0, 0.0, -1.0, 1.0);
+    let p = vec2<u32>(pos.xy);
+    let d = dimx[(p.y & 3u) * 4u + (p.x & 3u)];
+    let v = clamp(floor(c.rgb * 255.0 + 0.5) + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(255.0));
+    return vec4<f32>(floor(v / 8.0) * 8.0 / 255.0, c.a);
+}
+
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     var tex: array<vec4<f32>, 5>;
@@ -388,12 +421,20 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     let d = i.diffuse;
     let tf = pu.tfactor;
     var cur = d;
+    if (fr.fog_color.w >= 2.0) {
+        let m = u32(fr.fog_color.w);
+        if (m == 2u) { return vec4<f32>(tex[0].rgb, 1.0); }
+        if (m == 3u) { return vec4<f32>(d.rgb, 1.0); }
+        if (STAGE_COUNT > 1u) { return vec4<f32>(tex[1].rgb, 1.0); }
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     // The stages one after the other (the earlier loop, unrolled: its operations become
     // constants when the pipeline is specialized); "done" replaces its break.
     var done_flag = false;
     if (STAGE_COUNT > 0u) {
         let s = pu.st[0];
         apply_stage(0u, &done_flag, &cur, d, tex[0], tf, select(s.ops.xy, vec2<u32>(OPS0_C, OPS0_A), SPECIAL), select(s.cargs.xyz, vec3<u32>(OPS0_C0, OPS0_C1, OPS0_C2), SPECIAL), select(s.aargs.xyz, vec3<u32>(OPS0_A0, OPS0_A1, OPS0_A2), SPECIAL));
+        if (STAGE_COUNT > 1u) { cur = ps2_frame(cur, i.pos); }
     }
     if (STAGE_COUNT > 1u) {
         let s = pu.st[1];
@@ -423,8 +464,10 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     // Part of a first-person model kept behind the usual near plane while the rest of the model
-    // comes closer to the eye (light_count.w: that distance's bits, 0 = none).
-    if (pu.light_count.w != 0u && i.depth < bitcast<f32>(pu.light_count.w)) {
+    // comes closer to the eye (light_count.w: that distance's bits, 0 = none). light_count.z,
+    // when set: only inside the 4:3 picture (|x / depth| at most that tangent's bits).
+    if (pu.light_count.w != 0u && i.depth < bitcast<f32>(pu.light_count.w)
+        && (pu.light_count.z == 0u || abs(i.side) <= bitcast<f32>(pu.light_count.z) * i.depth)) {
         discard;
     }
     let bits = pu.flags.w;
@@ -438,7 +481,7 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
         let f = clamp((fog.z - i.depth) / (fog.z - fog.y), 0.0, 1.0);
         cur = vec4<f32>(mix(fc, cur.rgb, f), cur.a);
     }
-    return cur;
+    return ps2_frame(cur, i.pos);
 }
 "#;
 
@@ -586,6 +629,8 @@ struct VOut {
     @location(4) tc3: vec4<f32>,
     @location(5) tc4: vec4<f32>,
     @location(6) depth: f32,
+    // Camera-space x (with `depth`: the side of the view a fragment lies on, `set_near_cut_box`).
+    @location(7) side: f32,
 };
 
 // Coordinates of a stage: UV stream, or generated in camera space (D3DTSS_TCI_*), then
@@ -648,6 +693,18 @@ fn stage_coord(s: StageU, impact: mat4x4<f32>, index: u32, uv0: vec2<f32>, uv1: 
     return c;
 }
 
+// A position relative to the eye (`origin`), Unreal axes, moved across the view axis so that the
+// widened projection of `view_proj` draws it where the unwidened one would (renderer.rs,
+// `near_framed`): sideways offsets scaled by `ambient.x` (the widening) up to the view depth
+// `ambient.y`, by 1 past `ambient.z`, smoothly in between. The depth is kept.
+fn near_framed(rel: vec3<f32>) -> vec3<f32> {
+    // Camera axis X (the view direction) in world space: the third row of the D3D view matrix.
+    let f = vec3<f32>(fr.view[0].z, fr.view[1].z, fr.view[2].z);
+    let depth = dot(rel, f);
+    let s = mix(fr.ambient.x, 1.0, smoothstep(fr.ambient.y, fr.ambient.z, depth));
+    return f * depth + (rel - f * depth) * s;
+}
+
 @vertex
 fn vs_impacts(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) color: vec4<f32>,
            @location(3) uv0: vec2<f32>, @location(4) uv1: vec2<f32>,
@@ -676,7 +733,10 @@ fn vs_impacts(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2)
     // taken relative to `origin` first: with world coordinates of several thousand units the
     // projection's depth loses the small gaps between surfaces lying against each other
     // (Direct3D cancels the camera's position in World x View, before the projection).
-    let rel = wp - fr.origin.xyz;
+    var rel = wp - fr.origin.xyz;
+    // Models the script pins next to the eye (renderer.rs, `near_framed`): only the frame
+    // uniform of their draws sets `ambient.w`.
+    if (fr.ambient.w != 0.0) { rel = near_framed(rel); }
     let org = vec4<f32>(fr.origin.x, -fr.origin.y, fr.origin.z, 1.0);
     o.pos = fr.view_proj * vec4<f32>(rel.x, -rel.y, rel.z, 0.0) + fr.view_proj * org;
     if ((bits & 512u) != 0u) {
@@ -744,6 +804,7 @@ fn vs_impacts(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2)
     if (STAGE_COUNT > 3u) { o.tc3 = stage_coord(pu.st[3], impact, 3u, uv0, uv1, pc, nc, nl); }
     if (STAGE_COUNT > 4u) { o.tc4 = stage_coord(pu.st[4], impact, 4u, uv0, uv1, pc, nc, nl); }
     o.depth = pc.z;
+    o.side = pc.x;
     return o;
 }
 
@@ -854,6 +915,21 @@ fn sample_fine(uv: vec2<f32>) -> vec4<f32> {
     return clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
+// PlayStation 2 maps (frame uniform fog_color.w = 1): the PS2 draws into a 16-bit frame buffer
+// (FRAME.PSM CT16S, 5 bits per channel) with dithering on (DTHE = 1): each pass's colour gets
+// the DIMX entry of its pixel (x & 3, y & 3) added, then loses its 3 low bits, and the next pass
+// reads that. DIMX as a PS2 map sets it (GS dump of the PCSX2 thread: DM00 3, DM01 -3, ...).
+// Measured there, ceiling pixel (320, 28): texture x vertex 55.5/13.0/0.9 -> frame 56/8/0, then
+// x lightmap 29.1/4.2/0 -> 24/0/0.
+fn ps2_frame(c: vec4<f32>, pos: vec4<f32>) -> vec4<f32> {
+    if (fr.fog_color.w == 0.0) { return c; }
+    let dimx = array<f32, 16>(3.0, -3.0, 2.0, -4.0, -1.0, 1.0, -2.0, 0.0, 2.0, -4.0, 3.0, -3.0, -2.0, 0.0, -1.0, 1.0);
+    let p = vec2<u32>(pos.xy);
+    let d = dimx[(p.y & 3u) * 4u + (p.x & 3u)];
+    let v = clamp(floor(c.rgb * 255.0 + 0.5) + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(255.0));
+    return vec4<f32>(floor(v / 8.0) * 8.0 / 255.0, c.a);
+}
+
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     var tex: array<vec4<f32>, 5>;
@@ -871,12 +947,20 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     let d = i.diffuse;
     let tf = pu.tfactor;
     var cur = d;
+    if (fr.fog_color.w >= 2.0) {
+        let m = u32(fr.fog_color.w);
+        if (m == 2u) { return vec4<f32>(tex[0].rgb, 1.0); }
+        if (m == 3u) { return vec4<f32>(d.rgb, 1.0); }
+        if (STAGE_COUNT > 1u) { return vec4<f32>(tex[1].rgb, 1.0); }
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     // The stages one after the other (the earlier loop, unrolled: its operations become
     // constants when the pipeline is specialized); "done" replaces its break.
     var done_flag = false;
     if (STAGE_COUNT > 0u) {
         let s = pu.st[0];
         apply_stage(0u, &done_flag, &cur, d, tex[0], tf, select(s.ops.xy, vec2<u32>(OPS0_C, OPS0_A), SPECIAL), select(s.cargs.xyz, vec3<u32>(OPS0_C0, OPS0_C1, OPS0_C2), SPECIAL), select(s.aargs.xyz, vec3<u32>(OPS0_A0, OPS0_A1, OPS0_A2), SPECIAL));
+        if (STAGE_COUNT > 1u) { cur = ps2_frame(cur, i.pos); }
     }
     if (STAGE_COUNT > 1u) {
         let s = pu.st[1];
@@ -906,8 +990,10 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     // Part of a first-person model kept behind the usual near plane while the rest of the model
-    // comes closer to the eye (light_count.w: that distance's bits, 0 = none).
-    if (pu.light_count.w != 0u && i.depth < bitcast<f32>(pu.light_count.w)) {
+    // comes closer to the eye (light_count.w: that distance's bits, 0 = none). light_count.z,
+    // when set: only inside the 4:3 picture (|x / depth| at most that tangent's bits).
+    if (pu.light_count.w != 0u && i.depth < bitcast<f32>(pu.light_count.w)
+        && (pu.light_count.z == 0u || abs(i.side) <= bitcast<f32>(pu.light_count.z) * i.depth)) {
         discard;
     }
     let bits = pu.flags.w;
@@ -921,7 +1007,7 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
         let f = clamp((fog.z - i.depth) / (fog.z - fog.y), 0.0, 1.0);
         cur = vec4<f32>(mix(fc, cur.rgb, f), cur.a);
     }
-    return cur;
+    return ps2_frame(cur, i.pos);
 }
 "#;
 
@@ -963,7 +1049,7 @@ pub struct PassUniform {
     /// D3DLIGHT8 of the eight lights of FD3DRenderInterface::SetLight, four vectors
     /// each: position and type, direction and range, diffuse, (Attenuation1, cos(Phi / 2), 0, 0).
     pub lights: [[f32; 4]; 32],
-    /// x: lights enabled; w: near cut (`set_near_cut`).
+    /// x: lights enabled; z: near cut's 4:3 picture (`set_near_cut_box`); w: near cut (`set_near_cut`).
     pub light_count: [u32; 4],
     /// Fog of the drawn element's zone (DrawBits::zone_fog): x 0 frame fog, 1 this one, 2 none.
     pub zone_fog: [f32; 4],
@@ -1183,6 +1269,12 @@ impl PassUniform {
     /// Fragments closer to the eye than `distance` (camera space) are not drawn.
     pub fn set_near_cut(&mut self, distance: f32) {
         self.light_count[3] = distance.to_bits();
+    }
+
+    /// `set_near_cut` inside the 4:3 picture only: where |x| <= `tangent` × depth (camera space).
+    pub fn set_near_cut_box(&mut self, distance: f32, tangent: f32) {
+        self.light_count[3] = distance.to_bits();
+        self.light_count[2] = tangent.to_bits();
     }
 
     /// Lights enabled by SetLight (at most eight).

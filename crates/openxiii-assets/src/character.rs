@@ -27,6 +27,15 @@ pub struct CharacterModel {
     ref_normals: Vec<[f32; 3]>,
     /// First-person mesh that reaches the eye (`REACHES_EYE`).
     pub reaches_eye: bool,
+    /// First-person mesh drawn with the eye's near plane when the 4:3 picture is centred in a
+    /// wider view (`NEAR_EYE_WIDE_VIEW`).
+    pub near_eye_wide_view: bool,
+    /// Frames of this mesh's animations drawn with the prolonged arms folded
+    /// (`FOLDED_ARM_FRAMES`): (sequence, frames).
+    folded_arm_frames: &'static [(&'static str, &'static [u32])],
+    /// Vertices and points of the model before its arms were prolonged (`prolong_arms`), and
+    /// the cut point each added point continues; None: not prolonged.
+    prolonged_from: Option<(usize, usize, Vec<u16>, Vec<f32>)>,
 }
 
 /// First-person meshes whose rear end goes past the camera's near plane, up to the eye, and the
@@ -36,6 +45,25 @@ pub struct CharacterModel {
 /// past 4:3, the renderer draws the model with a closer near plane and keeps its other parts (the
 /// hands) cut at the usual one; in 4:3 nothing changes.
 pub const REACHES_EYE: &[(&str, &str)] = &[("XIIIArmes.FpsBazookaM", "XIIIMeshArmes.bazooka")];
+
+/// First-person meshes whose parts come nearer the eye than the near plane in some poses, on the
+/// sides a wider display shows past the 4:3 picture and inside it: in the shovels' swing the
+/// raised shovel and the forearms are cut open (black patches). When the 4:3 picture is centred in
+/// a wider view, the renderer draws them with the eye's near plane over the whole view, and their
+/// outline only past a few units from the eye (the outline of a forearm brushing the eye would
+/// fill a corner of the screen in black). In 4:3 and local split screen nothing changes.
+pub const NEAR_EYE_WIDE_VIEW: &[&str] = &["XIIIArmes.FpsPelleSandM", "XIIIArmes.FpsPelleSnowM"];
+
+/// First-person meshes (prolonged arms, arm_extension.rs) and the frames of their animations
+/// where the prolongation shows as a black patch: their arms stay folded onto their cuts there,
+/// as the game has them, and keep `SHOWN_LENGTH` on every other frame. Frames counted from 0.
+/// The snow shovel's Fire frame 11: the right forearm's prolongation, just under the screen's
+/// bottom edge, shows there as a black band.
+pub const FOLDED_ARM_FRAMES: &[(&str, &[(&str, &[u32])])] = &[("XIIIArmes.FpsPelleSnowM", &[("Fire", &[11])])];
+
+fn folded_arm_frames(mesh_path: &str) -> &'static [(&'static str, &'static [u32])] {
+    FOLDED_ARM_FRAMES.iter().find(|(m, _)| m.eq_ignore_ascii_case(mesh_path)).map_or(&[], |(_, f)| f)
+}
 
 fn reaches_eye(mesh_path: &str) -> bool {
     REACHES_EYE.iter().any(|(m, _)| m.eq_ignore_ascii_case(mesh_path))
@@ -105,7 +133,9 @@ impl CharacterModel {
         let ref_bases = mesh.ref_bases();
         let ref_normals = mesh.calculate_normals();
         let reaches_eye = reaches_eye(mesh_path);
-        Some(CharacterModel { mesh, anim, anim_names, mesh_bone_names, batches, batch_textures, textures, ref_bases, ref_normals, reaches_eye })
+        let near_eye_wide_view = NEAR_EYE_WIDE_VIEW.iter().any(|m| m.eq_ignore_ascii_case(mesh_path));
+        let folded_arm_frames = folded_arm_frames(mesh_path);
+        Some(CharacterModel { mesh, anim, anim_names, mesh_bone_names, batches, batch_textures, textures, ref_bases, ref_normals, reaches_eye, near_eye_wide_view, folded_arm_frames, prolonged_from: None })
     }
 
     /// Mods build only: the model of a mod's animated mesh (its animation is played through
@@ -123,11 +153,64 @@ impl CharacterModel {
         }
         let mesh_bone_names = m.bone_names.iter().enumerate().map(|(i, n)| (i as i32, n.clone())).collect();
         let ref_bases = mesh.ref_bases();
-        CharacterModel { mesh, anim: None, anim_names: Vec::new(), mesh_bone_names, batches, batch_textures, textures: m.textures.clone(), ref_bases, ref_normals, reaches_eye: false }
+        CharacterModel { mesh, anim: None, anim_names: Vec::new(), mesh_bone_names, batches, batch_textures, textures: m.textures.clone(), ref_bases, ref_normals, reaches_eye: false, near_eye_wide_view: false, folded_arm_frames: &[], prolonged_from: None }
     }
 
     pub fn vertex_count(&self) -> usize {
         self.mesh.wedges.len()
+    }
+
+    /// Length the prolonged arms are drawn with on a view alone while the model plays `sequence`
+    /// at `frame` (AnimFrame, 0 to 1 across the sequence; negative while tweening into it):
+    /// folded (0) on its `FOLDED_ARM_FRAMES`, `SHOWN_LENGTH` otherwise.
+    pub fn arm_length(&self, sequence: &str, frame: f32) -> f32 {
+        let folded = self.folded_arm_frames.iter().find(|(s, _)| s.eq_ignore_ascii_case(sequence)).is_some_and(|(s, frames)| {
+            let count = self.sequence_frames(s).unwrap_or(0) as f32;
+            // The frame the pose is nearest to.
+            frame >= 0.0 && count > 0.0 && frames.contains(&(((frame * count).round() as u32) % count as u32))
+        });
+        if folded { 0.0 } else { crate::arm_extension::SHOWN_LENGTH }
+    }
+
+    /// Number of frames of the animation sequence `name` of this model.
+    fn sequence_frames(&self, name: &str) -> Option<u32> {
+        let anim = self.anim.as_ref()?;
+        anim.sequences.iter().find(|s| self.anim_names.get(s.name as usize).is_some_and(|n| n.eq_ignore_ascii_case(name))).map(|s| s.num_frames as u32)
+    }
+
+    /// Vertices of the model's own shape, the first `vertex_count`'s: all of them, but for a
+    /// model whose arms were prolonged (`prolong_arms`), whose added vertices come last and are
+    /// left out of its bounds (its lighting stays the model's own).
+    pub fn own_vertex_count(&self) -> usize {
+        self.prolonged_from.as_ref().map_or(self.mesh.wedges.len(), |p| p.0)
+    }
+
+    /// Improved build, wide display: the arm cuts of this model prolonged (arm_extension.rs);
+    /// the new faces join the batch of the face they continue. Returns the number of cuts
+    /// prolonged.
+    pub fn prolong_arms(&mut self, settings: crate::arm_extension::Settings) -> usize {
+        let names: Vec<String> = self.mesh.bones.iter().map(|b| self.mesh_bone_names.get(&b.name).cloned().unwrap_or_default()).collect();
+        let faces_before = self.mesh.faces.len();
+        let wedges_before = self.mesh.wedges.len();
+        let points_before = self.mesh.points.len();
+        let (n, from, past) = crate::arm_extension::extend(&mut self.mesh, &|b| names.get(b).cloned().unwrap_or_default(), settings);
+        if n == 0 {
+            return 0;
+        }
+        for f in &self.mesh.faces[faces_before..] {
+            let index = self.mesh.materials.get(f.material as usize).map_or(f.material as i32, |m| m.1);
+            if let Some(k) = self.batch_textures.iter().position(|&t| t == index) {
+                self.batches[k].1.extend(f.wedges.map(|w| w as u32));
+            }
+        }
+        // The model's own points keep their normals (their shading stays the model's); the added
+        // points take those of the prolonged shape.
+        let mut normals = self.mesh.calculate_normals();
+        let kept = points_before.min(self.ref_normals.len()).min(normals.len());
+        normals[..kept].copy_from_slice(&self.ref_normals[..kept]);
+        self.ref_normals = normals;
+        self.prolonged_from = Some((wedges_before, points_before, from, past));
+        n
     }
 
     fn sequence(&self, name: &str) -> Option<usize> {
@@ -170,7 +253,20 @@ impl CharacterModel {
         let mesh = &self.mesh;
         let o = crate::level::rotation_matrix(mesh.rot_origin);
         let r = crate::level::rotation_matrix(actor.rotation);
-        let positions: Vec<[f32; 3]> = points.iter().map(|&p| actor.transform_with(&r, mesh.transform_point_with(&o, p))).collect();
+        let mut positions: Vec<[f32; 3]> = points.iter().map(|&p| actor.transform_with(&r, mesh.transform_point_with(&o, p))).collect();
+        // Prolonged arms (improved build, wide display): shortened to the length chosen in play
+        // (`arm_extension::shown_length`), then kept out of the 4:3 picture the game draws the first-person
+        // models in; folded onto their cuts while that picture is not known (and in local split
+        // screen).
+        if let Some((_, first, from, past)) = &self.prolonged_from {
+            match crate::arm_extension::view() {
+                Some(view) => {
+                    crate::arm_extension::shorten(&mut positions, *first, from, past, crate::arm_extension::shown_length());
+                    crate::arm_extension::keep_outside_picture(&mut positions, *first, from, &view, crate::arm_extension::MIN_DEPTH)
+                }
+                None => crate::arm_extension::fold(&mut positions, *first, from),
+            }
+        }
         let unit = |n: [f32; 3]| {
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
             [n[0] / l, n[1] / l, n[2] / l]
@@ -179,6 +275,16 @@ impl CharacterModel {
         // per wedge: several wedges share a point).
         #[allow(unused_mut)]
         let mut normals: Vec<[f32; 3]> = normals.iter().map(|&n| unit(actor.transform_normal_with(&r, mesh.transform_normal_with(&o, n)))).collect();
+        // An added point folded back onto its cut takes the cut's normal too, so that the outline
+        // pass (pushed along the normals) leaves the folded faces flat.
+        if let Some((_, first, from, _)) = &self.prolonged_from {
+            for (k, &c) in from.iter().enumerate() {
+                let (c, p) = (c as usize, first + k);
+                if p < positions.len() && c < positions.len() && positions[p] == positions[c] {
+                    normals[p] = normals[c];
+                }
+            }
+        }
         // Mods build only: the points held only by bones a mod hid (FirstPersonHideBones, shrunk
         // to HIDDEN_BONE_SCALE) get a zero normal, so that the outline pass does not push them
         // out (d3d::main_shader): shrunk to a point, they would still show as a black dot of the
@@ -203,6 +309,11 @@ impl CharacterModel {
     }
 
     fn place(&self, points: Vec<[f32; 3]>, actor: &MeshActor) -> Vec<Vertex> {
+        // Prolonged arms without the engine's pose: folded onto their cuts.
+        let mut points = points;
+        if let Some((_, first, from, _)) = &self.prolonged_from {
+            crate::arm_extension::fold(&mut points, *first, from);
+        }
         let posed = &self.mesh;
         let o = crate::level::rotation_matrix(posed.rot_origin);
         let r = crate::level::rotation_matrix(actor.rotation);

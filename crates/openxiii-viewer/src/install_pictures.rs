@@ -160,3 +160,29 @@ impl Running {
         self.finished.load(Ordering::Acquire)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One run per process: the pictures are remembered in memory.
+    #[test]
+    #[ignore]
+    fn install_into_folder() {
+        let (Some(game), Some(cache)) = (openxiii_package::env::var_os("OXIII_GAME"), None::<std::ffi::OsString>) else { return };
+        let (game, cache) = (PathBuf::from(game), PathBuf::from(cache));
+        openxiii_vm::select_level_page::set_art_cache(Some(cache.clone()));
+        #[cfg(windows)]
+        let modes = screen_modes();
+        #[cfg(not(windows))]
+        let modes = vec![(1920, 1080, 32)];
+        let plan = Plan::new(&game, &game.join("Video"), &cache, &modes).expect("nothing to make: the folder is not empty");
+        let steps = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        plan.run(&|| {
+            steps.fetch_add(1, Ordering::AcqRel);
+        });
+        eprintln!("INSTALL total {:.3} s, {} of {} steps", started.elapsed().as_secs_f64(), steps.load(Ordering::Acquire), plan.steps());
+        assert_eq!(steps.load(Ordering::Acquire), plan.steps());
+    }
+}

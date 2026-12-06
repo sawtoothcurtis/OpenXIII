@@ -53,7 +53,8 @@ pub struct Game {
 
 /// Prepare the same map packages for the renderer and the simulation during loading. A new VM of
 /// the game (not of a test): the game thread's rand() seeded from the clock, as the original does
-/// at every launch ([`Vm::seed_from_clock`]).
+/// at every launch ([`Vm::seed_from_clock`]). Scripted runs of the development tools (inputs or
+/// state fingerprint from the environment) keep the fixed seed, so that two runs can be compared;
 pub(crate) fn launch_seed(vm: &mut Vm) {
     vm.seed_from_clock();
 }
@@ -400,6 +401,7 @@ impl Game {
                         filter_texture: v.filter_texture.clone(),
                         force_clear: v.force_clear,
                         serial: v.serial,
+                        stretch: v.stretch,
                     })
                     .collect();
                 (format!("#{id}"), views)
@@ -575,12 +577,17 @@ pub struct Characters {
 struct SkeletalGeometry {
     placement: [u32; 12],
     bases: Option<Vec<Coords>>,
+    /// The view the pose was made for (prolonged arms, arm_extension::view).
+    view: Option<openxiii_assets::arm_extension::View>,
     vertices: std::rc::Rc<PosedVertices>,
 }
 
 /// Box of the exact pose of this view. A silhouette alone does not request it.
 struct PosedVertices {
     vertices: Vec<Vertex>,
+    /// The first vertices, those of the model's own shape, that give its bounds
+    /// (CharacterModel::own_vertex_count).
+    own: usize,
     bounds: std::cell::OnceCell<([f32; 3], [f32; 3])>,
 }
 
@@ -614,7 +621,7 @@ fn vertex_bounds(vertices: &[Vertex]) -> ([f32; 3], [f32; 3]) {
 
 impl PosedVertices {
     fn bounds(&self) -> ([f32; 3], [f32; 3]) {
-        *self.bounds.get_or_init(|| vertex_bounds(&self.vertices))
+        *self.bounds.get_or_init(|| vertex_bounds(&self.vertices[..self.own.min(self.vertices.len())]))
     }
 }
 
@@ -725,9 +732,11 @@ impl Characters {
         bases: Option<Vec<Coords>>,
     ) -> std::rc::Rc<PosedVertices> {
         let key = placement_bits(placement);
+        // Prolonged arms: their pose depends on the view's picture too.
+        let view = if model.own_vertex_count() < model.vertex_count() { openxiii_assets::arm_extension::view() } else { None };
         let mut entries = self.skeletal_geometry.borrow_mut();
         if let Some(last) = entries.get(&owner) {
-            if last.placement == key && same_bases(last.bases.as_deref(), bases.as_deref()) {
+            if last.placement == key && last.view == view && same_bases(last.bases.as_deref(), bases.as_deref()) {
                 return last.vertices.clone();
             }
         }
@@ -735,8 +744,8 @@ impl Characters {
             Some(bases) => model.vertices_bases(bases, placement),
             None => model.vertices(None, placement),
         };
-        let vertices = std::rc::Rc::new(PosedVertices { vertices, bounds: Default::default() });
-        entries.insert(owner, SkeletalGeometry { placement: key, bases, vertices: vertices.clone() });
+        let vertices = std::rc::Rc::new(PosedVertices { own: model.own_vertex_count(), vertices, bounds: Default::default() });
+        entries.insert(owner, SkeletalGeometry { placement: key, bases, view, vertices: vertices.clone() });
         vertices
     }
 
@@ -1447,7 +1456,7 @@ impl Game {
                 let model = if prop {
                     openxiii_assets::character::PropModel::load(library, mesh).map(Model::Prop)
                 } else {
-                    openxiii_assets::character::CharacterModel::load(library, mesh).map(Model::Skeletal)
+                    load_character(library, mesh).map(Model::Skeletal)
                 };
                 model.map(std::rc::Rc::new)
             })
@@ -1545,7 +1554,7 @@ impl Game {
                             let model = if prop {
                                 openxiii_assets::character::PropModel::load(library, mesh).map(Model::Prop)
                             } else {
-                                openxiii_assets::character::CharacterModel::load(library, mesh).map(Model::Skeletal)
+                                load_character(library, mesh).map(Model::Skeletal)
                             };
                             model.map(std::rc::Rc::new)
                         })
@@ -1590,6 +1599,10 @@ impl Game {
     /// Character list of the frame given to the renderer: kept (`characters_to_day`),
     /// extended at the end (`characters_add`, only the new vertices uploaded) or rebuilt.
     pub fn list_characters(&mut self, r: &mut crate::renderer::Renderer, library: &mut openxiii_package::library::Library, chars: &mut Option<Characters>, moved: &Ens<ObjId>) {
+        // Prolonged arms: the co-op players' arms are made on the level's first tick, after its
+        // loading; theirs prepared as soon as they exist (the loading picture stays up over those
+        // first frames).
+        self.prepare_players_arms(library);
         if chars.as_mut().is_some_and(|c| self.characters_to_day(c, moved)) {
             if dbg_reason() {
                 dbg_empty();
@@ -1679,6 +1692,7 @@ impl Game {
 
     /// Loads the models of the actors of `drawn_meshes`.
     pub fn characters(&self, library: &mut openxiii_package::library::Library) -> Characters {
+        self.prepare_players_arms(library);
         let mut models = Vec::new();
         let mut index: std::collections::HashMap<String, Option<usize>> = std::collections::HashMap::new();
         let mut actors = Vec::new();
@@ -1693,7 +1707,7 @@ impl Game {
                         let model = if prop {
                             openxiii_assets::character::PropModel::load(library, &mesh).map(Model::Prop)
                         } else {
-                            openxiii_assets::character::CharacterModel::load(library, &mesh).map(Model::Skeletal)
+                            load_character(library, &mesh).map(Model::Skeletal)
                         };
                         model.map(std::rc::Rc::new)
                     })
@@ -1866,7 +1880,10 @@ impl Game {
 
     /// Deferred actors (bDelayDisplay, 's deferred list): drawn after the
     /// scene, depth cleared; at 50° (DELAYED_FOV) with bSpecialDelayFov.
+    /// The viewing player's hooked grapple models get `renderer::NEAR_FRAMED` as well.
     pub fn first_person(&self, chars: &Characters) -> Vec<u8> {
+        let near = self.near_framed_actors();
+        let near_framed = |a: ObjId| if near.contains(&a) { crate::renderer::NEAR_FRAMED } else { 0 };
         chars
             .actors
             .iter()
@@ -1875,14 +1892,49 @@ impl Game {
                 if self.vm.objects[a].is_none() || removes {
                     return 0;
                 }
-                match self.vm.draw_list(a).0 {
+                let list = match self.vm.draw_list(a).0 {
                     0 => 0,
+                    // The body the left hand holds (XIIILeftHand.TheHeldBody, a HeldBody attached
+                    // to its bone) from its first frame on, whatever the character.
+                    1 if matches!(chars.models.get(model).map(|m| &**m), Some(Model::Skeletal(_))) && self.vm.is_a(a, "HeldBody") => crate::renderer::DELAYED_EYE_WHOLE,
+                    1 if matches!(chars.models.get(model).map(|m| &**m), Some(Model::Skeletal(_))) => crate::renderer::DELAYED_EYE,
                     1 => crate::renderer::DELAYED,
                     _ if matches!(chars.models.get(model).map(|m| &**m), Some(Model::Skeletal(m)) if m.reaches_eye) => crate::renderer::DELAYED_FOV_EYE,
+                    _ if matches!(chars.models.get(model).map(|m| &**m), Some(Model::Skeletal(m)) if m.near_eye_wide_view) => crate::renderer::DELAYED_FOV_NEAR,
                     _ => crate::renderer::DELAYED_FOV,
-                }
+                };
+                list | near_framed(a)
             })
             .collect()
+    }
+
+    /// The models of the viewing player's hooked grapple: the Hook item's HookMec (winch) and
+    /// HookHarn (harness), and its rope, the HookLink chain from MyLink by NextLink. HookLink.Tick
+    /// places them in front of that player's camera every frame (PlayerCalcView, about 10 units
+    /// ahead). Another player's grapple, seen from outside, is not among them.
+    fn near_framed_actors(&self) -> Vec<ObjId> {
+        let alive = |o: ObjId| self.vm.objects.get(o).is_some_and(|x| x.is_some());
+        let object = |o: ObjId, name: &str| self.vm.propr(o, name).as_object().filter(|&x| alive(x));
+        let mut out = Vec::new();
+        let Some(viewer) = self.view.and_then(|v| v.0).or(self.controller).filter(|&v| alive(v)) else { return out };
+        let pawn = if self.vm.is_a(viewer, "Controller") { object(viewer, "Pawn") } else { Some(viewer) };
+        let Some(pawn) = pawn.filter(|&p| self.vm.is_a(p, "Pawn")) else { return out };
+        // The pawn's inventory chain (Actor.Inventory, then Inventory.Inventory).
+        let mut item = object(pawn, "Inventory");
+        for _ in 0..256 {
+            let Some(i) = item else { break };
+            if self.vm.is_a(i, "Hook") {
+                out.extend(["HookMec", "HookHarn"].iter().filter_map(|p| object(i, p)));
+                let mut link = object(i, "MyLink");
+                while let Some(l) = link.filter(|l| out.len() < 1024 && !out.contains(l)) {
+                    out.push(l);
+                    link = object(l, "NextLink");
+                }
+                break;
+            }
+            item = object(i, "Inventory");
+        }
+        out
     }
 
     /// bIgnoreVignetteAlpha of each animated actor (list set aside by when
@@ -2039,6 +2091,18 @@ impl Game {
         self.vm.particle_frame(&camera.view_frame())
     }
 
+    /// Particles and trails of the frame seen from a comic panel's `camera`, after the main
+    /// view's (`particle_sprites`): the sprites face that camera.
+    pub fn particle_sprites_other_view(&mut self, camera: &crate::renderer::Camera) -> crate::renderer::ViewParticles {
+        #[cfg(feature = "mods")]
+        {
+            self.vm.mod_particle_viewer = self.view.and_then(|v| v.0).or(self.controller);
+        }
+        let (sprites, meshes) = self.vm.particle_frame_other_view(&camera.view_frame());
+        let trails = self.trail_batches(camera);
+        crate::renderer::ViewParticles { sprites, meshes, trails }
+    }
+
     /// Dynamic lights of the level (FLight::Refresh of each actor this frame).
     pub fn dyn_light_records(&self) -> Vec<openxiii_assets::model::LightRecord> {
         let out = self.vm.dyn_light_records();
@@ -2143,7 +2207,12 @@ impl Game {
                     // All the vertices of the hidden skeleton are Vertex::default().
                     ([0.0; 3], [0.0; 3])
                 } else {
-                    vertex_bounds(slice)
+                    // A model's own shape, without its prolonged arms (own_vertex_count).
+                    let own = match model {
+                        Model::Skeletal(m) => m.own_vertex_count(),
+                        Model::Prop(_) => slice.len(),
+                    };
+                    vertex_bounds(&slice[..own.min(slice.len())])
                 };
                 // Vm::actor_leaves without an intermediate list.
                 if let Value::Array(v) = self.vm.native_prop(a, Field::Leaves) {
@@ -2545,6 +2614,15 @@ impl Game {
                     // view, so it would pose only the actors that view shows and the machines differ.
                     let peek = (self.vm.lockstep_on() || (self.vm.preview_drawing && !self.vm.preview_step_drawn.contains(&a))) && !advance;
                     let bases = if peek { self.vm.peek_frame(a) } else { self.vm.get_frame(a) };
+                    if openxiii_assets::arm_extension::wanted().is_some() {
+                        openxiii_assets::arm_extension::set_view(prolonged_arms(&self.vm).and_then(|_| self.first_person_view(a)));
+                        // The prolongation's length for the frame being played (character::FOLDED_ARM_FRAMES).
+                        let length = match self.vm.mesh_insts.get(&a).and_then(|i| i.channels.first()) {
+                            Some(c) => m.arm_length(&c.sequence, c.frame),
+                            None => openxiii_assets::arm_extension::SHOWN_LENGTH,
+                        };
+                        openxiii_assets::arm_extension::set_shown_length(length);
+                    }
                     let mesh = chars.skeletal_vertices(owner, m, &placement, bases);
                     visit(owner, first, count, Some(MeshVertices::Skeletal(mesh)));
                 }
@@ -2867,6 +2945,124 @@ fn dbg_write(path_buf: &str, detail: &str) {
     }
     crate::renderer::diag(&s);
 }
+
+/// A skeletal model of the drawn actors: a first-person model gets its arm cuts prolonged when
+/// the session asks for it (`Game::prepare_first_person_models`, arm_extension.rs); otherwise
+/// the model as loaded.
+fn load_character(library: &mut openxiii_package::library::Library, mesh: &str) -> Option<openxiii_assets::character::CharacterModel> {
+    let mut model = openxiii_assets::character::CharacterModel::load(library, mesh)?;
+    if let Some(settings) = openxiii_assets::arm_extension::wanted().filter(|_| openxiii_assets::arm_extension::first_person_mesh(mesh)) {
+        model.prolong_arms(settings);
+    }
+    Some(model)
+}
+
+thread_local! {
+    /// First-person models made with prolonged arms, kept for the whole session (every level
+    /// shares them), with the settings they were made with.
+    static SESSION_FIRST_PERSON: std::cell::RefCell<(Option<openxiii_assets::arm_extension::Settings>, std::collections::HashMap<String, std::rc::Rc<Model>>)> = std::cell::RefCell::new((None, std::collections::HashMap::new()));
+}
+
+/// Packages holding the game's first-person meshes (the hands with each weapon or held thing).
+const FIRST_PERSON_PACKAGES: [&str; 2] = ["XIIIArmes", "XIIIDeco"];
+
+impl Game {
+    /// Prolonged arms: the co-op players' arms, made on the level's first tick after its
+    /// loading, prepared as soon as they exist.
+    fn prepare_players_arms(&self, library: &mut openxiii_package::library::Library) {
+        if openxiii_assets::arm_extension::wanted().is_some() && players_arms_meshes(&self.vm, "XIIIArmes.FpsBerrettaM").iter().any(|m| !self.models.borrow().contains_key(&m.to_lowercase())) {
+            self.prepare_first_person_models(library);
+        }
+    }
+
+    /// Improved build, wide display (display_format::active): the first-person arms prolonged
+    /// past their cut (arm_extension.rs). Every first-person model the game has
+    /// (FIRST_PERSON_PACKAGES, what the level references, and the co-op players' versions of
+    /// them) is made before the level's first frame, behind the loading screen, rather than the
+    /// first frame it is drawn in; made once per session and shared by the next levels. Otherwise
+    /// (faithful build, Graphics: Original) nothing changes and the models stay as the game has
+    /// them. Called after each level's `Game::new`.
+    pub fn prepare_first_person_models(&self, library: &mut openxiii_package::library::Library) {
+        let wanted = prolonged_arms(&self.vm);
+        openxiii_assets::arm_extension::set_wanted(wanted);
+        let Some(settings) = wanted else { return };
+        let t = std::time::Instant::now();
+        let mut meshes: Vec<String> = self.precache_roots().into_iter().filter(|r| !r.starts_with(['@', '#']) && openxiii_assets::arm_extension::first_person_mesh(r)).collect();
+        for package in FIRST_PERSON_PACKAGES {
+            let Some(loaded) = library.get(package) else { continue };
+            let p = &loaded.package;
+            meshes.extend(
+                (0..p.exports.len())
+                    .filter(|&i| p.export_class(i) == "SkeletalMesh")
+                    .map(|i| format!("{package}.{}", p.object_path(openxiii_package::ObjectRef::Export(i))))
+                    .filter(|m| openxiii_assets::arm_extension::first_person_mesh(m)),
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        meshes.retain(|m| seen.insert(m.to_lowercase()));
+        let coop: Vec<String> = meshes.iter().flat_map(|m| players_arms_meshes(&self.vm, m)).collect();
+        meshes.extend(coop);
+        let mut made = 0;
+        SESSION_FIRST_PERSON.with(|session| {
+            let mut session = session.borrow_mut();
+            if session.0 != Some(settings) {
+                *session = (Some(settings), std::collections::HashMap::new());
+            }
+            for mesh in meshes {
+                let key = mesh.to_lowercase();
+                if self.models.borrow().contains_key(&key) {
+                    continue;
+                }
+                let model = match session.1.get(&key) {
+                    Some(m) => m.clone(),
+                    // Only skeletal models are kept: a name that is no animated mesh is left for
+                    // the usual loading.
+                    None => match load_character(library, &mesh) {
+                        Some(m) => {
+                            made += 1;
+                            let m = std::rc::Rc::new(Model::Skeletal(m));
+                            session.1.insert(key.clone(), m.clone());
+                            m
+                        }
+                        None => continue,
+                    },
+                };
+                self.models.borrow_mut().insert(key, Some(model));
+            }
+        });
+        if made > 0 {
+            println!("prolonged arms: {made} first-person models made in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    /// The pawn a first-person model belongs to (its Instigator or Owner).
+    fn first_person_pawn(&self, a: ObjId) -> Option<ObjId> {
+        [self.vm.prop(a, "Instigator").as_object(), self.vm.prop(a, "Owner").as_object()]
+            .into_iter()
+            .flatten()
+            .find(|&p| self.vm.objects.get(p).is_some_and(|o| o.is_some()) && self.vm.is_a(p, "Pawn"))
+    }
+
+    /// How a first-person model is seen: its list's projection in the last frame of the view
+    /// being drawn and that view's 4:3 picture (arm_extension::picture); None before a view was
+    /// drawn or without a player.
+    ///
+    /// In local split screen the prolongation keeps the same shown length as on a view alone; its
+    /// views have no 4:3 first-person picture, so the whole view is taken as that picture (the
+    /// added shapes stay out of it unless deep enough, never cut open by the near plane).
+    fn first_person_view(&self, a: ObjId) -> Option<openxiii_assets::arm_extension::View> {
+        self.first_person_pawn(a)?;
+        let picture = openxiii_assets::arm_extension::picture()?;
+        let special = self.vm.draw_list(a).0 != 1;
+        let picture_x = if self.vm.local_split() { [-SPLIT_PICTURE_X, SPLIT_PICTURE_X] } else { picture.picture_x };
+        Some(openxiii_assets::arm_extension::View { projection: picture.projections[usize::from(special)], picture_x })
+    }
+}
+
+/// Half-width (normalized device units) of the picture a local split-screen view keeps the
+/// prolonged arms out of: just inside the whole view, which a full-width picture would instead
+/// mark as a 4:3 screen that keeps them folded (arm_extension::keep_outside_picture).
+const SPLIT_PICTURE_X: f32 = 0.999;
 
 /// Material of a skeletal batch: the actor's texture `skin` for it (Skins), else its own. Mods
 /// build only: a mod model's outline shell batch keeps its marker, followed by the texture its

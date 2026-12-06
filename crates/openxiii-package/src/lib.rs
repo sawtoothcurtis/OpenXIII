@@ -11,6 +11,7 @@ pub mod env;
 pub mod events;
 pub mod loadings;
 pub mod library;
+pub mod overlay;
 mod properties;
 pub use properties::*;
 
@@ -36,6 +37,10 @@ pub fn system_dir(game: &std::path::Path) -> std::path::PathBuf {
 /// `dir/name`. On a case-insensitive file system (Windows) this is always `dir/name`.
 pub fn child_any_case(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     let exact = dir.join(name);
+    // Mods build: a classic mod's file read instead of (or in addition to) the game's.
+    if let Some(file) = overlay::get().and_then(|o| o.replacement(&exact)) {
+        return file.clone();
+    }
     if exact.exists() {
         return exact;
     }
@@ -47,6 +52,17 @@ pub fn child_any_case(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         .map_or(exact, |e| e.path())
 }
 
+/// The install's main ini in `system` (its System folder): XIII.ini when present, otherwise
+/// Default.ini. XIII.exe's appInit creates XIII.ini from Default.ini on the first start, so a
+/// never-started install (a fresh GOG or Steam copy) has only Default.ini and reads it.
+pub fn system_ini(system: &std::path::Path) -> std::path::PathBuf {
+    let ini = child_any_case(system, "XIII.ini");
+    if ini.is_file() {
+        return ini;
+    }
+    child_any_case(system, "Default.ini")
+}
+
 /// `base` joined with a relative path of the game's ini files ("../Video", "..\Maps"), each part
 /// found without regard to case, as Windows opens it.
 pub fn path_any_case(base: &std::path::Path, relative: &str) -> std::path::PathBuf {
@@ -56,6 +72,40 @@ pub fn path_any_case(base: &std::path::Path, relative: &str) -> std::path::PathB
 /// The game's sound banks folder (`Sounds/PC`), each part found without regard to case.
 pub fn sounds_dir(game: &std::path::Path) -> std::path::PathBuf {
     child_any_case(&child_any_case(game, "Sounds"), "PC")
+}
+
+static BANK_OVERRIDES: std::sync::OnceLock<Vec<(String, std::path::PathBuf)>> = std::sync::OnceLock::new();
+
+/// Sound banks that replace the game's of the same name (the PlayStation 2 `.hx2` banks a mod
+/// brings for a PS2 map), set once at startup.
+pub fn set_bank_overrides(banks: Vec<(String, std::path::PathBuf)>) {
+    let _ = BANK_OVERRIDES.set(banks);
+}
+
+/// A PS2 map is loaded: the registered banks replace the game's own banks of the same name
+/// (its shared "Fix" bank) only then, so the menus and the other maps keep the game's sounds.
+static BANK_OVERRIDES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the loaded map is a PS2 map (see `bank_file`).
+pub fn set_bank_overrides_on(on: bool) {
+    BANK_OVERRIDES_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True while a PS2 map is loaded (`set_bank_overrides_on`).
+pub fn bank_overrides_on() -> bool {
+    BANK_OVERRIDES_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The file of sound bank `name`: `Sounds/PC/<name>.hxc`, or a registered replacement when the
+/// game has no bank of that name (a PS2 map's own bank) or while a PS2 map is loaded.
+pub fn bank_file(game: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let own = child_any_case(&sounds_dir(game), &format!("{name}.hxc"));
+    if let Some((_, p)) = BANK_OVERRIDES.get().into_iter().flatten().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if bank_overrides_on() || !own.is_file() {
+            return p.clone();
+        }
+    }
+    own
 }
 
 #[cfg(test)]

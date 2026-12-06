@@ -225,11 +225,16 @@ impl BspModel {
         let object = package.object_data(data, index)?;
         let export = &package.exports[index];
         let end = export.serial_offset as usize + export.serial_size as usize;
-        Self::read_native(&data[..end], object.end)
+        Self::read_native_licensee(&data[..end], object.end, package.header.licensee)
     }
 
     /// Native part of a UModel (after the properties), from `start` to the end of `data`.
     pub fn read_native(data: &[u8], start: usize) -> Result<Self> {
+        Self::read_native_licensee(data, start, 58)
+    }
+
+    /// `read_native` for a package's licensee (52: PlayStation 2, see the surfaces).
+    pub fn read_native_licensee(data: &[u8], start: usize, licensee: u16) -> Result<Self> {
         let mut r = Reader::new(data, start);
         // UPrimitive::Serialize.
         let min = vec3(&mut r)?;
@@ -273,6 +278,11 @@ impl BspModel {
                 r.u8()?;
                 let actor = r.compact()?;
                 let plane = plane(&mut r)?;
+                if licensee == 52 {
+                    // PlayStation 2: the surface's VIF display list (model.rs, Model::read).
+                    let n = r.compact()?.max(0) as usize;
+                    r.take(n)?;
+                }
                 Ok(BspSurf { material, poly_flags, brush_poly, actor, plane })
             })
             .collect::<Result<Vec<_>>>()?;

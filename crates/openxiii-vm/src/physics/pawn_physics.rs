@@ -1005,6 +1005,9 @@ impl Vm {
 
     /// APawn::physFalling: falling with air control, landing, walls.
     pub(crate) fn phys_falling(&mut self, a: ObjId, dt: f32, mut iterations: i32) {
+        if crate::improved::navigation::ladder_exit_continue(self, a, dt) {
+            return;
+        }
         let old_accel = self.native_prop(a, crate::NativeField::Acceleration).as_vector();
         let mut hit = CheckResult::new(1.0);
         self.set_last_collided_material(a, None);
@@ -1230,6 +1233,7 @@ impl Vm {
         let mut old_location = self.native_prop(a, crate::NativeField::Location).as_vector();
         self.set_lb(a, Field::JustTeleported, "bJustTeleported", false);
         let accel = self.native_prop(a, crate::NativeField::Acceleration).as_vector();
+        let accel = crate::improved::navigation::ladder_swim_accel(self, a, accel);
         let accel_dir = if is_zero(accel) { accel } else { safe_normal(accel) };
         let (speed, friction) = (self.lf(a, Field::WaterSpeed, "WaterSpeed"), self.volume_lf(a, Field::FluidFriction, "FluidFriction", 0.0) * 0.5);
         self.calc_velocity(a, accel_dir, dt, speed, friction, true, false, true);
@@ -1395,6 +1399,9 @@ impl Vm {
 
     /// APawn::physLadder.
     fn phys_ladder(&mut self, a: ObjId, dt: f32, _iterations: i32) {
+        if crate::improved::navigation::ladder_exit_continue(self, a, dt) {
+            return;
+        }
         let accel = self.native_prop(a, crate::NativeField::Acceleration).as_vector();
         let accel_dir = if is_zero(accel) {
             accel
@@ -1408,6 +1415,9 @@ impl Vm {
         let adjusted = mul(self.native_prop(a, crate::NativeField::Velocity).as_vector(), dt);
         let desired_dir = safe_normal(self.native_prop(a, crate::NativeField::Velocity).as_vector());
         self.fly_move(a, dt, adjusted, [0.0, 0.0, -1.0], desired_dir, old_location, true);
+        if self.is_live(a) {
+            crate::improved::navigation::ladder_top(self, a, dt, old_location);
+        }
     }
 
     fn is_crouched(&self, a: ObjId) -> bool {

@@ -232,7 +232,7 @@ pub extern "system" fn Java_org_openxiii_NativeInput_consoleHistory(env: *mut c_
 }
 
 /// A Java String made from `text` (JNI NewStringUTF).
-fn java_string(env: *mut c_void, text: &str) -> *mut c_void {
+pub(crate) fn java_string(env: *mut c_void, text: &str) -> *mut c_void {
     // Modified UTF-8 (JNI): the same as UTF-8 for these characters, without NUL.
     let c = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
     // JNIEnv is a pointer to the JNI function table; NewStringUTF is its entry 167.

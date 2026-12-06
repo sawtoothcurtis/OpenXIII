@@ -107,6 +107,9 @@ pub struct SaveDevice {
     /// Slots read so far (Continue, Load): the viewer drops the Select level equipment when a
     /// save is loaded (choice_level.rs).
     pub slot_reads: u32,
+    /// Mods build, the game's own device: a slot holding no level is shown empty (see
+    /// `slot_without_level`).
+    pub hide_slots_without_level: bool,
     /// Pending operations (at most 16) and their parameter (+0x110, +0x150).
     pending: Vec<(usize, i32)>,
     /// +0x64: operation finished; +0xD8: return code.
@@ -253,6 +256,19 @@ impl<'a> In<'a> {
         let n = self.compact()?;
         self.0.take(usize::try_from(n).ok()?).ok().map(|b| b.to_vec())
     }
+}
+
+/// An occupied slot whose checkpoint is empty: nothing to load.
+fn slot_without_level(slot: &[u8]) -> bool {
+    let mut r = In::new(slot);
+    if r.byte() != Some(1) {
+        return false;
+    }
+    let Some((version, _)) = r.slot_description() else { return false };
+    if version > 2 && r.slot_date().is_none() {
+        return false;
+    }
+    r.bytes().is_some_and(|data| data.is_empty())
 }
 
 /// UAudioSaver's MusicVars array when reading: compact count, then
@@ -837,7 +853,11 @@ impl Vm {
             None => d.fail(-1),
             Some(b) => {
                 // The byte read, 1 if missing: the slot is empty if it is not 1.
-                d.slot_empty = (b.first().copied().unwrap_or(1) != 1) as i32;
+                // Mods build: also empty, a slot saved with no checkpoint in it (a PlayStation 2
+                // map such as Bar fight, before its Save game was greyed): nameless, it loaded
+                // no level.
+                let levelless = d.hide_slots_without_level && d.read_at(&session_files, off, SLOT_SIZE as usize).is_some_and(|s| slot_without_level(&s));
+                d.slot_empty = (b.first().copied().unwrap_or(1) != 1 || levelless) as i32;
                 let op = d.current();
                 d.finish(op);
             }
@@ -1324,6 +1344,28 @@ mod slot_input_tests {
         assert_eq!(device.ret[OP_READ_USER_CONFIG], -1);
         assert_eq!(device.current(), OP_CHECK_CARD);
         assert!(!device.finished[OP_CHECK_CARD]);
+    }
+
+    #[test]
+    fn a_slot_without_a_level_is_shown_empty() {
+        let slot = |desc: &str, data: &[u8]| {
+            let mut s = vec![1, 3];
+            put_string(&mut s, desc);
+            s.extend_from_slice(&2026i32.to_le_bytes());
+            s.extend_from_slice(&[12, 5, 3, 26]);
+            put_bytes(&mut s, data);
+            s.resize(SLOT_SIZE as usize, 0);
+            s
+        };
+        // The bytes of the nameless slot a PlayStation 2 map wrote (Bar fight).
+        assert!(slot_without_level(&slot("", &[])));
+        assert!(!slot_without_level(&slot("Brighton Beach 1", &[0x78, 0x9c, 1])));
+        assert!(!slot_without_level(&slot("", &[0x78])), "a nameless slot with a level stays");
+        assert!(!slot_without_level(&[0u8; SLOT_SIZE as usize]), "a free slot is not one");
+        let mut v2 = vec![1, 2];
+        put_string(&mut v2, "old");
+        put_bytes(&mut v2, &[]);
+        assert!(slot_without_level(&v2), "version 2: no date");
     }
 
     #[test]

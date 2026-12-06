@@ -1,12 +1,18 @@
 package org.openxiii;
 
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -179,9 +185,141 @@ public class GameActivityXiii extends GameActivity {
             if (wanted != 0) applySurface((int) (wanted >>> 32), (int) (wanted & 0xFFFFFFFFL));
             keyboard.poll();
             updateLoadingScreen();
+            boolean pick;
+            try {
+                pick = NativeInput.wantedFolderPicker();
+            } catch (UnsatisfiedLinkError e) {
+                pick = false;
+            }
+            if (pick) pickFolder();
             handler.postDelayed(this, 200);
         }
     };
+
+    /** Request code of the system's folder picker opened for the game. */
+    private static final int PICK_FOLDER = 13;
+
+    /** The system's folder picker, for a folder the game reads where it is (never copied). */
+    private void pickFolder() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        try {
+            startActivityForResult(i, PICK_FOLDER);
+        } catch (ActivityNotFoundException e) {
+            NativeInput.pickedFolderEnd(false, -1);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != PICK_FOLDER) {
+            super.onActivityResult(requestCode, resultCode, data);
+            return;
+        }
+        final Uri tree = resultCode == RESULT_OK && data != null ? data.getData() : null;
+        if (tree == null) {
+            NativeInput.pickedFolderEnd(false, -1);
+            return;
+        }
+        // The provider's queries may be slow (a memory card): off the interface's thread.
+        new Thread(() -> answerFolder(tree), "pick-folder").start();
+    }
+
+    /**
+     * Gives the game the files it wants from the chosen folder `tree` (NativeInput.folderFiles):
+     * from the folder itself when it holds the first one, else from the one folder in it that
+     * does; with neither, the folder's one .iso image.
+     */
+    private void answerFolder(Uri tree) {
+        String[] wanted = NativeInput.folderFiles().split("\n");
+        DocumentFolder root = new DocumentFolder(tree, DocumentsContract.getTreeDocumentId(tree));
+        DocumentFolder build = null;
+        if (root.child(wanted[0]) != null) {
+            build = root;
+        } else {
+            for (String[] c : root.children()) {
+                if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(c[2])) continue;
+                DocumentFolder inner = new DocumentFolder(tree, c[0]);
+                if (inner.child(wanted[0]) != null) {
+                    if (build != null) {
+                        build = null;
+                        break;
+                    }
+                    build = inner;
+                }
+            }
+        }
+        int image = -1;
+        if (build != null) {
+            for (String path : wanted) NativeInput.pickedFolderFile(build.open(path));
+        } else {
+            String found = null;
+            int images = 0;
+            for (String[] c : root.children()) {
+                if (c[1].toLowerCase(java.util.Locale.ROOT).endsWith(".iso") && !DocumentsContract.Document.MIME_TYPE_DIR.equals(c[2])) {
+                    images++;
+                    found = c[0];
+                }
+            }
+            if (images == 1) image = root.openDocument(found);
+        }
+        NativeInput.pickedFolderEnd(true, image);
+    }
+
+    /** A folder of a tree the player chose (Storage Access Framework), by its document id. */
+    private final class DocumentFolder {
+        final Uri tree;
+        final String id;
+
+        DocumentFolder(Uri tree, String id) {
+            this.tree = tree;
+            this.id = id;
+        }
+
+        /** Its entries: document id, display name, MIME type. */
+        java.util.List<String[]> children() {
+            java.util.List<String[]> out = new java.util.ArrayList<>();
+            Uri uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
+            String[] columns = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+            };
+            try (Cursor c = getContentResolver().query(uri, columns, null, null, null)) {
+                while (c != null && c.moveToNext()) out.add(new String[] {c.getString(0), c.getString(1), c.getString(2)});
+            } catch (Exception e) {
+                // An unreadable folder has no entries.
+            }
+            return out;
+        }
+
+        /** The id of its entry named `name` (any case), or null. */
+        String child(String name) {
+            for (String[] c : children()) {
+                if (c[1] != null && c[1].equalsIgnoreCase(name)) return c[0];
+            }
+            return null;
+        }
+
+        /** The file at `path` ("SOUNDS/PS2/FIX.HX2", any case) opened for reading, or -1. */
+        int open(String path) {
+            String doc = id;
+            for (String part : path.split("/")) {
+                doc = new DocumentFolder(tree, doc).child(part);
+                if (doc == null) return -1;
+            }
+            return openDocument(doc);
+        }
+
+        /** The document `doc` of the tree opened for reading, or -1. */
+        int openDocument(String doc) {
+            try {
+                ParcelFileDescriptor p = getContentResolver().openFileDescriptor(DocumentsContract.buildDocumentUriUsingTree(tree, doc), "r");
+                return p == null ? -1 : p.detachFd();
+            } catch (Exception e) {
+                return -1;
+            }
+        }
+    }
 
     /**
      * The game image becomes w × h pixels (a resolution of the game's Video menu), shown as a

@@ -209,6 +209,35 @@ impl Model {
         Ok(Self::read_pos(package, data, index)?.0)
     }
 
+    /// PlayStation 2 models (licensee 52): each surface's VIF display list, in surface order
+    /// (empty for other packages).
+    pub fn ps2_surface_lists(package: &Package, data: &[u8], index: usize) -> Result<Vec<Vec<u8>>> {
+        if package.header.licensee != 52 {
+            return Ok(Vec::new());
+        }
+        let object = package.object_data(data, index)?;
+        let export = &package.exports[index];
+        let end = export.serial_offset as usize + export.serial_size as usize;
+        let mut r = Reader::new(&data[..end], object.end);
+        r.take(25 + 16 + 8)?;
+        let n = r.compact()?.max(0) as usize;
+        r.take(n * 12)?;
+        let n = r.compact()?.max(0) as usize;
+        r.take(n * 12)?;
+        let n = r.compact()?.max(0) as usize;
+        r.take(n * 70)?;
+        let mut out = Vec::new();
+        for _ in 0..r.compact()? {
+            r.compact()?;
+            r.take(4 + 12 + 1)?;
+            r.compact()?;
+            r.take(16)?;
+            let n = r.compact()?.max(0) as usize;
+            out.push(r.take(n)?.to_vec());
+        }
+        Ok(out)
+    }
+
     /// `read`, with the position where reading ends (the serializer test checks that it
     /// lands on the end of the object, like UModel::Serialize).
     pub fn read_pos(package: &Package, data: &[u8], index: usize) -> Result<(Self, usize)> {
@@ -252,6 +281,12 @@ impl Model {
                 let lightmap_texture = r.u8()?;
                 let actor = r.compact()?;
                 let plane = vec4(&mut r)?;
+                if package.header.licensee == 52 {
+                    // PlayStation 2 packages (licensee 52): each surface carries its own
+                    // pre-built VIF display list (TArray<BYTE>), unused here.
+                    let n = r.compact()?.max(0) as usize;
+                    r.take(n)?;
+                }
                 Ok(Surf { material, poly_flags, base, normal, texture_u, texture_v, light_map, brush_poly, actor, plane, lightmap_texture })
             })
             .collect::<Result<Vec<_>>>()?;

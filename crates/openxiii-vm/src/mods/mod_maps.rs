@@ -25,6 +25,34 @@ pub fn mod_maps() -> Vec<(String, PathBuf)> {
     MOD_FILES.get().into_iter().flatten().filter(|(_, p)| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("unr"))).cloned().collect()
 }
 
+/// The script packages (.u) the mods bring next to their maps, in mod order. They are loaded
+/// after the game's own: their classes keep a short name only when the game has none of that
+/// name (a map's class the game lacks, such as those of a PS2 map).
+pub fn mod_script_packages() -> Vec<PathBuf> {
+    MOD_FILES.get().into_iter().flatten().filter(|(_, p)| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("u"))).map(|(_, p)| p.clone()).collect()
+}
+
+/// The maps brought by the classic XIII mods turned on and added to the game folder by mods left
+/// on (names), set once at startup (mod_setup.rs).
+static MORE_MAPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Records the maps of the classic mods and of the game folder's mods (first call wins).
+pub fn set_more_maps(names: Vec<String>) {
+    let _ = MORE_MAPS.set(names);
+}
+
+/// The names of every map a mod turned on brings, in mod order, each once: the mods' own maps
+/// (mod.toml mods), then those of the classic mods and of the game folder's mods.
+pub fn mod_map_names() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in mod_maps().into_iter().map(|(n, _)| n).chain(MORE_MAPS.get().into_iter().flatten().cloned()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 use crate::{NativeField as Field, Vm};
 
 /// One save point of a map.
@@ -448,6 +476,12 @@ pub(crate) fn map_collisions(game: &Path, files: &[(String, PathBuf)]) -> Vec<St
             .map(|d| game.join(d).join(format!("{name}.{ext}")))
             .find(|p| p.is_file());
         if let Some(g) = game_file {
+            // A PlayStation 2 package replaces the game's on purpose, on a PS2 map only (library.rs, set_ps2_map).
+            let ps2 = std::fs::read(path).ok().is_some_and(|d| d.len() >= 8 && d[..4] == [0xC1, 0x83, 0x2A, 0x9E] && u16::from_le_bytes([d[6], d[7]]) == 52);
+            if ps2 {
+                out.push(format!("{} (PlayStation 2) is used instead of {} on its PS2 map only", path.display(), g.display()));
+                continue;
+            }
             out.push(format!("warning: {} has the name of a file of the game ({}): the game's file is used; rename the mod's", path.display(), g.display()));
         }
     }

@@ -1047,7 +1047,19 @@ impl Vm {
     }
 
     pub fn particle_frame(&mut self, view: &pa::ViewFrame) -> (Vec<SpriteBatch>, Vec<MeshBatch>) {
-        let lockstep_drawing = self.lockstep.as_ref().is_some_and(|l| l.drawing());
+        self.particle_frame_with(view, false)
+    }
+
+    /// Particles of the frame seen from another camera of the same frame (a comic panel's
+    /// URenderTargetMaterial::Update): USpriteEmitter::FillVertexBuffer orients the sprites
+    /// with the CameraToWorld of the scene being rendered, so each view fills its own vertices.
+    /// The main view's drawing already happened this frame: the emitters' state is only read.
+    pub fn particle_frame_other_view(&mut self, view: &pa::ViewFrame) -> (Vec<SpriteBatch>, Vec<MeshBatch>) {
+        self.particle_frame_with(view, true)
+    }
+
+    fn particle_frame_with(&mut self, view: &pa::ViewFrame, other_view: bool) -> (Vec<SpriteBatch>, Vec<MeshBatch>) {
+        let lockstep_drawing = other_view || self.lockstep.as_ref().is_some_and(|l| l.drawing());
         let mut out = Vec::new();
         let mut meshes = Vec::new();
         if !self.particles.render_actors_valid.get() {

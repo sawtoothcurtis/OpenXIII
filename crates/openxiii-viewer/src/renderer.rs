@@ -78,6 +78,25 @@ pub struct TargetView {
     pub force_clear: Option<[u8; 4]>,
     /// Number of the Update call: a new number renders the view again.
     pub serial: u64,
+    /// Horizontal to vertical tangent ratio beyond the rectangle's own (1 for the game's views).
+    pub stretch: f32,
+}
+
+/// Particles, particle meshes and trails of one view (`Renderer::render_target`).
+pub struct ViewParticles {
+    pub sprites: Vec<openxiii_vm::particles::SpriteBatch>,
+    pub meshes: Vec<openxiii_vm::particles::MeshBatch>,
+    pub trails: Vec<openxiii_vm::trail_render::TrailBatch>,
+}
+
+/// Particle geometry of one view: buffers, batches, indices in pass order.
+#[derive(Default)]
+struct ParticleSet {
+    particles: Option<(Geometry, Vec<ParticleBatch>)>,
+    free: Option<Geometry>,
+    indices: Vec<u32>,
+    packed_buffer: Option<wgpu::Buffer>,
+    packed_active: bool,
 }
 
 /// Clipping planes of the engine's projection (5 and 65536).
@@ -109,6 +128,105 @@ pub const DELAYED_FOV_EYE: u8 = 3;
 /// changes: x, y and w (what lands where on the screen) stay bit for bit those of `NEAR_PLANE`,
 /// so the 4:3 picture is untouched and the wider sides show the part that was cut away.
 const NEAR_PLANE_EYE: f32 = 0.5;
+/// `DELAYED` animated model (the left hand and the body it holds, XIIILeftHand): same projection,
+/// with the near plane at `NEAR_PLANE_EYE` when the 4:3 first-person picture is centred in a wider
+/// view (`first_person_4_3`). Inside that picture it is still cut at `NEAR_PLANE` (in the shader,
+/// `set_near_cut_box`), as in the game; past it, the parts closer than `NEAR_PLANE` (the head of a
+/// hostage, next to the eye) are drawn whole instead of showing their inside.
+pub const DELAYED_EYE: u8 = 4;
+/// `DELAYED_EYE` model that is the body the left hand holds (HeldBody: a hostage or a corpse, any
+/// character's mesh): the eye's near plane over the whole wide view, inside the 4:3 picture too,
+/// for the whole take, so that its head next to the eye is always drawn whole. In a 4:3 view and
+/// in the faithful build it is drawn exactly as `DELAYED_EYE`.
+pub const DELAYED_EYE_WHOLE: u8 = 5;
+/// `DELAYED_FOV` model (character::NEAR_EYE_WIDE_VIEW): same projection, with the near plane at
+/// `NEAR_PLANE_EYE` over the whole view when the 4:3 first-person picture is centred in a wider
+/// view, and in a local split-screen view, its outline cut at `OUTLINE_NEAR_EYE` there. Elsewhere (a
+/// 4:3 view alone, the comic panels, a camera's view) drawn as `DELAYED_FOV`.
+pub const DELAYED_FOV_NEAR: u8 = 6;
+/// Nearest depth of a `DELAYED_FOV_NEAR` model's outline: a forearm brushing the eye would show
+/// the back of its outline shell, a black band across the screen's corner. Past it, the hands
+/// and the shovel keep their outline.
+const OUTLINE_NEAR_EYE: f32 = 6.0;
+/// Flag added to a rank's `Game::first_person` value: one of the viewing player's hooked
+/// grapple models (the winch, the harness and the rope's links, which HookLink.Tick places in
+/// front of the camera every frame). They are drawn with the scene, not deferred; with the
+/// Enhancements page's wider field of view they keep, next to the eye, the framing of the
+/// game's own angle (`near_framed_params`), and join the widened scene further away.
+pub const NEAR_FRAMED: u8 = 0x80;
+/// View depths (camera space, world units) up to which `NEAR_FRAMED` models are drawn as with
+/// the game's own angle, and past which as the widened scene; smooth in between. The winch and
+/// the harness stand about 10 units in front of the eye, the rope's links are 100 units long.
+const NEAR_FRAMED_DEPTHS: [f32; 2] = [15.0, 100.0];
+
+/// Frame uniform `ambient` of the `NEAR_FRAMED` draws (d3d.rs, `near_framed`) in a view the
+/// Enhancements page widens by `widen` (display_format::world_widen): that factor, the two
+/// depths of `NEAR_FRAMED_DEPTHS`, and 1 (on). None without a widening: those draws then keep
+/// the scene's own frame, as before.
+fn near_framed_params(widen: Option<f32>) -> Option<[f32; 4]> {
+    let u = widen.filter(|u| u.is_finite() && *u > 0.0 && (u - 1.0).abs() > 1e-6)?;
+    Some([u, NEAR_FRAMED_DEPTHS[0], NEAR_FRAMED_DEPTHS[1], 1.0])
+}
+
+/// The shader's `near_framed` (d3d.rs) on the CPU: `rel` (from the eye, Unreal axes) moved
+/// across the view direction `forward` by the blend of `params`.
+#[cfg(test)]
+fn near_framed_offset(rel: [f32; 3], forward: [f32; 3], params: [f32; 4]) -> [f32; 3] {
+    let depth = dot(rel, forward);
+    let t = ((depth - params[1]) / (params[2] - params[1])).clamp(0.0, 1.0);
+    let s = params[0] + (1.0 - params[0]) * (t * t * (3.0 - 2.0 * t));
+    [0, 1, 2].map(|k| forward[k] * depth + (rel[k] - forward[k] * depth) * s)
+}
+
+#[test]
+fn near_framed_models_keep_the_game_angle_next_to_the_eye() {
+    // 1920 x 1080, FovAngle 85: Hor+ (a 4:3 window of the same height), then the Enhancements
+    // page's 110 on top of it.
+    let aspect = 16.0f32 / 9.0;
+    let hor = aspect * 0.75;
+    let tan = (85f32.to_radians() / 2.0).tan();
+    let widen = (110f32.to_radians() / 2.0).tan() / tan;
+    let params = near_framed_params(Some(widen)).expect("a widened view blends its models next to the eye");
+    assert_eq!(near_framed_params(None), None, "no widening: the scene's own frame");
+    assert_eq!(near_framed_params(Some(1.0)), None);
+    let camera = Camera { position: [1200.0, -340.0, 1615.0], yaw: 37.0, pitch: 24.0, roll: 0.0 };
+    let fov_y = |k: f32| 2.0 * (tan * k / aspect).atan();
+    let widened = Renderer::frame_uniform(&camera, fov_y(hor * widen), aspect, NEAR_PLANE, FAR_PLANE, None);
+    let game = Renderer::frame_uniform(&camera, fov_y(hor), aspect, NEAR_PLANE, FAR_PLANE, None);
+    let [x, y, z] = camera.axes();
+    // The shader reads the view direction from the D3D view matrix's third row.
+    for k in 0..3 {
+        assert!((widened.view[k * 4 + 2] - x[k]).abs() < 1e-6);
+    }
+    // Normalised device coordinates of a point given from the eye, as vs_main projects it.
+    let ndc = |u: &FrameUniform, rel: [f32; 3]| {
+        let p = [rel[0] + camera.position[0], -(rel[1] + camera.position[1]), rel[2] + camera.position[2], 1.0];
+        let c: [f32; 4] = std::array::from_fn(|r| (0..4).map(|k| u.view_proj[k][r] * p[k]).sum());
+        [c[0] / c[3], c[1] / c[3]]
+    };
+    // Where HookLink.Tick puts the winch (10 ahead, 6 to the left, 8.5 down), then further along.
+    let at = |depth: f32| [0, 1, 2].map(|k| x[k] * depth - y[k] * 6.0 - z[k] * 8.5);
+    let near = at(10.0);
+    let moved = near_framed_offset(near, x, params);
+    assert!((dot(moved, x) - 10.0).abs() < 1e-4, "the depth is kept");
+    let (kept, before, now) = (ndc(&game, near), ndc(&widened, near), ndc(&widened, moved));
+    assert!((now[0] - kept[0]).abs() < 1e-4 && (now[1] - kept[1]).abs() < 1e-4, "next to the eye as with the game's angle: {now:?} against {kept:?}");
+    assert!((before[0] - kept[0]).abs() > 0.05, "the widened view alone moves it: {before:?} against {kept:?}");
+    // Far away: the widened scene, untouched.
+    let far = at(400.0);
+    let (a, b) = (ndc(&widened, near_framed_offset(far, x, params)), ndc(&widened, far));
+    assert!((a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6, "{a:?} against {b:?}");
+    // In between, the rope goes from one to the other without a jump.
+    let mut last = ndc(&widened, near_framed_offset(at(10.0), x, params));
+    for k in 101..=1500 {
+        let d = k as f32 * 0.1;
+        let p = ndc(&widened, near_framed_offset(at(d), x, params));
+        assert!((p[0] - last[0]).abs() < 0.05 && (p[1] - last[1]).abs() < 0.05, "depth {d}: {p:?} after {last:?}");
+        last = p;
+    }
+    // The shader does the same (d3d.rs).
+    assert!(d3d::SHADER.contains("fn near_framed(") && d3d::SHADER.contains("{ rel = near_framed(rel); }"));
+}
 
 /// Size (texels) of XIII's render textures: RenderTargetMaterial USize = VSize = 256 (class
 /// values), AllocRect's grid (32 × 32 cells of 8) and the comic panels
@@ -857,6 +975,28 @@ fn perspective_rh(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat {
     [[f / aspect, 0.0, 0.0, 0.0], [0.0, f, 0.0, 0.0], [0.0, 0.0, far / (near - far), -1.0], [0.0, 0.0, near * far / (near - far), 0.0]]
 }
 
+/// Half-width of the 4:3 first-person picture centred in a view `k` times wider than 4:3, as a
+/// tangent in camera space (|x| / depth): its edges land at ±1 / k in normalised device units.
+fn picture_4_3_tangent(fov_y: f32, aspect: f32, k: f32) -> f32 {
+    (fov_y / 2.0).tan() * aspect / k
+}
+
+#[test]
+fn picture_4_3_tangent_is_the_edge_of_the_4_3_picture() {
+    for (w, h) in [(1920.0f32, 1200.0f32), (1920.0, 1080.0), (2560.0, 1080.0), (3840.0, 1080.0)] {
+        let (aspect, k) = (w / h, w / h * 0.75);
+        let fov_y = 2.0 * (0.75f32).atan();
+        let p = perspective_rh(fov_y, aspect, NEAR_PLANE_EYE, FAR_PLANE);
+        let t = picture_4_3_tangent(fov_y, aspect, k);
+        // A point at depth 10 on the edge (camera looking down -z): x / w in clip space.
+        let (x, z) = (t * 10.0, -10.0);
+        let ndc = (p[0][0] * x) / (p[2][3] * z);
+        assert!((ndc - 1.0 / k).abs() < 1e-5, "{w}x{h}: {ndc} against {}", 1.0 / k);
+        // The 4:3 picture's pixels: (2 / k) / 2 of the width, i.e. the height × 4 / 3.
+        assert!(((ndc * w / 2.0) - h * 4.0 / 6.0).abs() < 0.01);
+    }
+}
+
 /// A projection `m` moved by `lens` in normalised device units (an off-centre projection: the
 /// picture slides, nothing turns).
 fn lens_shifted(m: Mat, lens: [f32; 2]) -> Mat {
@@ -973,6 +1113,8 @@ struct Dynamic {
     owners: Vec<usize>,
     /// bDelayDisplay actors (weapon, hands): `DELAYED` or `DELAYED_FOV`, otherwise 0.
     overlay: Vec<u8>,
+    /// `NEAR_FRAMED` ranks of the view.
+    near_framed: Vec<bool>,
     /// bIgnoreVignetteAlpha actors.
     ignore_vignette: Vec<bool>,
     /// Shadow silhouette vertices (AShadowProjector::UpdateShadow): pose of each actor
@@ -1022,6 +1164,10 @@ struct CanvasBatch {
     enlarged: bool,
     /// Font letters (HudDraw::Tile `glyph`), with or without POINT.
     glyph: bool,
+    /// Improved build: every primitive (font letters excepted) shows at most one copy of its
+    /// texture (texture coordinates within 0..1), read clamped (clamp_single_copy_canvas). Always
+    /// false otherwise.
+    single_copy: bool,
 }
 
 #[path="refresh_ambient.rs"]
@@ -1133,6 +1279,8 @@ struct DrawCmd {
     sorted: bool,
     /// 0: scene; `DELAYED` or `DELAYED_FOV`: actor drawn after the scene.
     overlay: u8,
+    /// Scene draw of a `NEAR_FRAMED` model: with `near_frame_group` while the view is widened.
+    near_framed: bool,
     /// bIgnoreVignetteAlpha actor set aside (UseVignetteHighlight): drawn after the filter.
     vignette: bool,
     /// Canvas primitive, drawn after the scene in emission order.
@@ -1262,6 +1410,40 @@ fn merge_particles_image(_image: u32) -> bool {
 
 /// The box comes from the vertices actually uploaded, not from the actor's box. A missing or
 /// non-finite box, a deferred batch (other FOV), or a batch visible from the sky stays drawn.
+/// Moves the vertices of a flat mesh that lie on its outer edge (the smallest or largest X or Y
+/// of `base`, its unmoved local positions) `reach` units further out, in X and Y only: the waved
+/// height and every other vertex are kept.
+fn push_out_edge(local: &mut [[f32; 3]], base: &[[f32; 3]], reach: f32) {
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in base {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    for (v, p) in local.iter_mut().zip(base) {
+        for k in 0..2 {
+            if p[k] <= lo[k] {
+                v[k] -= reach;
+            } else if p[k] >= hi[k] {
+                v[k] += reach;
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_outer_edge_of_the_sea_is_pushed_out() {
+    let base: Vec<[f32; 3]> = (0..9).map(|i| [(i % 3) as f32 * 10.0, (i / 3) as f32 * 10.0, 0.0]).collect();
+    let mut local: Vec<[f32; 3]> = base.iter().map(|p| [p[0], p[1], 2.5]).collect();
+    push_out_edge(&mut local, &base, 100.0);
+    assert_eq!(local[4], [10.0, 10.0, 2.5], "the middle vertex stays");
+    assert_eq!(local[0], [-100.0, -100.0, 2.5], "a corner goes out on both axes");
+    assert_eq!(local[1], [10.0, -100.0, 2.5]);
+    assert_eq!(local[5], [120.0, 10.0, 2.5]);
+    assert_eq!(local[8], [120.0, 120.0, 2.5]);
+}
+
 fn particle_outside_view(bounds: Option<&target_clip::Bounds>, delayed: u8, outside_sky: bool, clip: &target_clip::TargetClip) -> bool {
     if delayed != 0 { return false; }
     bounds.is_some_and(|b| {
@@ -1328,7 +1510,7 @@ fn target_polygons_use_each_real_camera_without_changing_prior_or_delayed_draws(
     };
     let clip = target_clip::TargetClip { scene: frustum(0.), sky: Some(frustum(180.)) };
     let command = DrawCmd { opaque_first: false, pipeline: 0, pass_offset: 0, bind: 0, which: Which::Projectors, first_index: 0, index_count: 6,
-        sorted: true, overlay: 0, vignette: false, canvas: false, segment: 0, order: -1, light_sky: None, outside_sky: false };
+        sorted: true, overlay: 0, near_framed: false, vignette: false, canvas: false, segment: 0, order: -1, light_sky: None, outside_sky: false };
     let front = target_clip::Bounds::from_world([[10., -2., 0.], [11., 2., 0.]]);
     let back = target_clip::Bounds::from_world([[-10., -2., 0.], [-11., 2., 0.]]);
     let outside = target_clip::Bounds::from_world([[0., 25., 0.], [0., 26., 0.]]);
@@ -1502,6 +1684,7 @@ impl CommandAssembly {
                     && p.which == c.which
                     && p.sorted == c.sorted
                     && p.overlay == c.overlay
+                    && p.near_framed == c.near_framed
                     && p.vignette == c.vignette
                     && p.canvas == c.canvas
                     && p.segment == c.segment
@@ -1550,7 +1733,7 @@ fn stable_draw_order_and_shared_uniforms() {
     let stride = PASS_STRIDE as u32;
     let command = |sorted, order, first_index, src: u32| DrawCmd { opaque_first: false,
         pipeline: 0, pass_offset: src * stride, bind: 0, which: Which::World,
-        first_index, index_count: 3, sorted, overlay: 0, vignette: false,
+        first_index, index_count: 3, sorted, overlay: 0, near_framed: false, vignette: false,
         canvas: false, segment: 0, order, light_sky: None, outside_sky: false,
     };
     let mut commands = vec![
@@ -1582,7 +1765,7 @@ fn neighbouring_identical_uniforms_share_one_slot() {
     // Textures differing from one draw to the next: no merge, only the uniforms count.
     let command = |bind, first_index, src: u32| DrawCmd { opaque_first: false,
         pipeline: 0, pass_offset: src * stride, bind, which: Which::World,
-        first_index, index_count: 3, sorted: false, overlay: 0, vignette: false,
+        first_index, index_count: 3, sorted: false, overlay: 0, near_framed: false, vignette: false,
         canvas: false, segment: 0, order: 0, light_sky: None, outside_sky: false,
     };
     let make = || vec![command(0, 0, 0), command(1, 6, 2), command(0, 12, 1), command(1, 18, 0)];
@@ -1610,7 +1793,7 @@ fn packed_particle_indices_preserve_every_pass_and_canvas_order() {
     let stride = PASS_STRIDE as u32;
     let command = |first_index, sorted, order| DrawCmd { opaque_first: false,
         pipeline: 0, pass_offset: 0, bind: 0, which: Which::Particles,
-        first_index, index_count: 3, sorted, overlay: 0, vignette: false,
+        first_index, index_count: 3, sorted, overlay: 0, near_framed: false, vignette: false,
         canvas: false, segment: 0, order, light_sky: None, outside_sky: true,
     };
     let original_indices: Vec<u32> = (0..300).collect();
@@ -1678,7 +1861,7 @@ fn packed_particle_indices_preserve_every_pass_and_canvas_order() {
 #[test]
 fn packed_particle_indices_reject_bad_ranges_without_changing_commands() {
     let c = DrawCmd { opaque_first: false, pipeline: 0, pass_offset: 0, bind: 0, which: Which::Particles,
-        first_index: 9, index_count: 3, sorted: false, overlay: 0, vignette: false,
+        first_index: 9, index_count: 3, sorted: false, overlay: 0, near_framed: false, vignette: false,
         canvas: false, segment: 0, order: 0, light_sky: None, outside_sky: true };
     let mut commands = vec![c, DrawCmd { first_index: u32::MAX, ..c }];
     assert!(!CommandAssembly::default().pack_particles(&mut commands, &[0, 1, 2]));
@@ -1756,9 +1939,19 @@ pub struct Renderer {
     /// Uniforms of the first-person models that reach the eye (`DELAYED_FOV_EYE`).
     overlay_eye_frame_buffer: wgpu::Buffer,
     overlay_eye_frame_group: wgpu::BindGroup,
+    /// `DELAYED_FOV_NEAR` models in a local split-screen view: the first-person view's projection with
+    /// the eye's near plane.
+    overlay_near_frame_buffer: wgpu::Buffer,
+    overlay_near_frame_group: wgpu::BindGroup,
     /// bDelayDisplay models with the camera's own projection (`DELAYED`), from `overlay_camera`.
     delayed_frame_buffer: wgpu::Buffer,
     delayed_frame_group: wgpu::BindGroup,
+    /// `DELAYED_EYE` models: `delayed_frame_buffer`'s, with the eye's near plane in a wide view.
+    delayed_eye_frame_buffer: wgpu::Buffer,
+    delayed_eye_frame_group: wgpu::BindGroup,
+    /// The scene's uniforms for the `NEAR_FRAMED` models, with `near_framed_params` in `ambient`.
+    near_frame_buffer: wgpu::Buffer,
+    near_frame_group: wgpu::BindGroup,
     /// Uniforms of the sky zone view (FSkySceneNode).
     sky_frame_buffer: wgpu::Buffer,
     sky_frame_group: wgpu::BindGroup,
@@ -1857,6 +2050,9 @@ pub struct Renderer {
     particle_indices: Vec<u32>,
     particle_packed_buffer: Option<wgpu::Buffer>,
     particle_packed_active: bool,
+    /// Particle buffers of the comic panel views, swapped with the main view's while a panel is
+    /// rendered: each panel orients the sprites towards its own camera, the main view's stay.
+    target_particles: ParticleSet,
     /// Weather (DrawRndCubeSpr): point sprites as quads, texture, mask.
     weather: Option<(Geometry, String, bool, u32)>,
     /// Rain and snow buffers while nothing falls (made at load, kept between showers).
@@ -1890,6 +2086,8 @@ pub struct Renderer {
     z_bias: u8,
     /// Passes pushed by push_pass: bIgnoreVignetteAlpha actor set aside.
     push_vignette: bool,
+    /// The actor whose passes are being pushed is `NEAR_FRAMED` (`DrawCmd::near_framed`).
+    push_near_framed: bool,
     /// Rank of the added passes (DrawCmd::order).
     push_order: i64,
     /// Sort rank of the terrain's layers in this view (sorted, alpha-blended layers): its projectors are drawn right after it.
@@ -1951,6 +2149,8 @@ pub struct Renderer {
     target_scale: u32,
     /// Side of the screen effects' scene texture (`fx_scene_side`).
     fx_side: u32,
+    /// The zone flash's halo scene (`take_halo_scene`).
+    fx_low: Option<crate::screen_fx::ScreenFxRenderer>,
     /// Mods build only: generation of the scripts' texture changes on scenery actors already
     /// taken into the world batches' materials.
     #[cfg(feature = "mods")]
@@ -2064,6 +2264,18 @@ pub struct Renderer {
     /// window (a split-screen view wider than `overlay_aspect_cap`): `DELAYED_FOV_EYE`
     /// models get the closer near plane (set by `update_uniforms_with`).
     eye_view: std::cell::Cell<bool>,
+    /// `DELAYED_EYE` models drawn with the eye's near plane: the half-width of the 4:3 picture
+    /// as a tangent in camera space (x / depth), where they are still cut at `NEAR_PLANE`.
+    delayed_eye_box: std::cell::Cell<Option<f32>>,
+    /// `DELAYED_FOV_NEAR` models drawn with the eye's near plane over the whole view.
+    overlay_eye_whole: std::cell::Cell<bool>,
+    /// `DELAYED_FOV_NEAR` models drawn with `overlay_near_frame_group` (local split screen).
+    overlay_near_split: std::cell::Cell<bool>,
+    /// `DELAYED_EYE` models drawn with the eye's near plane over the whole view (local split
+    /// screen), set by `update_uniforms_with`.
+    delayed_eye_whole: std::cell::Cell<bool>,
+    /// The view's `NEAR_FRAMED` models are drawn with `near_frame_group` (a widened view).
+    near_frame_on: std::cell::Cell<bool>,
     /// Split screen: size of the viewport being drawn (the weather's projection is that of its own view).
     pub view_size: Option<[f32; 2]>,
     /// UViewport::SetOnlyPostRender: the scene is not drawn (FCameraSceneNode::Render).
@@ -2135,6 +2347,9 @@ pub struct Renderer {
     pub frame: FrameTime,
     /// Fog of the camera's zone (SetDistanceFog): start, end, colour.
     pub fog: Option<(f32, f32, [u8; 3])>,
+    /// PlayStation 2 map: colours written as into the PS2's 16-bit frame buffer (frame
+    /// uniform fog_color.w).
+    pub ps2_frame_buffer: bool,
     /// Fog of the view's volume (Vm::view_volume_fog), which replaces the zone's.
     pub volume_fog: Option<(f32, f32, [u8; 3])>,
     /// Sky zone view to draw before the map.
@@ -2431,6 +2646,8 @@ fn geometry_kept(device: &wgpu::Device, queue: &wgpu::Queue, old: Option<Geometr
         }
         _ => {
             let size = (content.len() as u64 * 3 / 2).max(64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+            // Never past the device's largest buffer (Direct3D 11: 128 MiB), the room to grow included.
+            let size = size.min(device.limits().max_buffer_size / wgpu::COPY_BUFFER_ALIGNMENT * wgpu::COPY_BUFFER_ALIGNMENT).max((content.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
             let b = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
             if !content.is_empty() {
                 write_value(queue, &b, 0, content);
@@ -2871,6 +3088,17 @@ impl Renderer {
             layout: &frame_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: overlay_eye_frame_buffer.as_entire_binding() }],
         });
+        let overlay_near_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("first-person view frame (eye, split screen)"),
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let overlay_near_frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("first-person view frame (eye, split screen)"),
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: overlay_near_frame_buffer.as_entire_binding() }],
+        });
         let delayed_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("first-person view frame (camera projection)"),
             size: std::mem::size_of::<FrameUniform>() as u64,
@@ -2881,6 +3109,28 @@ impl Renderer {
             label: Some("first-person view frame (camera projection)"),
             layout: &frame_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: delayed_frame_buffer.as_entire_binding() }],
+        });
+        let delayed_eye_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("first-person view frame (camera projection, eye)"),
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let delayed_eye_frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("first-person view frame (camera projection, eye)"),
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: delayed_eye_frame_buffer.as_entire_binding() }],
+        });
+        let near_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene frame (models next to the eye)"),
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let near_frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene frame (models next to the eye)"),
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: near_frame_buffer.as_entire_binding() }],
         });
         let sky_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sky frame"),
@@ -3011,8 +3261,14 @@ impl Renderer {
             overlay_frame_group,
             overlay_eye_frame_buffer,
             overlay_eye_frame_group,
+            overlay_near_frame_buffer,
+            overlay_near_frame_group,
             delayed_frame_buffer,
             delayed_frame_group,
+            delayed_eye_frame_buffer,
+            delayed_eye_frame_group,
+            near_frame_buffer,
+            near_frame_group,
             sky_frame_buffer,
             sky_frame_group,
             region_nodes: world.region_nodes.clone(),
@@ -3027,6 +3283,7 @@ impl Renderer {
             note_read_flag: std::cell::Cell::new(false),
             scenery_warmup: false,
             map_value: world.map_value.to_ascii_lowercase(),
+            ps2_frame_buffer: world.ps2,
             kept_particles: TableFast::default(),
             particles_projection: std::cell::Cell::new(None),
             stage_layout,
@@ -3079,6 +3336,7 @@ impl Renderer {
             particle_indices: Vec::new(),
             particle_packed_buffer: Some(packed_reserve),
             particle_packed_active: false,
+            target_particles: ParticleSet::default(),
             weather: None,
             weather_spare: None,
             projectors: None,
@@ -3097,6 +3355,7 @@ impl Renderer {
             impact_matrices_gpu: None,
             z_bias: 0,
             push_vignette: false,
+            push_near_framed: false,
             push_order: i64::MAX,
             terrain_order: None,
             push_sky: None,
@@ -3126,6 +3385,7 @@ impl Renderer {
             shadow_quality: 0,
             target_scale: 1,
             fx_side: crate::screen_fx::SIDE,
+            fx_low: None,
             #[cfg(feature = "mods")]
             retexture_generation: 0,
             #[cfg(feature = "mods")]
@@ -3191,6 +3451,11 @@ impl Renderer {
             overlay_aspect_cap: None,
             overlay_camera: None,
             eye_view: std::cell::Cell::new(false),
+            delayed_eye_box: std::cell::Cell::new(None),
+            overlay_eye_whole: std::cell::Cell::new(false),
+            overlay_near_split: std::cell::Cell::new(false),
+            delayed_eye_whole: std::cell::Cell::new(false),
+            near_frame_on: std::cell::Cell::new(false),
             view_size: None,
             only_post_render: false,
             hold_capture: false,
@@ -3310,7 +3575,9 @@ impl Renderer {
                 // Three times since the load prewarm: the actors a level spawns later (SSH102b's
                 // reinforcements) fit without a new buffer while playing.
                 let size = if crate::game::characters_revived() { contents.len() as u64 * 3 } else { contents.len() as u64 * 3 / 2 }.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-                let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+                // Never past the device's largest buffer (Direct3D 11: 128 MiB), the room to grow included.
+                let size = size.min(self.device.limits().max_buffer_size / wgpu::COPY_BUFFER_ALIGNMENT * wgpu::COPY_BUFFER_ALIGNMENT).max((contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
+                let b =self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
                 write_value(&self.queue, &b, 0, contents);
                 b
             }
@@ -3350,6 +3617,7 @@ impl Renderer {
             geometry: Geometry { vertex_buffer, index_buffer, batches },
             owners: owners.to_vec(),
             overlay: vec![0; actors],
+            near_framed: vec![false; actors],
             ignore_vignette: vec![false; actors],
         });
         if crate::game::characters_revived() {
@@ -3460,6 +3728,7 @@ impl Renderer {
         d.owners = owners.to_vec();
         let actors = owners.iter().max().map(|m| m + 1).unwrap_or(0);
         d.overlay.resize(actors.max(d.overlay.len()), 0);
+        d.near_framed.resize(actors.max(d.near_framed.len()), false);
         d.ignore_vignette.resize(actors.max(d.ignore_vignette.len()), false);
         let t4 = std::time::Instant::now();
         if crate::game::dbg_reason() {
@@ -3572,6 +3841,7 @@ impl Renderer {
         d.owners = owners.to_vec();
         let actors = owners.iter().max().map(|m| m + 1).unwrap_or(0);
         d.overlay.resize(actors.max(d.overlay.len()), 0);
+        d.near_framed.resize(actors.max(d.near_framed.len()), false);
         d.ignore_vignette.resize(actors.max(d.ignore_vignette.len()), false);
         if crate::game::dbg_reason() {
             let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
@@ -3658,8 +3928,9 @@ impl Renderer {
     /// gives, in the VM's draw order, (actor, modifier, CurrentTime, amplitude) of
     /// each SetSinusVertexStreams (Vm::sine_drawn); None (no game, or forced view): every
     /// section of the non-hidden actors, advanced here with their own draw sequence. The
-    /// waved positions are put back into world space and rewritten into the buffer.
-    pub fn update_sine(&mut self, library: &mut Library, drawn: Option<&[(String, String, f32, [f32; 3])]>) {
+    /// waved positions are put back into world space and rewritten into the buffer. `in_water`:
+    /// the view is under water (its volume is a water volume).
+    pub fn update_sine(&mut self, library: &mut Library, drawn: Option<&[(String, String, f32, [f32; 3])]>, in_water: bool) {
         if self.world_sine.is_empty() && self.replaced_sine.is_empty() {
             return;
         }
@@ -3711,7 +3982,10 @@ impl Renderer {
                 }
                 None => self.materials.sine_deform(library, &section.modifier, frame, &mut frand, section.fade, &section.local),
             };
-            let Some(local) = local else { continue };
+            let Some(mut local) = local else { continue };
+            if let Some(reach) = sea_edge_reach(&section.actor.mesh, in_water, self.session_graphics) {
+                push_out_edge(&mut local, &section.local, reach);
+            }
             // Same LocalToWorld as the static geometry (world::add_static_meshes).
             let l2w = section.actor.local_to_world();
             // Vertices unchanged since the last upload (waving stopped, zero amplitude): nothing to
@@ -3835,6 +4109,29 @@ impl Renderer {
         self.grow_shadow_targets(count);
         self.flush_bindings();
         true
+    }
+
+    /// Side of the scene the zone flash's halo is made from when the screen effects draw the
+    /// scene larger (improved build): 1200, the original's largest screen (1600 × 1200). The
+    /// picture keeps the screen's resolution; only the halo layers, which the original made from
+    /// a scene no larger than that, are shrunk and blurred from this smaller scene.
+    const FLASH_HALO_SIDE: u32 = 1200;
+
+    fn flash_frame(&self) -> bool {
+        // The zone flash is the only effect whose first pass veils the scene without a texture.
+        matches!(self.fx_passes.first(), Some(openxiii_vm::screen_fx::FxPass::Rect { tex: openxiii_vm::screen_fx::FxTex::None, .. }))
+    }
+
+    /// The zone flash's halo scene (`FLASH_HALO_SIDE`), drawn for this frame.
+    fn take_halo_scene(&mut self, encoder: &mut wgpu::CommandEncoder, library: &mut Library) -> Option<crate::screen_fx::ScreenFxRenderer> {
+        if !self.flash_frame() || self.fx_side <= Self::FLASH_HALO_SIDE {
+            return None;
+        }
+        let low = self.fx_low.take().unwrap_or_else(|| crate::screen_fx::ScreenFxRenderer::new(&self.device, self.color_format, Self::FLASH_HALO_SIDE));
+        let side = low.side as f32;
+        self.level_passes(encoder, &low.view, &low.depth, true, None, [side; 2], library);
+        self.camera_tiles(encoder, &low.view, None, [side; 2], library);
+        Some(low)
     }
 
     /// Shadow targets and render textures brought to the sizes of the world as drawn now
@@ -4603,6 +4900,16 @@ impl Renderer {
         if keep_indices { self.particle_indices = indices; }
     }
 
+    /// Exchanges the main view's particle buffers with the comic panels' ones.
+    fn swap_target_particles(&mut self) {
+        let t = &mut self.target_particles;
+        std::mem::swap(&mut self.particles, &mut t.particles);
+        std::mem::swap(&mut self.particles_free, &mut t.free);
+        std::mem::swap(&mut self.particle_indices, &mut t.indices);
+        std::mem::swap(&mut self.particle_packed_buffer, &mut t.packed_buffer);
+        std::mem::swap(&mut self.particle_packed_active, &mut t.packed_active);
+    }
+
     /// Leaf lists actually processed by in the VM.
     pub fn set_scene_light_leaves(&mut self, views: crate::lights_scene::Views) {
         self.scene_light_passes = views.main.clone();
@@ -4674,7 +4981,8 @@ impl Renderer {
         if target && d.inactive_vertices.as_ref().is_none_or(|(_, u)| u.uploaded.len() < count) {
             // Same margin as set_dynamic for actor appearances. The initial content
             // guaranteed to be zero by wgpu serves as the mirror: no separate initialisation transfer.
-            let capacity = count + count / 2;
+            // Never past the device's largest buffer (Direct3D 11: 128 MiB).
+            let capacity = (count + count / 2).min(self.device.limits().max_buffer_size as usize / std::mem::size_of::<SceneVertex>()).max(count);
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("animated vertices of the render textures"),
                 size: (capacity * std::mem::size_of::<SceneVertex>()) as u64,
@@ -4693,7 +5001,10 @@ impl Renderer {
         if let Some(d) = &mut self.dynamic {
             for (k, o) in overlay.iter().enumerate() {
                 if let Some(slot) = d.overlay.get_mut(k) {
-                    *slot = *o;
+                    *slot = *o & !NEAR_FRAMED;
+                }
+                if let Some(slot) = d.near_framed.get_mut(k) {
+                    *slot = *o & NEAR_FRAMED != 0;
                 }
             }
             d.updates.write_keyed(frame.visible_meshes_keyed(), &self.prop_colors, |first, vertices| {
@@ -5090,8 +5401,25 @@ impl Renderer {
     fn update_uniforms_with(&self, camera: &Camera, fov_y: f32, aspect: f32, widen: Option<f32>, first_person: Option<&Camera>) -> (Mat, Option<Mat>) {
         // FCameraSceneNode::UpdateMatrices: planes at 5 and 65536.
         let mut uniforms = Self::frame_uniform(camera, fov_y, aspect, NEAR_PLANE, FAR_PLANE, self.fog);
+        uniforms.fog_color[3] = self.ps2_frame_buffer as u32 as f32;
+        #[cfg(feature = "mods")]
+        if self.ps2_frame_buffer {
+            if let Some(m) = None::<String>.and_then(|v| v.parse::<f32>().ok()) {
+                uniforms.fog_color[3] = m;
+            }
+        }
         uniforms.view_proj = lens_shifted(uniforms.view_proj, self.lens);
         write_value(&self.queue, &self.frame_buffer, 0, bytemuck::bytes_of(&uniforms));
+        // `NEAR_FRAMED` models (the hooked grapple next to the eye) in a player's view that the
+        // Enhancements page widens (`view_fov_y`: the angle × `world_widen`): the scene's frame,
+        // with the blend that takes that factor back out next to the eye (d3d.rs, `near_framed`).
+        let near = if widen.is_some() && self.fov.is_some() { near_framed_params(self.world_widen) } else { None };
+        self.near_frame_on.set(near.is_some());
+        if let Some(params) = near {
+            let mut u = uniforms;
+            u.ambient = params;
+            write_value(&self.queue, &self.near_frame_buffer, 0, bytemuck::bytes_of(&u));
+        }
         // The first-person models' camera (`overlay_camera`): the scene's unless given.
         let camera = first_person.unwrap_or(camera);
         // First-person models (bDelayDisplay) keep the original's framing on a wide window: the
@@ -5105,10 +5433,14 @@ impl Renderer {
         // Improved build, a view wider than 4:3: first-person models drawn as on a 4:3 screen of
         // the same height (display_format.rs, first_person_4_3): the angle the game gives across
         // the width is kept across a 4:3 width, that picture centred on the view's crosshair.
-        let frame_4_3 = if self.in_panel || self.in_camera_view { None } else { openxiii_vm::display_format::first_person_4_3(aspect, self.session_graphics) };
-        // Where the 4:3 picture goes: centred in a local split-screen view (`overlay_aspect_cap`
-        // set), and alone on the screen too unless FIRST_PERSON_CENTRED_ALONE says otherwise.
+        // A local split-screen view (`overlay_aspect_cap` set) is not such a screen: its height is
+        // a part of the window's, so that rule would shrink the models with it. There the held
+        // body keeps the scene's projection and the weapons the height they have in the whole
+        // window (`special_aspect` below).
         let split_screen = self.overlay_aspect_cap.is_some();
+        let frame_4_3 = if self.in_panel || self.in_camera_view || split_screen { None } else { openxiii_vm::display_format::first_person_4_3(aspect, self.session_graphics) };
+        // Where the 4:3 picture goes: centred on the crosshair unless FIRST_PERSON_CENTRED_ALONE
+        // says otherwise.
         let centred = openxiii_vm::display_format::first_person_4_3_centred(split_screen);
         let fp_lens = match frame_4_3 {
             Some(k) => [self.lens[0] + openxiii_vm::display_format::first_person_4_3_shift(k, split_screen), self.lens[1]],
@@ -5118,12 +5450,36 @@ impl Renderer {
             Some(k) => 2.0 * ((delayed_fov_y / 2.0).tan() * k).atan(),
             None => delayed_fov_y,
         };
-        if first_person.is_some() || widen.is_some() || frame_4_3.is_some() {
+        let delayed_uniform = if first_person.is_some() || widen.is_some() || frame_4_3.is_some() {
             let mut delayed = Self::frame_uniform(camera, delayed_fov_y, aspect, NEAR_PLANE, FAR_PLANE, self.fog);
             delayed.view_proj = lens_shifted(delayed.view_proj, fp_lens);
-            write_value(&self.queue, &self.delayed_frame_buffer, 0, bytemuck::bytes_of(&delayed));
+            delayed
         } else {
-            write_value(&self.queue, &self.delayed_frame_buffer, 0, bytemuck::bytes_of(&uniforms));
+            uniforms
+        };
+        write_value(&self.queue, &self.delayed_frame_buffer, 0, bytemuck::bytes_of(&delayed_uniform));
+        // The 4:3 first-person picture centred in a wider view: the sides past it show the left
+        // hand's held body where the game never draws it, its head (next to the eye, closer than
+        // the near plane) cut open. `DELAYED_EYE` models there get the eye's near plane, and keep
+        // the usual one inside the 4:3 picture (2 / k of the view's width across).
+        let delayed_eye = frame_4_3.filter(|_| centred).map(|k| picture_4_3_tangent(delayed_fov_y, aspect, k));
+        self.delayed_eye_box.set(delayed_eye);
+        if delayed_eye.is_some() {
+            let mut eye = Self::frame_uniform(camera, delayed_fov_y, aspect, NEAR_PLANE_EYE, FAR_PLANE, self.fog);
+            eye.view_proj = lens_shifted(eye.view_proj, fp_lens);
+            write_value(&self.queue, &self.delayed_eye_frame_buffer, 0, bytemuck::bytes_of(&eye));
+        }
+        // Local split screen: the held body is drawn with the scene's wider angle, which shows it
+        // on the view's side with its head next to the eye, cut open by the usual near plane.
+        // `DELAYED_EYE` models there get the eye's near plane over the whole view: only the depth
+        // row of the projection changes, nothing moves on the screen.
+        let delayed_eye_whole = split_screen && !self.in_panel && !self.in_camera_view;
+        self.delayed_eye_whole.set(delayed_eye_whole);
+        if delayed_eye_whole {
+            let mut eye = delayed_uniform;
+            let proj = Self::frame_uniform(camera, delayed_fov_y, aspect, NEAR_PLANE_EYE, FAR_PLANE, self.fog).view_proj;
+            eye.view_proj = lens_shifted(proj, fp_lens);
+            write_value(&self.queue, &self.delayed_eye_frame_buffer, 0, bytemuck::bytes_of(&eye));
         }
         // bSpecialDelayFov actors: with a horizontal half-angle
         // of 0x3EDF65BE (25°) instead of FovAngle, same planes.
@@ -5138,12 +5494,39 @@ impl Renderer {
         let mut overlay = Self::frame_uniform(camera, special, aspect, NEAR_PLANE, FAR_PLANE, self.fog);
         overlay.view_proj = lens_shifted(overlay.view_proj, fp_lens);
         write_value(&self.queue, &self.overlay_frame_buffer, 0, bytemuck::bytes_of(&overlay));
+        // Prolonged first-person arms (arm_extension.rs): this view's projections of the two
+        // first-person lists and where its 4:3 picture lies, for the next poses.
+        if openxiii_assets::arm_extension::wanted().is_some() && !self.in_panel && !self.in_camera_view {
+            let delayed = if first_person.is_some() || widen.is_some() || frame_4_3.is_some() {
+                lens_shifted(Self::frame_uniform(camera, delayed_fov_y, aspect, NEAR_PLANE, FAR_PLANE, None).view_proj, fp_lens)
+            } else {
+                uniforms.view_proj
+            };
+            let picture_x = match frame_4_3 {
+                Some(k) => [fp_lens[0] - 1.0 / k, fp_lens[0] + 1.0 / k],
+                None => [-1.0, 1.0],
+            };
+            openxiii_assets::arm_extension::set_picture(openxiii_assets::arm_extension::Picture { projections: [delayed, overlay.view_proj], picture_x });
+        }
         // Split screen (never widened by Hor+): a view wider than the cap shows the sides past
         // the 4:3 picture as well, where the bazooka's tube is cut by the usual near plane.
         // With the 4:3 picture on the view's right edge, nothing past it shows: the usual planes.
         // Centred on the crosshair, the sides past it show again: the eye's plane.
         let eye = !self.in_panel && !self.in_camera_view && (frame_4_3.is_none() || centred) && aspect > special_aspect;
         self.eye_view.set(eye);
+        // `DELAYED_FOV_NEAR` models: the eye's plane over the whole view, with the 4:3 picture
+        // centred in it.
+        self.overlay_eye_whole.set(frame_4_3.is_some() && eye && centred);
+        // Local split screen: a forearm swung next to the eye is cut open by the usual near plane
+        // whatever the view's shape; `DELAYED_FOV_NEAR` models there get the eye's near plane (only
+        // the depth row changes, nothing moves on the screen).
+        let near_split = split_screen && !self.in_panel && !self.in_camera_view;
+        self.overlay_near_split.set(near_split);
+        if near_split {
+            let mut near = Self::frame_uniform(camera, special, aspect, NEAR_PLANE_EYE, FAR_PLANE, self.fog);
+            near.view_proj = lens_shifted(near.view_proj, fp_lens);
+            write_value(&self.queue, &self.overlay_near_frame_buffer, 0, bytemuck::bytes_of(&near));
+        }
         if eye {
             let mut eye = Self::frame_uniform(camera, special, aspect, NEAR_PLANE_EYE, FAR_PLANE, self.fog);
             eye.view_proj = lens_shifted(eye.view_proj, fp_lens);
@@ -5636,6 +6019,7 @@ impl Renderer {
             index_count,
             sorted,
             overlay,
+            near_framed: self.push_near_framed && overlay == 0,
             vignette: self.push_vignette && overlay == 0,
             canvas: false,
             segment: 0,
@@ -5823,6 +6207,19 @@ impl Renderer {
         // fill the side of the view.
         let eye = overlay == DELAYED_FOV_EYE && self.eye_view.get();
         let near_cut = |material: &str| eye && !openxiii_assets::character::reaches_eye_material(material);
+        // The left hand in a wide view (`DELAYED_EYE`): cut at the usual near plane inside the 4:3
+        // picture only. The body it holds (`DELAYED_EYE_WHOLE`) is never cut there.
+        let box_cut = match overlay {
+            DELAYED_EYE => self.delayed_eye_box.get(),
+            _ => None,
+        };
+        let cut_pass = |u: &mut PassUniform, cut: bool| {
+            if let Some(tangent) = box_cut {
+                u.set_near_cut_box(NEAR_PLANE, tangent);
+            } else if cut {
+                u.set_near_cut(NEAR_PLANE);
+            }
+        };
         for (material, first, count) in sections {
             #[cfg(feature = "mods")]
             if let Some(outlined) = openxiii_assets::mod_meshes::outline_shell_of(material) {
@@ -5846,7 +6243,7 @@ impl Renderer {
                 let bits = DrawBits { diffuse_c4: true, local_normals: true, position_normals: desc.position_normals, zone_fog, ..Default::default() };
                 let mut u = PassUniform::new(&pass, bits);
                 constants(&mut u, &desc);
-                if cut { u.set_near_cut(NEAR_PLANE); }
+                cut_pass(&mut u, cut);
                 self.push_pass(library, &pass, u, cull, &None, (which, *first, *count), cm.blend.is_some() || whole, overlay);
             } else {
                 // Outline only: SetMaterial and the normal path's lighting.
@@ -5865,7 +6262,7 @@ impl Renderer {
                 for pass in &result.passes {
                     let mut u = PassUniform::new(pass, bits);
                     constants(&mut u, &desc);
-                    if cut { u.set_near_cut(NEAR_PLANE); }
+                    cut_pass(&mut u, cut);
                     self.push_pass(library, pass, u, cull, &None, (which, *first, *count), result.requires_sorting || whole, overlay);
                 }
             }
@@ -5879,7 +6276,10 @@ impl Renderer {
                 let mut u = PassUniform::new(&pass, bits);
                 constants(&mut u, &desc);
                 u.c4 = [0.0, 0.0, 0.0, desc.outline_width];
-                if cut { u.set_near_cut(NEAR_PLANE); }
+                cut_pass(&mut u, cut);
+                if overlay == DELAYED_FOV_NEAR && (self.overlay_eye_whole.get() || self.overlay_near_split.get()) {
+                    u.set_near_cut(OUTLINE_NEAR_EYE);
+                }
                 self.push_pass(library, &pass, u, reverse, &None, (which, first, count), whole, overlay);
             }
         }
@@ -6085,6 +6485,10 @@ impl Renderer {
                 let d = self.dynamic.as_ref().unwrap();
                 d.overlay.get(d.owners[i]).copied().unwrap_or(0)
             } else { 0 };
+            self.push_near_framed = which == Which::Dynamic && {
+                let d = self.dynamic.as_ref().unwrap();
+                d.near_framed.get(d.owners[i]).copied().unwrap_or(false)
+            };
             if which == Which::World {
                 let batch = &world_batches[i];
                 if let Some(packet) = &batch.prepared {
@@ -6359,6 +6763,7 @@ impl Renderer {
                 }
             }
         }
+        self.push_near_framed = false;
         if measure_batches {
             note_lot(prec_which, &mut t_sec);
         }
@@ -6386,12 +6791,11 @@ impl Renderer {
         // Outline thickness from the player's own FovAngle, never the Hor+ angle:
         // Hor+ keeps the objects' size tied to the height of the window, so a widened angle would
         // thicken the outline relative to them on a wide screen (`outline_tan_half`).
-        // The field of view chosen on the Enhancements page draws the world as a wider FovAngle
-        // would: the outline follows that angle, as it follows the game's own (a zoom).
-        let tan_half_fov = match self.world_widen.filter(|_| self.fov.is_some() && !self.in_panel && !self.in_camera_view) {
-            Some(u) => outline_tan_half(self.fov, fov_x) * u,
-            None => outline_tan_half(self.fov, fov_x),
-        };
+        // The field of view chosen on the Enhancements page leaves it alone too: the world's models
+        // drawn smaller by a wider view keep the outline the original gives them relative to their
+        // size (a widened tangent thickened it until faces lost their eyes), and first-person
+        // models are drawn with the game's own angle whatever that choice is.
+        let tan_half_fov = outline_tan_half(self.fov, fov_x);
         let actors = std::mem::take(&mut self.actors);
         let jobs: Vec<_> = actors.iter().flat_map(|actor| self.light_passes_for_name(actor.owner.as_deref()).iter().copied().map(move |p| (actor, p))).collect();
         for (actor, light_pass) in jobs {
@@ -6784,6 +7188,7 @@ impl Renderer {
             let (sections, overlay) = cartoon_sections.remove(&(owner, light_pass)).unwrap();
             self.push_vignette = vignette_on && self.dynamic.as_ref().and_then(|d| d.ignore_vignette.get(owner).copied()).unwrap_or(false);
             self.push_order = self.translucent_keys.characters.get(&owner).copied().unwrap_or(-2);
+            self.push_near_framed = self.dynamic.as_ref().and_then(|d| d.near_framed.get(owner).copied()).unwrap_or(false);
             // Bytes read first (they only exist if the actor has its cartoon data), then
             // data borrowed for the computation rather than copied (name and leaves).
             let Some(bytes) = self.cartoon_flags(library, owner) else { continue };
@@ -6866,6 +7271,7 @@ impl Renderer {
             let state = DrawState { zone: actor_zone.filter(|_| own_zone && overlay == 0), ..Default::default() };
             self.push_cartoon(library, view, &desc, &sections, (Which::Dynamic, overlay), cull, matrix, local_positions, &state);
         }
+        self.push_near_framed = false;
         self.push_vignette = false;
         self.push_order = i64::MAX;
         self.use_light_pass(None);
@@ -7416,7 +7822,11 @@ impl Renderer {
             let side = fx.side as f32;
             self.level_passes(&mut encoder, &fx.view, &fx.depth, true, None, [side; 2], library);
             self.camera_tiles(&mut encoder, &fx.view, None, [side; 2], library);
-            fx.draw(&self.device, &self.queue, &mut encoder, target, &self.fx_passes, self.width, self.height);
+            let halo = self.take_halo_scene(&mut encoder, library);
+            fx.draw_with_halo(&self.device, &self.queue, &mut encoder, target, &self.fx_passes, self.width, self.height, halo.as_ref());
+            if halo.is_some() {
+                self.fx_low = halo;
+            }
             let scene = fx.view.clone();
             self.fx = Some(fx);
             self.draw_screen_drops(&mut encoder, target, &scene, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, self.width as f32, self.height as f32]);
@@ -7697,6 +8107,9 @@ impl Renderer {
         // split_projectors: rectangles of the main view (not the comic panels or the sky).
         let rects = viewport.is_none() && self.target_window == target as *const wgpu::TextureView as usize && !self.projector_rects.is_empty() && matches!(stage, Stage::Scene | Stage::Vignette) && self.outline_boost != 3.0;
         let mut scissor = false;
+        // `NEAR_FRAMED` draws of a widened view: with their own frame (`near_frame_group`).
+        let near_on = self.near_frame_on.get() && matches!(stage, Stage::Scene | Stage::Vignette);
+        let mut near_bound = false;
         for sorted in [false, true] {
             let mut current: Option<Which> = None;
             let mut bound_compact = false;
@@ -7706,10 +8119,18 @@ impl Renderer {
                     let group = match c.overlay {
                         DELAYED_FOV => &self.overlay_frame_group,
                         DELAYED_FOV_EYE => &self.overlay_eye_frame_group,
+                        DELAYED_EYE | DELAYED_EYE_WHOLE if self.delayed_eye_box.get().is_some() || self.delayed_eye_whole.get() => &self.delayed_eye_frame_group,
+                        DELAYED_FOV_NEAR if self.overlay_eye_whole.get() => &self.overlay_eye_frame_group,
+                        DELAYED_FOV_NEAR if self.overlay_near_split.get() => &self.overlay_near_frame_group,
+                        DELAYED_FOV_NEAR => &self.overlay_frame_group,
                         _ => &self.delayed_frame_group,
                     };
                     pass.set_bind_group(0, group, &[]);
                     frame = Some(c.overlay);
+                }
+                if near_on && c.near_framed != near_bound {
+                    pass.set_bind_group(0, if c.near_framed { &self.near_frame_group } else { &self.frame_group }, &[]);
+                    near_bound = c.near_framed;
                 }
                 let compacted = match (&self.world_compact, &self.world_masked, &self.world_culled) {
                     (Some(_), Some(_), None) if c.which == Which::World => {
@@ -8001,7 +8422,9 @@ impl Renderer {
 
     /// Renders camera views into render texture `key` ("#n"), like
     /// RenderTargetMaterial.Update: each view in its rectangle.
-    pub fn render_target(&mut self, key: &str, views: &[TargetView], library: &mut Library) {
+    /// `particles`: the particles seen from a view's camera (USpriteEmitter::FillVertexBuffer reads
+    /// the CameraToWorld of the scene being rendered).
+    pub fn render_target(&mut self, key: &str, views: &[TargetView], library: &mut Library, particles: &mut dyn FnMut(&Camera) -> ViewParticles) {
         if empty_window() {
             return;
         }
@@ -8050,7 +8473,9 @@ impl Renderer {
             let rect = [rect[0].min(side as f32 - 1.0), rect[1].min(side as f32 - 1.0), rect[2].min(side as f32 - rect[0]), rect[3].min(side as f32 - rect[1])];
             // (ViewFOV × 0.5 × 3.1415265 / 180, width, height, 5, 65536): m[0] =
             // 1 / tan, m[5] = (width / tan) / height, the aspect being that of the rectangle.
-            let aspect = v.rect[2].max(1.0) / v.rect[3].max(1.0);
+            // `stretch` (improved build's opening panels on a wide window): the projection's own
+            // ratio, the width keeping ViewFOV and the height a 4:3 window's.
+            let aspect = v.rect[2].max(1.0) / v.rect[3].max(1.0) * v.stretch;
             let half = v.fov * 0.5 * 3.141_526_5 / 180.0;
             let fov_y = 2.0 * (half.tan() / aspect).atan();
             // The player's FovAngle = ViewFOV during the render, outlines three times thicker;
@@ -8093,6 +8518,10 @@ impl Renderer {
                 let enabled = true;
                 if enabled { self.target_range_cache.begin(scene, sky, self.target_world_bounds.len()); }
                 let t_prep = std::time::Instant::now();
+                self.swap_target_particles();
+                let ViewParticles { sprites, meshes, trails } = particles(&v.camera);
+                self.set_trails(trails);
+                self.set_particles(&sprites, &meshes, library);
                 self.prepare_view(library, &v.camera, enabled.then_some(&clip));
                 timer_target(0, t_prep);
                 if unique {
@@ -8102,6 +8531,7 @@ impl Renderer {
                 self.note_read_flag.set(unique);
                 self.level_passes(encoder.as_mut().unwrap(), &view, &depth, false, Some(rect), size, library);
                 self.note_read_flag.set(false);
+                self.swap_target_particles();
                 timer_target(1, t_passes);
             } else {
                 // Without the scene: if bHighLight.
@@ -8363,9 +8793,14 @@ impl Renderer {
                 HudDraw::Portal { .. } => {}
             }
             let count = indices.len() as u32 - first;
+            let single_copy = match d {
+                // Font letters keep their addressing: text is left as it is.
+                HudDraw::Tile { uv, glyph: false, .. } | HudDraw::Triangle { uv, .. } => canvas_single_copy(uv),
+                _ => false,
+            };
             match batches_list.last_mut() {
-                Some(l) if l.material == *material && l.lines == lines && l.segment == segment && l.point == point && l.enlarged == enlarged && l.glyph == glyph => l.count += count,
-                _ => batches_list.push(CanvasBatch { material: material.clone(), lines, first, count, segment, point, enlarged, glyph }),
+                Some(l) if l.material == *material && l.lines == lines && l.segment == segment && l.point == point && l.enlarged == enlarged && l.glyph == glyph && l.single_copy == single_copy => l.count += count,
+                _ => batches_list.push(CanvasBatch { material: material.clone(), lines, first, count, segment, point, enlarged, glyph, single_copy }),
             }
         }
         // Buffers of the previous frame reused when large enough (a new buffer every
@@ -8403,6 +8838,9 @@ impl Renderer {
                 // Improved build: the menus' onomatopoeias read under a name holding the size
                 // they are shown at (onomatopoeias.rs).
                 resolve_canvas_textures(&mut pass);
+                // Improved build: a picture shown once (menus' comic panels) without the opposite
+                // border bleeding along its edges.
+                clamp_single_copy_canvas(&mut pass, lot.single_copy);
                 // Improved build, enhanced graphics: enlarged text (a font letter, point-sampled or
                 // not, drawn larger than its size) is read with the bicubic filter (gui::reads_bicubic).
                 let text_bicubic = sample_enlarged_text(lot.point, lot.glyph, lot.enlarged, self.session_graphics);
@@ -8429,6 +8867,7 @@ impl Renderer {
                     index_count: lot.count,
                     sorted: false,
                     overlay: 0,
+                    near_framed: false,
                     vignette: false,
                     canvas: true,
                     segment: lot.segment,
@@ -8981,9 +9420,13 @@ impl Renderer {
             let side = fx.side as f32;
             self.level_passes(&mut encoder, &fx.view, &fx.depth, true, None, [side; 2], library);
             self.camera_tiles(&mut encoder, &fx.view, None, [side; 2], library);
+            let halo = self.take_halo_scene(&mut encoder, library);
             self.ensure_fx_view_target(rw, rh);
             if let Some((_, view, _, _)) = &self.fx_view_target {
-                fx.draw(&self.device, &self.queue, &mut encoder, view, &self.fx_passes, rw, rh);
+                fx.draw_with_halo(&self.device, &self.queue, &mut encoder, view, &self.fx_passes, rw, rh, halo.as_ref());
+            }
+            if halo.is_some() {
+                self.fx_low = halo;
             }
             let scene = fx.view.clone();
             self.fx = Some(fx);
@@ -9714,7 +10157,9 @@ fn grow_dynamic(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, ver
         if !too_small(b, n) {
             return;
         }
-        let size_value = (n * 2).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        // Never past the device's largest buffer (Direct3D 11: 128 MiB).
+        let max = device.limits().max_buffer_size / wgpu::COPY_BUFFER_ALIGNMENT * wgpu::COPY_BUFFER_ALIGNMENT;
+        let size_value = (n * 2).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).min(max).max(n.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
         let fresh_value = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size_value, usage: b.usage(), mapped_at_creation: false });
         enc.copy_buffer_to_buffer(b, 0, &fresh_value, 0, b.size());
         if crate::game::dbg_reason() {
@@ -9742,7 +10187,8 @@ fn prepare_target(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, v
     let size = std::mem::size_of::<SceneVertex>();
     let overwrites = SceneVertex::from(&Vertex::default());
     // Same margin as the list buffers (set_dynamic, three times).
-    let capacity = vertices_list * 3;
+    // Never past the device's largest buffer (Direct3D 11: 128 MiB).
+    let capacity = (vertices_list * 3).min(device.limits().max_buffer_size as usize / size).max(vertices_list);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("animated vertices of the render textures"),
         size: (capacity * size) as u64,
