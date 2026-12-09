@@ -2237,7 +2237,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openxiii-assets"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "openxiii-math",
  "openxiii-package",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "openxiii-assets",
  "openxiii-hx",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-hx"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "openxiii-assets",
  "openxiii-math",
@@ -2269,14 +2269,14 @@ dependencies = [
 
 [[package]]
 name = "openxiii-math"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "openxiii-mods"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "crc32fast",
  "gltf",
@@ -2292,18 +2292,18 @@ dependencies = [
 
 [[package]]
 name = "openxiii-package"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "openxiii-script"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "openxiii-package",
 ]
 
 [[package]]
 name = "openxiii-soundbank"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "hound",
  "lewton",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-update"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde_json",
  "windows-sys 0.59.0",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-viewer"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytemuck",
  "gilrs",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-vm"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "flate2",

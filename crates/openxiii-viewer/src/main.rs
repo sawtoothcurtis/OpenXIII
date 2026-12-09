@@ -904,6 +904,7 @@ fn draw_viewport_frame(
     let camera = Camera { position: location, yaw: degrees(rotation[1]), pitch: degrees(rotation[0]), roll: degrees(rotation[2]) };
     r.fov = Some(f.fov);
     r.world_widen = g.vm.player_world_widen(f.player);
+    r.hook_rope = g.hook_rope();
     r.lens = f.lens;
     // Local split screen: the weapon keeps the height it has in the whole window (old co-op mod).
     // Side by side (split_layout.rs: a view narrower than the window, as high as it), the weapon
@@ -2285,6 +2286,7 @@ impl App {
             };
             r.fov = g.fov();
             r.world_widen = g.world_widen();
+            r.hook_rope = g.hook_rope();
             r.only_post_render = g.vm.only_post_render;
             r.gamma = crate::gamma::applies(g.vm.fullscreen, g.vm.engine.client.session_graphics).then_some(g.vm.client_color);
             // FCameraSceneNode::Render: PreRender, scene (visibility), HUD.
@@ -4111,6 +4113,7 @@ async fn capture_shot(
         r.set_bsp_projectors(&projectors, library);
         r.fov = g.fov();
         r.world_widen = g.world_widen();
+        r.hook_rope = g.hook_rope();
         r.only_post_render = g.vm.only_post_render;
         r.gamma = crate::gamma::applies(g.vm.fullscreen, g.vm.engine.client.session_graphics).then_some(g.vm.client_color);
         let (mut quads, targets) = g.hud(w, h);

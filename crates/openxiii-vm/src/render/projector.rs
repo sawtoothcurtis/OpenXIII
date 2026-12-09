@@ -74,6 +74,8 @@ pub struct ActorProjector {
     indices: Option<Vec<u16>>,
     /// Clipped triangles in world coordinates, as long as the mesh and the matrix are identical.
     indexed_poly: Option<(Rc<openxiii_assets::static_mesh::StaticMesh>, [[u32; 4]; 4], Rc<[V]>)>,
+    /// The same triangles in mesh space, as long as the mesh is the same.
+    indexed_local: Option<(Rc<openxiii_assets::static_mesh::StaticMesh>, Rc<[V]>)>,
 }
 
 /// Native data of an ATerrainInfo read for the projectors.
@@ -95,6 +97,9 @@ pub struct ProjectorDraw {
     pub poly: std::rc::Rc<[V]>,
     /// Terrain triangles (ATerrainInfo::Render: without SetZBias).
     pub triangles: bool,
+    /// Receiver drawn through a world matrix (a StaticMesh actor, `actor_projector_draws`): the
+    /// triangles of `poly` in mesh space and that matrix.
+    pub on_actor: Option<(std::rc::Rc<[V]>, openxiii_assets::coords::Matrix)>,
     /// Path of ProjTexture.
     pub texture: String,
     pub info: ProjInfo,
@@ -150,6 +155,8 @@ pub struct Projectors {
     /// Projectable triangles of an actor (without projector-specific indices) in world
     /// coordinates, kept as long as its StaticMesh and its LocalToWorld are the same.
     actor_polys: std::collections::HashMap<ObjId, (String, [[u32; 4]; 4], std::rc::Rc<[V]>)>,
+    /// The same triangles in mesh space, kept as long as the actor's StaticMesh is the same.
+    actor_local_polys: std::collections::HashMap<ObjId, (String, std::rc::Rc<[V]>)>,
 }
 
 /// Light direction of a shadow (AShadowProjector::UpdateShadow):
@@ -1011,7 +1018,7 @@ impl Vm {
             return;
         }
         let slot = if list.len() < max {
-            list.push(ActorProjector { info, indices: None, indexed_poly: None });
+            list.push(ActorProjector { info, indices: None, indexed_poly: None, indexed_local: None });
             self.info_add_ref(info);
             self.projectors.actors[&a].len() - 1
         } else {
@@ -1029,7 +1036,7 @@ impl Vm {
             let old = list[best].info;
             self.info_release(old);
             self.info_add_ref(info);
-            self.projectors.actors.get_mut(&a).unwrap()[best] = ActorProjector { info, indices: None, indexed_poly: None };
+            self.projectors.actors.get_mut(&a).unwrap()[best] = ActorProjector { info, indices: None, indexed_poly: None, indexed_local: None };
             best
         };
         let fixed = self.native_prop(p, crate::NativeField::Static).as_bool() || !self.pb(p, "bMovable");
@@ -1113,10 +1120,22 @@ impl Vm {
 
     /// Projectors of the drawn StaticMeshes: stale entries removed, triangles
     /// of the entry (or of all the sections) in world coordinates, without
-    /// lighting or SetZBias.
+    /// lighting or SetZBias. The original draws them right after the mesh through the same
+    /// world matrix (the actor's LocalToWorld kept by FDynamicActor::Refresh) and from the same
+    /// vertices, so a projection lies exactly on the surface it covers, with no bias. The
+    /// renderer places a StaticMesh actor's vertices through that matrix on the GPU: the
+    /// triangles also go in mesh space with the matrix (`ProjectorDraw::on_actor`). Placed in
+    /// world coordinates on the CPU they differed from the surface by a few ulps on a rotated
+    /// actor and failed the depth test on some frames (a shadow blinking on the floor of the
+    /// swinging cable car of Hual04c).
     pub fn actor_projector_draws(&mut self, drawn: &std::collections::HashSet<ObjId>) -> Vec<ProjectorDraw> {
         let now = self.projector_now();
         let mut out = Vec::new();
+        let draw_matrices: std::collections::HashMap<ObjId, openxiii_assets::coords::Matrix> = if self.projectors.actors.is_empty() || crate::mutant("ombre_matrice") {
+            Default::default()
+        } else {
+            self.display.entries.iter().filter_map(|e| Some((e.actor?, e.refresh.as_ref()?.matrix))).collect()
+        };
         let mut keys = std::mem::take(&mut self.projectors.draw_actors);
         keys.clear();
         keys.extend(self.projectors.actors.keys().copied());
@@ -1124,6 +1143,7 @@ impl Vm {
             if !self.alive(a) {
                 self.projectors.actors.remove(&a);
                 self.projectors.actor_polys.remove(&a);
+                self.projectors.actor_local_polys.remove(&a);
                 continue;
             }
             if !drawn.contains(&a) {
@@ -1150,6 +1170,33 @@ impl Vm {
                     k += 1;
                     continue;
                 }
+                let entry = &mut self.projectors.actors.get_mut(&a).unwrap()[k];
+                let draw_matrix = draw_matrices.get(&a).copied();
+                let local: Option<Rc<[V]>> = match (&entry.indices, draw_matrix) {
+                    (_, None) => None,
+                    (Some(indices), Some(_)) => Some(match &entry.indexed_local {
+                        Some((cached_mesh, poly)) if Rc::ptr_eq(cached_mesh, &mesh) => poly.clone(),
+                        _ => {
+                            let poly: Rc<[V]> = indices.iter().filter_map(|&i| mesh.positions.get(i as usize)).copied().collect();
+                            entry.indexed_local = Some((mesh.clone(), poly.clone()));
+                            poly
+                        }
+                    }),
+                    (None, Some(_)) => Some(match self.projectors.actor_local_polys.get(&a).filter(|(m, _)| *m == mesh_name) {
+                        Some((_, p)) => p.clone(),
+                        None => {
+                            let p: Rc<[V]> = sections_projectable(&mesh)
+                                .into_iter()
+                                .flat_map(|si| mesh.section_triangles(&mesh.sections[si]))
+                                .flatten()
+                                .filter_map(|i| mesh.positions.get(i as usize))
+                                .copied()
+                                .collect();
+                            self.projectors.actor_local_polys.insert(a, (mesh_name.clone(), p.clone()));
+                            p
+                        }
+                    }),
+                };
                 let entry = &mut self.projectors.actors.get_mut(&a).unwrap()[k];
                 let poly: Rc<[V]> = match &entry.indices {
                     Some(indices) => match &entry.indexed_poly {
@@ -1179,12 +1226,13 @@ impl Vm {
                 };
                 let slot = self.projectors.shadow_slots.iter().position(|s| s.is_some_and(|(p, _)| p == info.projector)).unwrap_or(0);
                 let texture = if shadow { format!("#shadow:{slot}:{}", self.projectors.shadow_intensity.get(&info.projector).copied().unwrap_or(0)) } else { crate::canvas::material_path(&info.material) };
-                out.push(ProjectorDraw { fragment: [1, a, 0], node: a, poly, triangles: true, texture, info });
+                out.push(ProjectorDraw { fragment: [1, a, 0], node: a, poly, triangles: true, on_actor: local.zip(draw_matrix), texture, info });
                 k += 1;
             }
             if self.projectors.actors.get(&a).is_some_and(|l| l.is_empty()) {
                 self.projectors.actors.remove(&a);
                 self.projectors.actor_polys.remove(&a);
+                self.projectors.actor_local_polys.remove(&a);
             }
         }
         self.projectors.draw_actors = keys;
@@ -1407,7 +1455,7 @@ impl Vm {
                 let poly = entry.poly.get_or_init(|| entry.indices.iter().map(|&i| vertex(i)).collect()).clone();
                 let slot = self.projectors.shadow_slots.iter().position(|s| s.is_some_and(|(p, _)| p == info.projector)).unwrap_or(0);
                 let texture = if shadow { format!("#shadow:{slot}:{}", self.projectors.shadow_intensity.get(&info.projector).copied().unwrap_or(0)) } else { crate::canvas::material_path(&info.material) };
-                out.push(ProjectorDraw { fragment: [2, key.0, key.1], node: key.1, poly, triangles: true, texture, info });
+                out.push(ProjectorDraw { fragment: [2, key.0, key.1], node: key.1, poly, triangles: true, on_actor: None, texture, info });
                 k += 1;
             }
             if self.projectors.sectors.get(&key).is_some_and(|l| l.is_empty()) {
@@ -1684,7 +1732,7 @@ impl Vm {
                     };
                     let slot = self.projectors.shadow_slots.iter().position(|s| s.is_some_and(|(p, _)| p == info.projector)).unwrap_or(0);
                     let texture = if shadow { format!("#shadow:{slot}:{}", self.projectors.shadow_intensity.get(&info.projector).copied().unwrap_or(0)) } else { crate::canvas::material_path(&info.material) };
-                    out.push(ProjectorDraw { fragment: [0, node, 0], node, poly, triangles: false, texture, info });
+                    out.push(ProjectorDraw { fragment: [0, node, 0], node, poly, triangles: false, on_actor: None, texture, info });
                 }
                 k += 1;
             }

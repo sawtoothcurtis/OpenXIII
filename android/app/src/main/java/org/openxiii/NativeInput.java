@@ -80,6 +80,10 @@ public final class NativeInput {
     /** Camera speed of a finger sliding on the screen (1 = normal). */
     public static native void lookSpeed(float speed);
 
+    /** Edit panel's "Fire by tapping the screen": off, a finger on the screen only aims (the Fire
+     *  button fires). */
+    public static native void setTapFire(boolean on);
+
     /** Console versions' aim assist (iAutoAimMode): on or off. */
     public static native void setAutoAim(boolean on);
 

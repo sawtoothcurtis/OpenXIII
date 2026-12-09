@@ -89,7 +89,7 @@ public final class TouchControls extends FrameLayout {
     private final Button collapseButton;
     private final SeekBar sizeBar, opacityBar, lookBar;
     private final TextView sizeLabel, opacityLabel, lookLabel;
-    private final CheckBox floatingBox, aimBox, autoAimBox, godBox, ammoBox;
+    private final CheckBox floatingBox, aimBox, tapFireBox, autoAimBox, godBox, ammoBox;
     private final Button speedButton;
     private static final float HANDLE_DP = 32f, PANEL_WIDTH_DP = 380f, PANEL_MARGIN_DP = 8f;
     /** Panel place and folded state, kept for the whole session (also across activities). */
@@ -112,6 +112,9 @@ public final class TouchControls extends FrameLayout {
         density = context.getResources().getDisplayMetrics().density;
         layout = TouchLayout.load(context);
         NativeInput.lookSpeed(layout.lookSpeed);
+        NativeInput.setTapFire(layout.tapFire);
+        // Without tap fire, the Fire button is the only way to fire: put back if it was hidden.
+        if (!layout.tapFire && layout.find(TouchLayout.Kind.FIRE) == null) layout.add(TouchLayout.Kind.FIRE);
         NativeInput.setGodMode(layout.godMode);
         NativeInput.setInfiniteAmmo(layout.infiniteAmmo);
         NativeInput.setMoveSpeed(layout.moveSpeed);
@@ -216,6 +219,17 @@ public final class TouchControls extends FrameLayout {
         aimBox = checkBox("Sliding from a held button also aims");
         aimBox.setOnCheckedChangeListener((b, on) -> layout.buttonsAim = on);
         panel.addView(aimBox);
+        tapFireBox = checkBox("Fire by tapping the screen (off: Fire button only)");
+        tapFireBox.setOnCheckedChangeListener((b, on) -> {
+            layout.tapFire = on;
+            NativeInput.setTapFire(on);
+            // Off, the Fire button is the only way to fire: put back if it was hidden.
+            if (!on && layout.find(TouchLayout.Kind.FIRE) == null) {
+                layout.add(TouchLayout.Kind.FIRE);
+                invalidate();
+            }
+        });
+        panel.addView(tapFireBox);
         autoAimBox = checkBox("Aim assist (console version)");
         autoAimBox.setOnCheckedChangeListener((b, on) -> {
             if (refreshing) return;
@@ -890,6 +904,7 @@ public final class TouchControls extends FrameLayout {
         NativeInput.lookSpeed(layout.lookSpeed);
         floatingBox.setChecked(layout.floatingStick);
         aimBox.setChecked(layout.buttonsAim);
+        tapFireBox.setChecked(layout.tapFire);
         godBox.setChecked(layout.godMode);
         ammoBox.setChecked(layout.infiniteAmmo);
         speedButton.setText("Move speed: x" + layout.moveSpeed + "  (tap to change)");

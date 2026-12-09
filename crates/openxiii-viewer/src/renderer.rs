@@ -168,9 +168,56 @@ fn near_framed_params(widen: Option<f32>) -> Option<[f32; 4]> {
     Some([u, NEAR_FRAMED_DEPTHS[0], NEAR_FRAMED_DEPTHS[1], 1.0])
 }
 
+/// Flag added to a rank's `Game::first_person` value: a link of the viewing player's hooked
+/// rope (HookLink). All the links lie on one line, from next to the winch (vStart) to the hook
+/// (vEnd), and the last two overlap. The depth blend of `NEAR_FRAMED`, made per vertex, would
+/// draw each link as its own chord and part them; they share `HookRopeFrame` instead.
+pub const HOOK_ROPE: u8 = 0x40;
+
+/// How a widened view draws the links of the hooked rope (`hook_rope_frame`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HookRopeFrame {
+    /// One affine map for every link, world to world: `a` × p + `b`.
+    Affine { a: [[f32; 3]; 3], b: [f32; 3] },
+    /// The `NEAR_FRAMED` depth blend, per vertex (negative control of the tests).
+    DepthBlend,
+}
+
+/// The map of the hooked rope `[vStart, vEnd]` in a view seen from `eye` towards `forward`, with
+/// the `NEAR_FRAMED` blend `params`: vStart moves as the shader moves a point next to the eye,
+/// vEnd stays, and the points in between move by a share of that displacement that falls
+/// linearly along the rope: S(p) = p + D × (1 − (p − vStart)·dir / L). Being affine, it keeps the
+/// links straight and the overlapping ones on one line; the rope starts on the winch (framed
+/// alike) and ends on the hook.
+fn hook_rope_frame(eye: [f32; 3], forward: [f32; 3], params: [f32; 4], rope: [[f32; 3]; 2]) -> Option<HookRopeFrame> {
+    let [start, end] = rope;
+    let v = [0, 1, 2].map(|k| end[k] - start[k]);
+    let length = dot(v, v).sqrt();
+    if !(length > 1e-3) || [start, end, eye, forward].iter().flatten().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let dir = v.map(|x| x / length);
+    let rel = [0, 1, 2].map(|k| start[k] - eye[k]);
+    let moved = near_framed_offset(rel, forward, params);
+    let d = [0, 1, 2].map(|k| moved[k] - rel[k]);
+    let a: [[f32; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| f32::from(r == c) - d[r] * dir[c] / length));
+    let shift = 1.0 + dot(start, dir) / length;
+    Some(HookRopeFrame::Affine { a, b: d.map(|x| x * shift) })
+}
+
+/// A local-to-world matrix (column-major, translation in 12..15) followed by the affine map.
+fn hook_rope_matrix(a: &[[f32; 3]; 3], b: [f32; 3], m: &[f32; 16]) -> [f32; 16] {
+    let mut out = *m;
+    for c in 0..4 {
+        for r in 0..3 {
+            out[c * 4 + r] = (0..3).map(|k| a[r][k] * m[c * 4 + k]).sum::<f32>() + if c == 3 { b[r] * m[15] } else { 0.0 };
+        }
+    }
+    out
+}
+
 /// The shader's `near_framed` (d3d.rs) on the CPU: `rel` (from the eye, Unreal axes) moved
 /// across the view direction `forward` by the blend of `params`.
-#[cfg(test)]
 fn near_framed_offset(rel: [f32; 3], forward: [f32; 3], params: [f32; 4]) -> [f32; 3] {
     let depth = dot(rel, forward);
     let t = ((depth - params[1]) / (params[2] - params[1])).clamp(0.0, 1.0);
@@ -227,6 +274,83 @@ fn near_framed_models_keep_the_game_angle_next_to_the_eye() {
     // The shader does the same (d3d.rs).
     assert!(d3d::SHADER.contains("fn near_framed(") && d3d::SHADER.contains("{ rel = near_framed(rel); }"));
 }
+
+#[test]
+fn hooked_rope_links_stay_on_one_line_from_the_winch_to_the_hook() {
+    // 1920 x 1080, FovAngle 85, the Enhancements page's 110 (as above).
+    let aspect = 16.0f32 / 9.0;
+    let hor = aspect * 0.75;
+    let tan = (85f32.to_radians() / 2.0).tan();
+    let widen = (110f32.to_radians() / 2.0).tan() / tan;
+    let params = near_framed_params(Some(widen)).unwrap();
+    let camera = Camera { position: [1200.0, -340.0, 1615.0], yaw: 37.0, pitch: 24.0, roll: 0.0 };
+    let eye = camera.position;
+    let fov_y = |k: f32| 2.0 * (tan * k / aspect).atan();
+    let widened = Renderer::frame_uniform(&camera, fov_y(hor * widen), aspect, NEAR_PLANE, FAR_PLANE, None);
+    let game = Renderer::frame_uniform(&camera, fov_y(hor), aspect, NEAR_PLANE, FAR_PLANE, None);
+    let [x, y, z] = camera.axes();
+    let ndc = |u: &FrameUniform, p: [f32; 3]| {
+        let p = [p[0], -p[1], p[2], 1.0];
+        let c: [f32; 4] = std::array::from_fn(|r| (0..4).map(|k| u.view_proj[k][r] * p[k]).sum());
+        [c[0] / c[3], c[1] / c[3]]
+    };
+    let add = |p: [f32; 3], v: [f32; 3], k: f32| [0, 1, 2].map(|i| p[i] + v[i] * k);
+    let sub = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|i| a[i] - b[i]);
+    // HookLink.Tick: vStart about 10 ahead of the eye, 6 left and 8.5 down; the hook higher up.
+    let start = [0, 1, 2].map(|k| eye[k] + x[k] * 10.0 - y[k] * 6.0 - z[k] * 8.5);
+    let end = [0, 1, 2].map(|k| eye[k] + x[k] * 300.0 - y[k] * 40.0 + z[k] * 150.0);
+    let frame = hook_rope_frame(eye, x, params, [start, end]).expect("a widened view maps the rope");
+    // A point of a link as the view draws it: through the rope's map, or (negative control) the
+    // shader's blend.
+    let drawn = |p: [f32; 3]| match frame {
+        HookRopeFrame::Affine { a, b } => [0, 1, 2].map(|r| (0..3).map(|k| a[r][k] * p[k]).sum::<f32>() + b[r]),
+        HookRopeFrame::DepthBlend => add(eye, near_framed_offset(sub(p, eye), x, params), 1.0),
+    };
+    let length = dot(sub(end, start), sub(end, start)).sqrt();
+    let dir = sub(end, start).map(|v| v / length);
+    // The rope starts where the winch next to it is drawn (the shader's blend at that depth),
+    // and on screen where the game's own angle puts it; it ends on the hook.
+    let s = drawn(start);
+    let winch = add(eye, near_framed_offset(sub(start, eye), x, params), 1.0);
+    assert!(dot(sub(s, winch), sub(s, winch)).sqrt() < 1e-2, "{s:?} against the winch's {winch:?}");
+    let (a, b) = (ndc(&widened, s), ndc(&game, start));
+    assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4, "{a:?} against {b:?}");
+    assert!(dot(sub(drawn(end), end), sub(drawn(end), end)).sqrt() < 1e-2, "the hook end stays");
+    assert!(dot(sub(s, start), sub(s, start)).sqrt() > 1.0, "the start does move");
+    // The links (LinkLength 100): the last one, next to the winch, from vStart; the others back
+    // from vEnd, so the last two overlap. Each is drawn as straight between its end vertices.
+    let count = (length / 100.0).ceil() as usize;
+    assert!(count >= 3);
+    let line = sub(drawn(end), s);
+    let off_line = |p: [f32; 3]| {
+        let v = sub(p, s);
+        let t = dot(v, line) / dot(line, line);
+        let d = sub(v, line.map(|l| l * t));
+        dot(d, d).sqrt()
+    };
+    for k in 0..count {
+        let centre = if k + 1 == count { add(start, dir, 50.0) } else { add(end, dir, -100.0 * (k as f32 + 0.5)) };
+        for e in [-50.0, 50.0] {
+            let p = drawn(add(centre, dir, e));
+            assert!(off_line(p) < 1e-2, "link {k}, end {e}: {} off the rope's line", off_line(p));
+        }
+    }
+    // The matrix the renderer gives a link: its LocalToWorld followed by the map.
+    if let HookRopeFrame::Affine { a, b } = frame {
+        let centre = add(start, dir, 50.0);
+        let m = [dir[0], dir[1], dir[2], 0.0, -dir[1], dir[0], 0.0, 0.0, 0.0, 0.0, 0.35, 0.0, centre[0], centre[1], centre[2], 1.0];
+        let mapped = hook_rope_matrix(&a, b, &m);
+        for p in [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [-50.0, 3.0, 2.0]] {
+            let world: [f32; 3] = std::array::from_fn(|r| (0..3).map(|c| m[c * 4 + r] * p[c]).sum::<f32>() + m[12 + r]);
+            let got: [f32; 3] = std::array::from_fn(|r| (0..3).map(|c| mapped[c * 4 + r] * p[c]).sum::<f32>() + mapped[12 + r]);
+            let want = drawn(world);
+            assert!(dot(sub(got, want), sub(got, want)).sqrt() < 1e-2, "{got:?} against {want:?}");
+        }
+    }
+    // Without a widening, no map.
+    assert_eq!(near_framed_params(None).and_then(|p| hook_rope_frame(eye, x, p, [start, end])), None);
+}
+
 
 /// Size (texels) of XIII's render textures: RenderTargetMaterial USize = VSize = 256 (class
 /// values), AllocRect's grid (32 × 32 cells of 8) and the comic panels
@@ -1115,6 +1239,8 @@ struct Dynamic {
     overlay: Vec<u8>,
     /// `NEAR_FRAMED` ranks of the view.
     near_framed: Vec<bool>,
+    /// `HOOK_ROPE` ranks of the view.
+    hook_rope: Vec<bool>,
     /// bIgnoreVignetteAlpha actors.
     ignore_vignette: Vec<bool>,
     /// Shadow silhouette vertices (AShadowProjector::UpdateShadow): pose of each actor
@@ -2064,6 +2190,11 @@ pub struct Renderer {
     projector_bounds: Vec<Option<target_clip::Bounds>>,
     /// split_projectors: matrices of each batch (texture, gradient, projected, clamped edges).
     projector_rect_infos: Vec<([f32; 16], [f32; 16], bool, bool, bool)>,
+    /// World matrix of each projector batch whose vertices are in its receiver's mesh space
+    /// (ProjectorDraw::on_actor: a StaticMesh actor, drawn through that same matrix).
+    projector_world: Vec<Option<[f32; 16]>>,
+    /// Mesh-space positions of those batches (path without the resident arena).
+    projector_local: Vec<Option<std::rc::Rc<[[f32; 3]]>>>,
     /// Screen rectangle of each projector batch of the main view (key: first index).
     /// (first index, end, rectangle or None = everything) sorted by first index: a draw may
     /// combine several neighbouring batches (impact matrices), its rectangle is their union.
@@ -2088,6 +2219,8 @@ pub struct Renderer {
     push_vignette: bool,
     /// The actor whose passes are being pushed is `NEAR_FRAMED` (`DrawCmd::near_framed`).
     push_near_framed: bool,
+    /// The actor whose passes are being pushed is a link of the hooked rope (`HOOK_ROPE`).
+    push_hook_rope: bool,
     /// Rank of the added passes (DrawCmd::order).
     push_order: i64,
     /// Sort rank of the terrain's layers in this view (sorted, alpha-blended layers): its projectors are drawn right after it.
@@ -2244,6 +2377,8 @@ pub struct Renderer {
     /// (openxiii_vm::display_format::world_widen): factor on the world's horizontal tangent, on
     /// top of Hor+; first-person models keep the game's angle. None: nothing changes.
     pub world_widen: Option<f32>,
+    /// The viewing player's hooked rope, [vStart, vEnd] (`Game::hook_rope`).
+    pub hook_rope: Option<[[f32; 3]; 2]>,
     /// Off-centre projection of the view (improved build: the character screen's live view moved
     /// in its panel): the picture moved by this in normalised device units (x right, y up).
     pub lens: [f32; 2],
@@ -2276,6 +2411,9 @@ pub struct Renderer {
     delayed_eye_whole: std::cell::Cell<bool>,
     /// The view's `NEAR_FRAMED` models are drawn with `near_frame_group` (a widened view).
     near_frame_on: std::cell::Cell<bool>,
+    /// How the view being prepared draws the `HOOK_ROPE` links (`hook_rope_frame`); None: as
+    /// the scene.
+    hook_rope_frame: std::cell::Cell<Option<HookRopeFrame>>,
     /// Split screen: size of the viewport being drawn (the weather's projection is that of its own view).
     pub view_size: Option<[f32; 2]>,
     /// UViewport::SetOnlyPostRender: the scene is not drawn (FCameraSceneNode::Render).
@@ -3343,6 +3481,8 @@ impl Renderer {
             projector_polys: Vec::new(),
             projector_bounds: Vec::new(),
             projector_rect_infos: Vec::new(),
+            projector_world: Vec::new(),
+            projector_local: Vec::new(),
             projector_rects: Vec::new(),
             projector_rects_size: [0, 0],
             projector_shadows: Vec::new(),
@@ -3356,6 +3496,7 @@ impl Renderer {
             z_bias: 0,
             push_vignette: false,
             push_near_framed: false,
+            push_hook_rope: false,
             push_order: i64::MAX,
             terrain_order: None,
             push_sky: None,
@@ -3445,6 +3586,7 @@ impl Renderer {
             hud,
             fov: None,
             world_widen: None,
+            hook_rope: None,
             lens: [0.0; 2],
             in_panel: false,
             in_camera_view: false,
@@ -3456,6 +3598,7 @@ impl Renderer {
             overlay_near_split: std::cell::Cell::new(false),
             delayed_eye_whole: std::cell::Cell::new(false),
             near_frame_on: std::cell::Cell::new(false),
+            hook_rope_frame: std::cell::Cell::new(None),
             view_size: None,
             only_post_render: false,
             hold_capture: false,
@@ -3618,6 +3761,7 @@ impl Renderer {
             owners: owners.to_vec(),
             overlay: vec![0; actors],
             near_framed: vec![false; actors],
+            hook_rope: vec![false; actors],
             ignore_vignette: vec![false; actors],
         });
         if crate::game::characters_revived() {
@@ -3729,6 +3873,7 @@ impl Renderer {
         let actors = owners.iter().max().map(|m| m + 1).unwrap_or(0);
         d.overlay.resize(actors.max(d.overlay.len()), 0);
         d.near_framed.resize(actors.max(d.near_framed.len()), false);
+        d.hook_rope.resize(actors.max(d.hook_rope.len()), false);
         d.ignore_vignette.resize(actors.max(d.ignore_vignette.len()), false);
         let t4 = std::time::Instant::now();
         if crate::game::dbg_reason() {
@@ -3842,6 +3987,7 @@ impl Renderer {
         let actors = owners.iter().max().map(|m| m + 1).unwrap_or(0);
         d.overlay.resize(actors.max(d.overlay.len()), 0);
         d.near_framed.resize(actors.max(d.near_framed.len()), false);
+        d.hook_rope.resize(actors.max(d.hook_rope.len()), false);
         d.ignore_vignette.resize(actors.max(d.ignore_vignette.len()), false);
         if crate::game::dbg_reason() {
             let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
@@ -4488,6 +4634,12 @@ impl Renderer {
             }
             let count = if d.triangles { d.poly.len() / 3 * 3 } else { (d.poly.len() - 2) * 3 } as u32;
             batches_list.push((key, first, count, if d.triangles { 0 } else { 8 }, (!d.triangles).then_some(d.node as u32)));
+            let world = d.on_actor.as_ref().map(|(_, m)| *m);
+            changed |= self.projector_world.get(slot).is_none_or(|w| w.map(|m| m.map(f32::to_bits)) != world.map(|m| m.map(f32::to_bits)));
+            self.projector_world.truncate(slot);
+            self.projector_world.push(world);
+            self.projector_local.truncate(slot);
+            self.projector_local.push(d.on_actor.as_ref().map(|(p, _)| p.clone()));
             first += count;
             let info = self.projector_rect_info(d, library);
             self.projector_rect_infos.truncate(batches_list.len() - 1);
@@ -4504,9 +4656,10 @@ impl Renderer {
             self.target_range_cache.projector_stages.clear();
             let mut vertices = Vec::new();
             let mut indices = Vec::with_capacity(first as usize);
-            for (poly, triangles) in &self.projector_polys {
+            for (k, (poly, triangles)) in self.projector_polys.iter().enumerate() {
                 let base = vertices.len() as u32;
-                vertices.extend(poly.iter().map(|p| SceneVertex {
+                let positions = self.projector_local.get(k).and_then(|l| l.as_ref()).unwrap_or(poly);
+                vertices.extend(positions.iter().map(|p| SceneVertex {
                     position: *p, normal: [0.0; 3], color: [255; 4], uv0: [0.0; 2], uv1: [0.0; 2],
                 }));
                 if *triangles {
@@ -4933,6 +5086,23 @@ impl Renderer {
         self.active_light_key.map(|(i, _)| &self.scene_light_passes[i])
     }
 
+    /// The active draw's DynRefresh, its matrix followed by the hooked rope's map when the
+    /// actor being pushed is a link of it (`HOOK_ROPE`) in a widened view (`hook_rope_frame`).
+    fn active_refresh(&self) -> Option<Rc<openxiii_vm::visibility::DynRefresh>> {
+        let refresh = self.active_light_draw().and_then(|d| d.refresh.clone())?;
+        match self.hook_rope_frame.get() {
+            Some(HookRopeFrame::Affine { a, b }) if self.push_hook_rope => {
+                Some(Rc::new(openxiii_vm::visibility::DynRefresh { matrix: hook_rope_matrix(&a, b, &refresh.matrix), ambient: refresh.ambient }))
+            }
+            _ => Some(refresh),
+        }
+    }
+
+    /// Negative control of the tests (`hook_rope_frame`): the rope's links get the depth blend.
+    fn rope_depth_blend(&self) -> bool {
+        self.push_hook_rope && self.hook_rope_frame.get() == Some(HookRopeFrame::DepthBlend)
+    }
+
     fn active_light_draw(&self) -> Option<&crate::lights_scene::Draw> {
         self.active_light_key.map(|(i, j)| &self.scene_light_passes[i].draws[j])
     }
@@ -5001,10 +5171,13 @@ impl Renderer {
         if let Some(d) = &mut self.dynamic {
             for (k, o) in overlay.iter().enumerate() {
                 if let Some(slot) = d.overlay.get_mut(k) {
-                    *slot = *o & !NEAR_FRAMED;
+                    *slot = *o & !(NEAR_FRAMED | HOOK_ROPE);
                 }
                 if let Some(slot) = d.near_framed.get_mut(k) {
                     *slot = *o & NEAR_FRAMED != 0;
+                }
+                if let Some(slot) = d.hook_rope.get_mut(k) {
+                    *slot = *o & HOOK_ROPE != 0;
                 }
             }
             d.updates.write_keyed(frame.visible_meshes_keyed(), &self.prop_colors, |first, vertices| {
@@ -5415,6 +5588,8 @@ impl Renderer {
         // with the blend that takes that factor back out next to the eye (d3d.rs, `near_framed`).
         let near = if widen.is_some() && self.fov.is_some() { near_framed_params(self.world_widen) } else { None };
         self.near_frame_on.set(near.is_some());
+        let [x, _, _] = camera.axes();
+        self.hook_rope_frame.set(near.zip(self.hook_rope).and_then(|(params, rope)| hook_rope_frame(camera.position, x, params, rope)));
         if let Some(params) = near {
             let mut u = uniforms;
             u.ambient = params;
@@ -6039,7 +6214,7 @@ impl Renderer {
         material: &Rc<openxiii_assets::material::MaterialPasses>, lightmap: &Option<String>,
         cull: u8, bits: DrawBits, dynamic_refresh: bool, lights: &[[[f32; 4]; 4]],
     ) -> &'a PreparedSection {
-        let refresh = if dynamic_refresh { self.active_light_draw().and_then(|d| d.refresh.clone()) } else { None };
+        let refresh = if dynamic_refresh { self.active_refresh() } else { None };
         let inputs = SectionUniformInputs::new(bits, refresh.as_deref());
         let lights = &lights[..lights.len().min(8)];
         let make_uniform = |pass: &openxiii_assets::material::Pass| {
@@ -6184,7 +6359,7 @@ impl Renderer {
         let whole = self.push_order >= 0 && self.push_order != i64::MAX;
 
         let w2l = openxiii_assets::material::invert(&l2w);
-        let refresh=self.active_light_draw().and_then(|d|d.refresh.clone());
+        let refresh = self.active_refresh();
         let constants = |u: &mut PassUniform, desc: &openxiii_assets::cartoon::CartoonDesc| {
             u.c4 = [desc.color[0], desc.color[1], desc.color[2], 1.0];
             u.c5 = if desc.i1 != 0.0 { [desc.dir1[0], desc.dir1[1], desc.dir1[2], desc.i1 - 1.0] } else { [0.0; 4] };
@@ -6485,10 +6660,14 @@ impl Renderer {
                 let d = self.dynamic.as_ref().unwrap();
                 d.overlay.get(d.owners[i]).copied().unwrap_or(0)
             } else { 0 };
+            self.push_hook_rope = which == Which::Dynamic && {
+                let d = self.dynamic.as_ref().unwrap();
+                d.hook_rope.get(d.owners[i]).copied().unwrap_or(false)
+            };
             self.push_near_framed = which == Which::Dynamic && {
                 let d = self.dynamic.as_ref().unwrap();
                 d.near_framed.get(d.owners[i]).copied().unwrap_or(false)
-            };
+            } || self.rope_depth_blend();
             if which == Which::World {
                 let batch = &world_batches[i];
                 if let Some(packet) = &batch.prepared {
@@ -6764,6 +6943,7 @@ impl Renderer {
             }
         }
         self.push_near_framed = false;
+        self.push_hook_rope = false;
         if measure_batches {
             note_lot(prec_which, &mut t_sec);
         }
@@ -6927,9 +7107,15 @@ impl Renderer {
                     }
                 }
                 let matrix_wanted = matrices_impacts() && self.impact_arena.can_matrix(index) && result.passes.len() == 1;
+                // Receiver drawn through a world matrix (a StaticMesh actor): its projectors go
+                // through the same matrix, as the original draws them.
+                let world = self.projector_world.get(index).copied().flatten();
                 if matrix_wanted {
                     let pass = &result.passes[0];
                     let mut uniform = PassUniform::new(pass, DrawBits::default());
+                    if let Some(m) = world {
+                        uniform.set_world_matrix(m);
+                    }
                     if let Some(mut matrix) = uniform.take_impact_matrix() {
                         self.impact_arena.matrix(index, matrix);
                         let begin = self.commands.len();
@@ -6955,7 +7141,14 @@ impl Renderer {
                 let begin = self.commands.len();
                 for pass in &section.passes {
                     self.emit_pass(pass.pipeline, pass.bind, (Which::Projectors, *first, *count), result.requires_sorting && rank.is_some(), 0);
-                    self.uniforms.push_prepared(&pass.uniform);
+                    match world {
+                        Some(m) => {
+                            let mut uniform = (*pass.uniform).clone();
+                            uniform.set_world_matrix(m);
+                            self.uniforms.push(uniform);
+                        }
+                        None => self.uniforms.push_prepared(&pass.uniform),
+                    }
                 }
                 if let Some(clip) = proj_clip {
                     if let Some(stages) = self.target_range_cache.projector_stages[index] {
@@ -7188,7 +7381,8 @@ impl Renderer {
             let (sections, overlay) = cartoon_sections.remove(&(owner, light_pass)).unwrap();
             self.push_vignette = vignette_on && self.dynamic.as_ref().and_then(|d| d.ignore_vignette.get(owner).copied()).unwrap_or(false);
             self.push_order = self.translucent_keys.characters.get(&owner).copied().unwrap_or(-2);
-            self.push_near_framed = self.dynamic.as_ref().and_then(|d| d.near_framed.get(owner).copied()).unwrap_or(false);
+            self.push_hook_rope = self.dynamic.as_ref().and_then(|d| d.hook_rope.get(owner).copied()).unwrap_or(false);
+            self.push_near_framed = self.dynamic.as_ref().and_then(|d| d.near_framed.get(owner).copied()).unwrap_or(false) || self.rope_depth_blend();
             // Bytes read first (they only exist if the actor has its cartoon data), then
             // data borrowed for the computation rather than copied (name and leaves).
             let Some(bytes) = self.cartoon_flags(library, owner) else { continue };
@@ -7218,6 +7412,8 @@ impl Renderer {
             // characters, already in world space, keep the identity.
             let local_positions = self.prop_lights.get(owner).is_some_and(|p| p.is_some());
             let matrix = if local_positions { self.active_light_draw().and_then(|d| d.refresh.as_ref()).map_or(openxiii_assets::material::IDENTITY, |r| r.matrix) } else { openxiii_assets::material::IDENTITY };
+            // A link of the hooked rope in a widened view: drawn through the rope's map, lit as placed.
+            let draw_matrix = if local_positions { self.active_refresh().map_or(matrix, |r| r.matrix) } else { matrix };
             let local_to_world: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|k| matrix[r * 4 + k]));
             if desc.cartoon {
                 let lights = crate::lights_scene::draw_character_lights(
@@ -7269,9 +7465,10 @@ impl Renderer {
             let own_zone = true;
             let actor_zone = self.prop_lights.get(owner).and_then(Option::as_ref).and_then(|p| p.zone).or(u8::try_from(zone).ok());
             let state = DrawState { zone: actor_zone.filter(|_| own_zone && overlay == 0), ..Default::default() };
-            self.push_cartoon(library, view, &desc, &sections, (Which::Dynamic, overlay), cull, matrix, local_positions, &state);
+            self.push_cartoon(library, view, &desc, &sections, (Which::Dynamic, overlay), cull, draw_matrix, local_positions, &state);
         }
         self.push_near_framed = false;
+        self.push_hook_rope = false;
         self.push_vignette = false;
         self.push_order = i64::MAX;
         self.use_light_pass(None);

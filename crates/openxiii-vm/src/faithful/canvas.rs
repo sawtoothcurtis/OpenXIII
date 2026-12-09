@@ -38,6 +38,10 @@ impl Vm {
     pub(crate) fn hud_scale_begin(&mut self, _canvas: ObjId) {}
     #[inline]
     pub(crate) fn hud_scale_end(&mut self, _canvas: ObjId, _scale: ()) {}
+    #[inline]
+    pub(crate) fn hud_point_of_viewport(&self, p: [f32; 2]) -> [f32; 2] {
+        p
+    }
 }
 
 #[cfg(test)]

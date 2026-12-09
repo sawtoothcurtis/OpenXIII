@@ -6,6 +6,12 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import android.util.Log;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -26,6 +32,7 @@ public final class TouchLayout {
 
     private static final String PREFS = "openxiii_touch";
     private static final String KEY_LAYOUT = "layout";
+    private static final String LAYOUT_FILE = "touch-controls.json";
     private static final int VERSION = 1;
 
     /** What a control sends to the game. */
@@ -110,8 +117,13 @@ public final class TouchLayout {
     public boolean infiniteAmmo = false;
     /** The move stick appears where the thumb lands in the lower left. */
     public boolean floatingStick = true;
-    /** A finger that slides from a held button also aims (sent to touch()). */
-    public boolean buttonsAim = true;
+    /** A finger that slides from a held button also aims (sent to touch()). Off by default: a held
+     *  button (Fire especially) never turns the camera. Saved as "slideAim", so layouts saved before
+     *  (which always held buttonsAim=true) come back with it off. */
+    public boolean buttonsAim = false;
+    /** A finger on the screen (outside the controls) fires in game: tap, one shot; long press,
+     *  held fire. Off by default: it only aims and the Fire button fires. */
+    public boolean tapFire = false;
     /** When the controls are drawn while playing: TOUCH_AUTO (hidden while a gamepad is
      *  connected), TOUCH_ALWAYS or TOUCH_OFF (the Edit button only). */
     public static final int TOUCH_AUTO = 0, TOUCH_ALWAYS = 1, TOUCH_OFF = 2;
@@ -157,7 +169,8 @@ public final class TouchLayout {
             o.put("moveSpeed", moveSpeed);
             o.put("infiniteAmmo", infiniteAmmo);
             o.put("floatingStick", floatingStick);
-            o.put("buttonsAim", buttonsAim);
+            o.put("slideAim", buttonsAim);
+            o.put("tapFire", tapFire);
             o.put("touchMode", touchMode);
             JSONArray a = new JSONArray();
             for (Control c : controls) {
@@ -169,7 +182,7 @@ public final class TouchLayout {
                 a.put(j);
             }
             o.put("controls", a);
-            return o.toString();
+            return o.toString(2);
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -177,6 +190,7 @@ public final class TouchLayout {
 
     /** Reads a layout; unknown controls are skipped, broken files give null. */
     public static TouchLayout fromJson(String s) {
+        if (s == null) return null;
         try {
             JSONObject o = new JSONObject(s);
             if (o.optInt("version", 0) != VERSION) return null;
@@ -187,7 +201,8 @@ public final class TouchLayout {
             l.moveSpeed = Math.max(1, Math.min(3, o.optInt("moveSpeed", l.moveSpeed)));
             l.infiniteAmmo = o.optBoolean("infiniteAmmo", l.infiniteAmmo);
             l.floatingStick = o.optBoolean("floatingStick", l.floatingStick);
-            l.buttonsAim = o.optBoolean("buttonsAim", l.buttonsAim);
+            l.buttonsAim = o.optBoolean("slideAim", l.buttonsAim);
+            l.tapFire = o.optBoolean("tapFire", l.tapFire);
             int mode = o.optInt("touchMode", l.touchMode);
             l.touchMode = mode >= TOUCH_AUTO && mode <= TOUCH_OFF ? mode : TOUCH_AUTO;
             JSONArray a = o.getJSONArray("controls");
@@ -211,18 +226,62 @@ public final class TouchLayout {
         }
     }
 
-    public static TouchLayout load(Context ctx) {
-        String s = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAYOUT, null);
-        if (s != null) {
-            TouchLayout l = fromJson(s);
-            if (l != null) return l;
-        }
-        return defaults();
+    /**
+     * The layout file the player can reach (file manager, USB, Shizuku):
+     * Android/data/<applicationId>/files/touch-controls.json. Null when shared storage is not
+     * available; the private preferences are then the only copy.
+     */
+    private static File layoutFile(Context ctx) {
+        File dir = ctx.getExternalFilesDir(null);
+        if (dir == null) return null;
+        dir.mkdirs();
+        return new File(dir, LAYOUT_FILE);
     }
 
+    private static String readFile(File f) {
+        if (f == null || !f.isFile()) return null;
+        try {
+            return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            Log.w("OpenXIII", "touch controls: cannot read " + f + ": " + e);
+            return null;
+        }
+    }
+
+    /** Writes the file through a temporary one renamed over it, so a cut never leaves half a file. */
+    private static void writeFile(File f, String text) {
+        if (f == null) return;
+        File tmp = new File(f.getPath() + ".tmp");
+        try {
+            Files.write(tmp.toPath(), text.getBytes(StandardCharsets.UTF_8));
+            Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            Log.w("OpenXIII", "touch controls: cannot write " + f + ": " + e);
+            tmp.delete();
+        }
+    }
+
+    /**
+     * The layout file first; when it is missing or broken, the private preferences of earlier
+     * versions, copied to the file at once (the preference stays as a backup).
+     */
+    public static TouchLayout load(Context ctx) {
+        File f = layoutFile(ctx);
+        TouchLayout fromFile = fromJson(readFile(f));
+        if (fromFile != null) return fromFile;
+        String s = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAYOUT, null);
+        TouchLayout l = s == null ? null : fromJson(s);
+        if (l == null) return defaults();
+        writeFile(f, l.toJson());
+        return l;
+    }
+
+    /** Saves to the layout file and, as a backup, to the private preferences. */
     public void save(Context ctx) {
+        String json = toJson();
+        writeFile(layoutFile(ctx), json);
         SharedPreferences.Editor e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-        e.putString(KEY_LAYOUT, toJson());
+        e.putString(KEY_LAYOUT, json);
         e.apply();
     }
 }

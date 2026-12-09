@@ -19,6 +19,17 @@ const HUD_SCALE_FIELDS: [&str; 4] = ["ClipX", "ClipY", "SizeX", "SizeY"];
 pub(crate) struct HudRows {
     pub(crate) scaling: bool,
     pub(crate) ranges: Vec<(usize, usize)>,
+    /// The virtual screen's scale onto the viewport while the HUD is scaled.
+    pub(crate) scale: [f32; 2],
+}
+
+/// A point in the viewport's pixels on the HUD's virtual screen of `scale` (HudScreen): where it
+/// must be drawn for `HudScreen::place` to bring it back to that pixel.
+pub(crate) fn viewport_to_hud(p: [f32; 2], scale: [f32; 2]) -> [f32; 2] {
+    if crate::mutant("six_sense_unscaled") || scale[0] <= 0.0 || scale[1] <= 0.0 {
+        return p;
+    }
+    [p[0] / scale[0], p[1] / scale[1]]
 }
 
 /// Part of the view's width, from its left edge, where what stands in the weapons row's way is
@@ -341,8 +352,20 @@ impl Vm {
         self.set_prop(c, "SizeX", Value::Int(w));
         self.set_prop(c, "SizeY", Value::Int(h));
         let viewport = std::mem::replace(&mut self.viewport, (w, h));
-        self.improved.hud_rows = HudRows { scaling: true, ..HudRows::default() };
+        self.improved.hud_rows = HudRows { scaling: true, scale: screen.scale, ..HudRows::default() };
         Some(HudScale { screen, saved, viewport, start: self.hud.len() })
+    }
+
+    /// A point the game projected in the viewport's pixels outside the HUD's drawing (the sixth
+    /// sense's footsteps, SixSenseSkill.Heard during the tick, Console.WorldToScreen), where the
+    /// HUD draws it: on its virtual screen while it is scaled.
+    pub(crate) fn hud_point_of_viewport(&self, p: [f32; 2]) -> [f32; 2] {
+        let rows = &self.improved.hud_rows;
+        if rows.scaling {
+            viewport_to_hud(p, rows.scale)
+        } else {
+            p
+        }
     }
 
     /// The native weapons row drew the HUD's primitives from `start` (natives.rs): noted while
@@ -520,5 +543,35 @@ mod weapon_row_tests {
         let name = [tile(1615.0, 930.0, 1630.0, 972.0)];
         let mut short = vec![tile(1490.0, 940.0, 1780.0, 1000.0)];
         assert_eq!(fit_weapon_row(&mut short, &name, 8.0, 700.0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod six_sense_tests {
+    use super::viewport_to_hud;
+    use crate::canvas::HudDraw;
+    use crate::gui::HudScreen;
+
+    /// The sixth sense's footsteps, projected in the viewport's pixels during the tick, are drawn
+    /// at that pixel once the scaled HUD is placed on the viewport, whatever the screen and HUD
+    /// size.
+    #[test]
+    fn six_sense_footsteps_drawn_at_their_projected_pixel() {
+        let mut checked = 0;
+        for (w, h) in [(1920, 1080), (1920, 1200), (2560, 1440), (3840, 2160), (1280, 800), (3440, 1440), (1024, 768)] {
+            for ui in [0.5f32, 1.0, 1.2, 1.5] {
+                let Some(screen) = HudScreen::of_viewport(w, h, ui) else { continue };
+                for (fx, fy) in [(0.34f32, 0.33f32), (0.5, 0.5), (0.1, 0.9), (0.95, 0.05)] {
+                    let p = [fx * w as f32, fy * h as f32];
+                    let at = viewport_to_hud(p, screen.scale);
+                    let mut d = HudDraw::Tile { x1: at[0], y1: at[1], x2: at[0] + 8.0, y2: at[1] + 8.0, uv: [0.0, 64.0, 64.0, 128.0], material: "HudWIcons".into(), color: [255; 4], point: false, enlarged: false, glyph: false };
+                    screen.place(&mut d);
+                    let HudDraw::Tile { x1, y1, .. } = d else { unreachable!() };
+                    assert!((x1 - p[0]).abs() < 0.01 && (y1 - p[1]).abs() < 0.01, "{w}x{h} ui {ui}: {p:?} drawn at {:?}", [x1, y1]);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 40);
     }
 }

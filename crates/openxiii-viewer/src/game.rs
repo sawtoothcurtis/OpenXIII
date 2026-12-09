@@ -1880,10 +1880,19 @@ impl Game {
 
     /// Deferred actors (bDelayDisplay, 's deferred list): drawn after the
     /// scene, depth cleared; at 50° (DELAYED_FOV) with bSpecialDelayFov.
-    /// The viewing player's hooked grapple models get `renderer::NEAR_FRAMED` as well.
+    /// The viewing player's hooked grapple models get `renderer::NEAR_FRAMED` as well, the links
+    /// of its rope `renderer::HOOK_ROPE`.
     pub fn first_person(&self, chars: &Characters) -> Vec<u8> {
-        let near = self.near_framed_actors();
-        let near_framed = |a: ObjId| if near.contains(&a) { crate::renderer::NEAR_FRAMED } else { 0 };
+        let (fixtures, links) = self.hooked_grapple();
+        let near_framed = |a: ObjId| {
+            if fixtures.contains(&a) {
+                crate::renderer::NEAR_FRAMED
+            } else if links.contains(&a) {
+                crate::renderer::HOOK_ROPE
+            } else {
+                0
+            }
+        };
         chars
             .actors
             .iter()
@@ -1909,32 +1918,51 @@ impl Game {
     }
 
     /// The models of the viewing player's hooked grapple: the Hook item's HookMec (winch) and
-    /// HookHarn (harness), and its rope, the HookLink chain from MyLink by NextLink. HookLink.Tick
-    /// places them in front of that player's camera every frame (PlayerCalcView, about 10 units
-    /// ahead). Another player's grapple, seen from outside, is not among them.
-    fn near_framed_actors(&self) -> Vec<ObjId> {
+    /// HookHarn (harness), then its rope, the HookLink chain from MyLink by NextLink (the last
+    /// one, without NextLink, next to the winch). HookLink.Tick places them in front of that
+    /// player's camera every frame (PlayerCalcView, about 10 units ahead). Another player's
+    /// grapple, seen from outside, is not among them.
+    fn hooked_grapple(&self) -> (Vec<ObjId>, Vec<ObjId>) {
         let alive = |o: ObjId| self.vm.objects.get(o).is_some_and(|x| x.is_some());
         let object = |o: ObjId, name: &str| self.vm.propr(o, name).as_object().filter(|&x| alive(x));
-        let mut out = Vec::new();
-        let Some(viewer) = self.view.and_then(|v| v.0).or(self.controller).filter(|&v| alive(v)) else { return out };
+        let (mut fixtures, mut links) = (Vec::new(), Vec::new());
+        let Some(viewer) = self.view.and_then(|v| v.0).or(self.controller).filter(|&v| alive(v)) else { return (fixtures, links) };
         let pawn = if self.vm.is_a(viewer, "Controller") { object(viewer, "Pawn") } else { Some(viewer) };
-        let Some(pawn) = pawn.filter(|&p| self.vm.is_a(p, "Pawn")) else { return out };
+        let Some(pawn) = pawn.filter(|&p| self.vm.is_a(p, "Pawn")) else { return (fixtures, links) };
         // The pawn's inventory chain (Actor.Inventory, then Inventory.Inventory).
         let mut item = object(pawn, "Inventory");
         for _ in 0..256 {
             let Some(i) = item else { break };
             if self.vm.is_a(i, "Hook") {
-                out.extend(["HookMec", "HookHarn"].iter().filter_map(|p| object(i, p)));
+                fixtures.extend(["HookMec", "HookHarn"].iter().filter_map(|p| object(i, p)));
                 let mut link = object(i, "MyLink");
-                while let Some(l) = link.filter(|l| out.len() < 1024 && !out.contains(l)) {
-                    out.push(l);
+                while let Some(l) = link.filter(|l| links.len() < 1024 && !links.contains(l)) {
+                    links.push(l);
                     link = object(l, "NextLink");
                 }
                 break;
             }
             item = object(i, "Inventory");
         }
-        out
+        (fixtures, links)
+    }
+
+    /// The viewing player's hooked rope as HookLink.Tick lays it out: [vStart, vEnd], from next to
+    /// the winch to the HookProjectile (HEnd). The link next to the winch (no NextLink) stands at
+    /// vStart + Normal(vEnd - vStart) * LinkLength / 2, so vStart is found back from it.
+    pub fn hook_rope(&self) -> Option<[[f32; 3]; 2]> {
+        let (_, links) = self.hooked_grapple();
+        let last = *links.last()?;
+        let end = self.vm.propr(last, "HEnd").as_object().filter(|&e| self.vm.objects.get(e).is_some_and(|x| x.is_some()))?;
+        let at = self.vm.native_prop(last, Field::Location).as_vector();
+        let end = self.vm.native_prop(end, Field::Location).as_vector();
+        let d = [0, 1, 2].map(|k| end[k] - at[k]);
+        let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(n > 1e-3) {
+            return None;
+        }
+        // HookLink's LinkLength (100) / 2.
+        Some([[0, 1, 2].map(|k| at[k] - d[k] / n * 50.0), end])
     }
 
     /// bIgnoreVignetteAlpha of each animated actor (list set aside by when

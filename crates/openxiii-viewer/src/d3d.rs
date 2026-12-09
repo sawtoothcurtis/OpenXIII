@@ -1223,6 +1223,12 @@ impl PassUniform {
         Some(out)
     }
 
+    /// Vertices in mesh space, placed by `matrix` in the shader (as `set_dyn_refresh`).
+    pub fn set_world_matrix(&mut self, matrix: [f32; 16]) {
+        self.l2w = matrix;
+        self.flags[3] |= 1024;
+    }
+
     /// Refresh provides the draw's matrix, even if the HUD has changed the actor since.
     pub fn set_dyn_refresh(&mut self, refresh: Option<&openxiii_vm::visibility::DynRefresh>) {
         if let Some(refresh)=refresh {

@@ -5,6 +5,7 @@ use std::ops::Range;
 const BLOCK_INDICES: usize = 32 * 3;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Debug))]
 pub(super) struct Bounds {
     min: [f32; 3],
     max: [f32; 3],

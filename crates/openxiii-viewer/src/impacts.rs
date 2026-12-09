@@ -12,6 +12,9 @@ pub(super) struct Fragment {
     seen: u64,
     shadow: bool,
     pub poly: Rc<[[f32; 3]]>,
+    /// Positions written into the vertices: `poly`, or its mesh-space triangles for a
+    /// receiver drawn through a matrix (ProjectorDraw::on_actor).
+    positions: Rc<[[f32; 3]]>,
     triangles: bool,
     pub vertices: Range<usize>,
     pub indices: Rc<[u32]>,
@@ -26,6 +29,7 @@ pub(super) struct Fragment {
 struct ShadowGeometry {
     slot: Weak<()>,
     poly: Rc<[[f32; 3]]>,
+    positions: Rc<[[f32; 3]]>,
     triangles: bool,
     vertices: Range<usize>,
     indices: Rc<[u32]>,
@@ -139,10 +143,13 @@ impl Arena {
     }
 
     pub fn add(&mut self, d: &ProjectorDraw, negative: bool) -> (u32, u32) {
-        self.update(&d.info.geometry_life, d.info.projector, d.fragment, &d.poly, d.triangles, negative, d.texture.starts_with("#shadow:"))
+        let positions = d.on_actor.as_ref().map_or(&d.poly, |(local, _)| local);
+        self.update(&d.info.geometry_life, d.info.projector, d.fragment, &d.poly, positions, d.triangles, negative, d.texture.starts_with("#shadow:"))
     }
 
-    fn update(&mut self, life: &Rc<()>, source: usize, fragment: [usize; 3], poly: &Rc<[[f32; 3]]>, triangles: bool, negative: bool, shadow: bool) -> (u32, u32) {
+    #[allow(clippy::too_many_arguments)]
+    fn update(&mut self, life: &Rc<()>, source: usize, fragment: [usize; 3], poly: &Rc<[[f32; 3]]>, positions: &Rc<[[f32; 3]]>, triangles: bool, negative: bool, shadow: bool) -> (u32, u32) {
+        let same_bytes = |a: &Rc<[[f32; 3]]>, b: &Rc<[[f32; 3]]>| Rc::ptr_eq(a, b) || bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b);
         let id = (Rc::as_ptr(life) as usize, fragment);
         if !self.fragments.contains_key(&id) {
             self.lives.entry(id.0).or_insert_with(|| (Rc::downgrade(life), Vec::new())).1.push(id);
@@ -151,10 +158,10 @@ impl Arena {
                 self.fragments.insert(id, f);
             } else if shadow {
                 if let Some(g) = self.shadows.get(&(source, fragment)).filter(|g| g.triangles == triangles
-                    && (Rc::ptr_eq(&g.poly, poly) || bytemuck::cast_slice::<_, u8>(&g.poly) == bytemuck::cast_slice::<_, u8>(poly))) {
+                    && same_bytes(&g.poly, poly) && same_bytes(&g.positions, positions)) {
                     if let Some(slot) = g.slot.upgrade() {
                         self.fragments.insert(id, Fragment {
-                            life: Rc::downgrade(life), source, seen: self.view, shadow, poly: poly.clone(), triangles,
+                            life: Rc::downgrade(life), source, seen: self.view, shadow, poly: poly.clone(), positions: g.positions.clone(), triangles,
                             vertices: g.vertices.clone(), indices: g.indices.clone(), slot,
                             bounds: g.bounds, stages: None, matrix: None,
                         });
@@ -163,7 +170,7 @@ impl Arena {
             }
         }
         let same = self.fragments.get(&id).is_some_and(|f| f.shadow == shadow && f.triangles == triangles
-            && (Rc::ptr_eq(&f.poly, &poly) || bytemuck::cast_slice::<_, u8>(&f.poly) == bytemuck::cast_slice::<_, u8>(&poly)));
+            && same_bytes(&f.poly, poly) && same_bytes(&f.positions, positions));
         if !same {
             let previous = self.fragments.remove(&id);
             let range = match previous {
@@ -174,7 +181,7 @@ impl Arena {
                 }
                 None => self.allocate(poly.len()),
             };
-            for (dst, p) in self.vertices[range.clone()].iter_mut().zip(poly.iter()) {
+            for (dst, p) in self.vertices[range.clone()].iter_mut().zip(positions.iter()) {
                 *dst = SceneVertex { position: *p, normal: [0.; 3], color: [255; 4], uv0: [0.; 2], uv1: [0.; 2] };
             }
             // Test only: first vertex shifted on purpose, the geometry and draw test must notice it.
@@ -185,7 +192,7 @@ impl Arena {
             self.rebuilt += range.len();
             self.dirty.push(range.clone());
             self.fragments.insert(id, Fragment {
-                life: Rc::downgrade(life), source, seen: self.view, shadow, poly: poly.clone(), triangles,
+                life: Rc::downgrade(life), source, seen: self.view, shadow, poly: poly.clone(), positions: positions.clone(), triangles,
                 vertices: range, indices, slot: Rc::new(()), bounds: target_clip::Bounds::from_world(poly.iter().copied()),
                 stages: None, matrix: None,
             });
@@ -196,9 +203,10 @@ impl Arena {
         f.seen = self.view;
         f.shadow = shadow;
         if !Rc::ptr_eq(&f.poly, poly) { f.poly = poly.clone(); }
+        if !Rc::ptr_eq(&f.positions, positions) { f.positions = positions.clone(); }
         if shadow {
             self.shadows.insert((source, fragment), ShadowGeometry {
-                slot: Rc::downgrade(&f.slot), poly: f.poly.clone(), triangles,
+                slot: Rc::downgrade(&f.slot), poly: f.poly.clone(), positions: f.positions.clone(), triangles,
                 vertices: f.vertices.clone(), indices: f.indices.clone(), bounds: f.bounds,
             });
         }
@@ -318,6 +326,8 @@ impl Renderer {
             self.projector_rect_infos.push(info);
             self.projector_bounds.push(self.impact_arena.fragments[self.impact_arena.visible.last().unwrap()].bounds);
             batches_list.push((key, first, count, if d.triangles { 0 } else { 8 }, (!d.triangles).then_some(d.node as u32)));
+            self.projector_world.truncate(batches_list.len() - 1);
+            self.projector_world.push(d.on_actor.as_ref().map(|(_, m)| *m));
         }
         self.impact_arena.end();
         self.projector_packets.truncate(batches_list.len());
@@ -410,8 +420,8 @@ mod tests {
                 let (life, poly) = &objects[i];
                 let id = [0, i % 5, 0];
                 let before = arena.fragments.get(&(Rc::as_ptr(life) as usize, id)).map(|f| f.vertices.clone());
-                let (first, count) = arena.update(life, i, id, poly, false, false, false);
-                negative.update(life, i, id, poly, false, true, false);
+                let (first, count) = arena.update(life, i, id, poly, poly, false, false, false);
+                negative.update(life, i, id, poly, poly, false, true, false);
                 if let Some(range) = before { assert_eq!(range, arena.fragments[arena.visible.last().unwrap()].vertices); kept += 1; }
                 assert_eq!(count, 6);
                 assert_eq!(first as usize + count as usize, arena.indices.len());
@@ -437,12 +447,12 @@ mod tests {
         let mut arena = Arena::default();
         let life = Rc::new(());
         let p = polygon(0, 0);
-        arena.begin(); arena.update(&life, 0, [0, 1, 0], &p, false, false, false);
+        arena.begin(); arena.update(&life, 0, [0, 1, 0], &p, &p, false, false, false);
         let range = arena.fragments[&arena.visible[0]].vertices.clone();
         let mut m = [0.; 16]; m[1] = -0.;
         arena.matrix(0, m);
         assert_eq!(arena.matrices[range.start][1].to_bits(), (-0f32).to_bits());
-        arena.begin(); arena.update(&life, 0, [0, 1, 0], &p.clone(), false, false, false);
+        arena.begin(); arena.update(&life, 0, [0, 1, 0], &p.clone(), &p.clone(), false, false, false);
         arena.matrix(0, m);
         assert_eq!(arena.rebuilt, 0);
         assert!(arena.dirty.is_empty() && arena.matrix_dirty.is_empty());
@@ -455,14 +465,14 @@ mod tests {
         let mut arena = Arena::default();
         let mut life = Rc::new(());
         let p = polygon(1, 0);
-        arena.begin(); arena.update(&life, 7, [0, 2, 0], &p, false, false, false);
+        arena.begin(); arena.update(&life, 7, [0, 2, 0], &p, &p, false, false, false);
         let range = arena.fragments[&arena.visible[0]].vertices.clone();
         life = Rc::new(()); // The old info has disappeared; same receiver, same bytes.
-        arena.begin(); arena.update(&life, 7, [0, 2, 0], &p, false, false, false);
+        arena.begin(); arena.update(&life, 7, [0, 2, 0], &p, &p, false, false, false);
         assert_eq!(arena.rebuilt, 0);
         assert_eq!(arena.fragments[&arena.visible[0]].vertices, range);
         let second = Rc::new(()); // Two live generations: do not share the matrix stream.
-        arena.update(&second, 7, [0, 2, 0], &p, false, false, false);
+        arena.update(&second, 7, [0, 2, 0], &p, &p, false, false, false);
         assert_ne!(arena.fragments[&arena.visible[1]].vertices, range);
     }
     #[test]
@@ -472,18 +482,18 @@ mod tests {
         let b = Rc::new(());
         let poly = polygon(1, 0);
         arena.begin();
-        arena.update(&a, 7, [0, 2, 0], &poly, false, false, true);
+        arena.update(&a, 7, [0, 2, 0], &poly, &poly, false, false, true);
         let old = arena.fragments[&arena.visible[0]].vertices.clone();
         let original = bytemuck::cast_slice::<_, u8>(&arena.vertices[old.clone()]).to_vec();
         arena.begin();
-        arena.update(&b, 7, [0, 2, 0], &poly, false, false, true);
+        arena.update(&b, 7, [0, 2, 0], &poly, &poly, false, false, true);
         assert_eq!(arena.fragments[&arena.visible[0]].vertices, old);
         assert_eq!(arena.rebuilt, 0);
         assert!(arena.matrices.is_empty(), "no matrix stream for the shadows");
         // Only one generation deforms; the one still alive keeps its bytes.
         let changed = polygon(1, 9);
         arena.begin();
-        arena.update(&b, 7, [0, 2, 0], &changed, false, false, true);
+        arena.update(&b, 7, [0, 2, 0], &changed, &changed, false, false, true);
         let new = arena.fragments[&arena.visible[0]].vertices.clone();
         assert_ne!(new, old);
         assert_eq!(bytemuck::cast_slice::<_, u8>(&arena.vertices[old.clone()]), original);
@@ -504,7 +514,7 @@ mod tests {
             let life = Rc::new(());
             let poly = polygon(0, frame);
             arena.begin();
-            arena.update(&life, 7, [0, 2, 0], &poly, false, false, true);
+            arena.update(&life, 7, [0, 2, 0], &poly, &poly, false, false, true);
             arena.end();
             lives.push(life); // The VM deliberately keeps every generation.
             assert_eq!(arena.fragments.len(), 1);
@@ -519,7 +529,7 @@ mod tests {
         // An old view comes back: the old generation is rebuilt exactly.
         let poly = polygon(0, 0);
         arena.begin();
-        arena.update(&lives[0], 7, [0, 2, 0], &poly, false, false, true);
+        arena.update(&lives[0], 7, [0, 2, 0], &poly, &poly, false, false, true);
         arena.end();
         assert_eq!(arena.fragments.len(), 1);
         let r = arena.fragments[&arena.visible[0]].vertices.clone();
@@ -535,18 +545,47 @@ mod tests {
         let a = Rc::new(()); let b = Rc::new(());
         let poly = polygon(1, 0);
         arena.begin();
-        arena.update(&a, 7, [0, 2, 0], &poly, false, false, true);
-        arena.update(&b, 7, [0, 2, 0], &poly, false, false, true);
+        arena.update(&a, 7, [0, 2, 0], &poly, &poly, false, false, true);
+        arena.update(&b, 7, [0, 2, 0], &poly, &poly, false, false, true);
         arena.end();
         assert_eq!(arena.fragments[&arena.visible[0]].vertices, arena.fragments[&arena.visible[1]].vertices);
         arena.begin();
-        arena.update(&a, 7, [0, 2, 0], &poly, false, false, false);
-        arena.update(&b, 7, [0, 2, 0], &poly, false, false, true);
+        arena.update(&a, 7, [0, 2, 0], &poly, &poly, false, false, false);
+        arena.update(&b, 7, [0, 2, 0], &poly, &poly, false, false, true);
         arena.end();
         assert!(arena.can_matrix(0)); assert!(!arena.can_matrix(1));
         assert_ne!(arena.fragments[&arena.visible[0]].vertices, arena.fragments[&arena.visible[1]].vertices);
         arena.matrix(0, [3.5; 16]);
         assert_eq!(arena.matrix_dirty, vec![arena.fragments[&arena.visible[0]].vertices.clone()]);
+    }
+
+
+    #[test]
+    fn actor_receiver_vertices_in_mesh_space_bounds_in_world() {
+        // A shadow on a static mesh actor: vertices are written in mesh space (placed by the
+        // actor's matrix on the GPU, like the mesh itself), clip bounds stay in world space.
+        let mut arena = Arena::default();
+        let life = Rc::new(());
+        let world: Rc<[[f32; 3]]> = Rc::from(vec![[1000., 2000., 300.], [1010., 2000., 300.], [1000., 2010., 300.]]);
+        let local: Rc<[[f32; 3]]> = Rc::from(vec![[0., 0., -50.], [10., 0., -50.], [0., 10., -50.]]);
+        arena.begin(); arena.update(&life, 3, [0, 1, 0], &world, &local, true, false, true);
+        let f = &arena.fragments[&arena.visible[0]];
+        let written: Vec<[f32; 3]> = arena.vertices[f.vertices.clone()].iter().map(|v| v.position).collect();
+        assert_eq!(written, local.to_vec());
+        assert_ne!(written, world.to_vec());
+        assert_eq!(f.bounds, target_clip::Bounds::from_world(world.iter().copied()));
+        assert_ne!(f.bounds, target_clip::Bounds::from_world(local.iter().copied()));
+        // Same world polygon, moved mesh-space vertices: the fragment must be rebuilt.
+        arena.rebuilt = 0;
+        let moved: Rc<[[f32; 3]]> = Rc::from(vec![[0., 0., -49.], [10., 0., -49.], [0., 10., -49.]]);
+        arena.begin(); arena.update(&life, 3, [0, 1, 0], &world, &moved, true, false, true);
+        assert_eq!(arena.rebuilt, 3);
+        let f = &arena.fragments[&arena.visible[0]];
+        assert_eq!(arena.vertices[f.vertices.start].position, [0., 0., -49.]);
+        // Unchanged inputs: nothing rebuilt.
+        arena.rebuilt = 0;
+        arena.begin(); arena.update(&life, 3, [0, 1, 0], &world, &moved, true, false, true);
+        assert_eq!(arena.rebuilt, 0);
     }
 
 }

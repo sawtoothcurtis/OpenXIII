@@ -81,6 +81,15 @@ pub extern "system" fn Java_org_openxiii_NativeInput_setAutoAim(_env: *mut c_voi
     push_value(Input::Aim(on != 0));
 }
 
+/// Edit panel's "Fire by tapping the screen": a finger outside the controls fires in game (tap: one
+/// shot, long press: held fire). Off (the default), it only looks; the Fire button fires.
+static TAP_FIRE: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_setTapFire(_env: *mut c_void, _cls: *mut c_void, on: u8) {
+    TAP_FIRE.store(on != 0, Ordering::Relaxed);
+}
+
 /// Finger look speed (Edit panel setting), bits of an f32; 1.0 by default.
 static SPEED_FINGER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
@@ -719,7 +728,7 @@ impl super::App {
                     let start_part = self.menu_part_at(x, y);
                     Mode::Menu { sunk: false, raised: false, images: 0, pose: 0, held_frames: 0, start, start_part, start_point: (x, y), kind, after: 0, focus: 0, last: None, scroll_from: None, scrolled: false }
                 } else if capture {
-                    let shot = id < AIM_BUTTON;
+                    let shot = id < AIM_BUTTON && TAP_FIRE.load(Ordering::Relaxed);
                     Mode::Gaze { start_point: (x, y), pose: std::time::Instant::now(), shot, slides: !shot, burst: false }
                 } else {
                     self.cursor_to(x, y);

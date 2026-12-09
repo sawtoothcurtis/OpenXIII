@@ -1821,10 +1821,13 @@ impl Vm {
                     let pos = positions.get(i).map(|p| p.as_vector()).unwrap_or([0.0; 3]);
                     let size = (timer + 1.0) * 0.5 * pos[2] * clip_x * 0.0015625 * 64.0;
                     let half = (0.5f64 * size as f64) as f32;
-                    let x = pos[0] - half;
+                    // Projected in the viewport's pixels during the tick (improved build: on the
+                    // HUD's virtual screen when it is scaled).
+                    let at = self.hud_point_of_viewport([pos[0], pos[1]]);
+                    let x = at[0] - half;
                     self.set_cf(c, "CurX", x);
                     set_color(self, [255; 4]);
-                    let y = pos[1] - half;
+                    let y = at[1] - half;
                     self.set_cf(c, "CurY", y);
                     self.hud_blend_tile(c, &key, x, y, size + x, size + y, [0.0, 64.0, 64.0, 128.0]);
                     timers[i] = Value::Float(timer - 0.025);
