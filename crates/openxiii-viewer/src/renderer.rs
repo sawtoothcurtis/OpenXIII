@@ -1320,6 +1320,8 @@ pub struct PropLight {
     pub no_ambient: bool,
     pub pivot_ambient: bool,
     pub location: [f32; 3],
+    /// |DrawScale| × max |DrawScale3D|: divides the outline's thickness.
+    pub scale: f32,
     /// Region.ZoneNumber of the actor: the zone whose fog sets before its draw
     pub zone: Option<u8>,
     /// Actor.Leaves (Actor+0xA4): leaves of FDynamicActor::Refresh.
@@ -2210,6 +2212,8 @@ pub struct Renderer {
     /// Clamped edges (UClampMode and VClampMode at TC_Clamp) per texture.
     textures_blocked: HashMap<String, bool>,
     projector_packets: Vec<ProjectorPacket>,
+    /// Projectors to draw over the characters: rank of the character, material key.
+    character_projectors: Vec<(usize, Rc<str>)>,
     impact_arena: impacts::Arena,
     impact_indices_gpu: Vec<u32>,
     impact_matrices_gpu: Option<wgpu::Buffer>,
@@ -2727,6 +2731,60 @@ fn split_screen_shadow_targets_exist_before_their_first_silhouette() {
     r.shadow_targets_full = true;
     assert!(r.texture(&mut library, "#shadowtex:40").is_none());
     assert_eq!(r.shadow_targets.len(), 40);
+}
+
+/// The projectors of a character (blood of a head shot) are drawn over each of its sections, and
+/// only over the character that received them.
+#[cfg(test)]
+#[test]
+fn projectors_drawn_over_their_character() {
+    let Ok(game) = openxiii_package::env::var("OXIII_GAME") else { eprintln!("skipped: needs the game's files (OXIII_GAME)"); return; };
+    let mut library = Library::new(Path::new(&game)).unwrap();
+    let mut r = pollster::block_on(Renderer::new_headless(64, 64, &World::default(), &mut library)).expect("headless device required");
+    // Two characters side by side in front of the camera, two sections each.
+    let corner = |y: f32, z: f32| Vertex { position: [100.0, y, z], normal: [-1.0, 0.0, 0.0], uv: [0.5, 0.5] };
+    let mut vertices = Vec::new();
+    for y in [-40.0, 10.0] {
+        vertices.extend([corner(y, -20.0), corner(y + 30.0, -20.0), corner(y, 20.0), corner(y + 30.0, 20.0)]);
+    }
+    let (mut indices, mut batches, mut owners) = (Vec::new(), Vec::new(), Vec::new());
+    for owner in 0..2u32 {
+        for triangle in [[0, 1, 2], [2, 1, 3]] {
+            batches.push(openxiii_assets::world::Batch { material: String::new(), first_index: indices.len() as u32, index_count: 3 });
+            indices.extend(triangle.map(|i: u32| i + owner * 4));
+            owners.push(owner as usize);
+        }
+    }
+    r.set_dynamic(&crate::game::CharacterFrame::of(vertices), &indices, &batches, &owners, &mut library);
+    *r.cartoon_mut() = [-25.0, 25.0]
+        .map(|y| {
+            Some(openxiii_assets::cartoon::CharacterCartoon {
+                mesh: "XIIIPersos.GardienM".into(),
+                light_group: 0,
+                location: [100.0, y, 0.0],
+                sphere: [100.0, y, 0.0, 40.0],
+                leaves: Vec::new(),
+                unlit: false,
+            })
+        })
+        .into();
+    let camera = Camera { position: [0.0; 3], yaw: 0.0, pitch: 0.0, roll: 0.0 };
+    let identity = openxiii_assets::material::IDENTITY;
+    let key: Rc<str> = r.materials.projector_key(&mut library, "XIIICine.effets.projectionblood", 1, &identity, &identity).expect("blood projection").into();
+    let mut drawn = |projectors: &[usize]| -> Vec<(u32, u32)> {
+        r.character_projectors = projectors.iter().map(|&o| (o, key.clone())).collect();
+        r.render_offscreen(&camera, &mut library);
+        r.commands.iter().filter(|c| c.which == Which::Dynamic).map(|c| (c.first_index, c.index_count)).collect()
+    };
+    let plain = drawn(&[]);
+    assert!(!plain.is_empty(), "characters drawn");
+    let indices_of = |list: &[(u32, u32)], owner: u32| list.iter().filter(|(first, _)| first / 6 == owner).map(|(_, n)| n).sum::<u32>();
+    let one = drawn(&[1]);
+    assert_eq!(indices_of(&one, 0), indices_of(&plain, 0), "nothing more over the other character");
+    assert_eq!(indices_of(&one, 1), indices_of(&plain, 1) + 6, "both sections of the character drawn again");
+    let two = drawn(&[1, 1]);
+    assert_eq!(indices_of(&two, 1), indices_of(&plain, 1) + 12, "once per projector");
+    assert_eq!(drawn(&[]), plain, "nothing left once the projectors are gone");
 }
 
 /// One of D3DDrv's shadow targets (colour and depth) of `size` × `size`.
@@ -3490,6 +3548,7 @@ impl Renderer {
             target_window: 0,
             textures_blocked: HashMap::new(),
             projector_packets: Vec::new(),
+            character_projectors: Vec::new(),
             impact_arena: Default::default(),
             impact_indices_gpu: Vec::new(),
             impact_matrices_gpu: None,
@@ -4602,6 +4661,44 @@ impl Renderer {
             PROJ_REDONE[0].fetch_add(draws.len() as u64, Relaxed);
             PROJ_REDONE[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         }
+    }
+
+    /// Projectors of the characters of the view (Game::character_projectors).
+    pub fn set_character_projectors(&mut self, draws: &[(usize, openxiii_vm::projector::SkinProjectorDraw)], library: &mut Library) {
+        self.character_projectors.clear();
+        for (owner, d) in draws {
+            if let Some(key) = self.materials.projector_key(library, &d.texture, d.info.flags, &d.info.matrix, &d.info.gradient) {
+                self.character_projectors.push((*owner, key.into()));
+            }
+        }
+    }
+
+    /// Projectors of a character drawn over it, right after its outline (D3DDrv):
+    /// SetZBias(1), no lighting, all the sections of the mesh for each projector. (The
+    /// engine's own loop for a mesh without cartoon data, is never taken: every
+    /// skeletal mesh of the game has both cartoon shading and outline.)
+    fn push_character_projectors(&mut self, library: &mut Library, view: [f32; 16], owner: usize, sections: &[(String, u32, u32)], overlay: u8) {
+        if !self.character_projectors.iter().any(|(o, _)| *o == owner) {
+            return;
+        }
+        let whole = self.push_order >= 0 && self.push_order != i64::MAX;
+        let list = std::mem::take(&mut self.character_projectors);
+        self.z_bias = 1;
+        for (_, key) in list.iter().filter(|(o, _)| *o == owner) {
+            let result = self.materials.set_projector_material(&mut Default::default(), library, key, self.frame, view);
+            #[allow(unused_variables)]
+            for (material, first, count) in sections {
+                #[cfg(feature = "mods")]
+                if openxiii_assets::mod_meshes::outline_shell_of(material).is_some() {
+                    continue;
+                }
+                for pass in &result.passes {
+                    self.push_pass(library, pass, PassUniform::new(pass, DrawBits::default()), 0, &None, (Which::Dynamic, *first, *count), whole, overlay);
+                }
+            }
+        }
+        self.z_bias = 0;
+        self.character_projectors = list;
     }
 
     fn set_bsp_projectors_in(&mut self, draws: &[openxiii_vm::projector::ProjectorDraw], library: &mut Library) {
@@ -7445,9 +7542,14 @@ impl Renderer {
                 }
                 let d = [0, 1, 2].map(|k| at[k] - camera.position[k]);
                 let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                // Thickness divided by the actor's scale then restored by its transform:
-                // in world space, the thickness is the table's.
-                openxiii_assets::cartoon::outline_width(&mut desc, dist, tan_half_fov, None, self.outline_boost);
+                // Thickness divided by the actor's scale then restored by its transform: in world
+                // space (characters), the thickness is the table's; a StaticMesh actor is drawn in
+                // mesh space with its LocalToWorld, so the winch of
+                // the grappling hook (DrawScale 0.105) needs the division.
+                let scale = self.prop_lights.get(owner).and_then(Option::as_ref).map(|p| p.scale).filter(|s| *s > 1.0e-6);
+                #[cfg(feature = "mods")]
+                let scale = scale.filter(|_| openxiii_assets::mod_meshes::get(&c.mesh).is_none());
+                openxiii_assets::cartoon::outline_width(&mut desc, dist, tan_half_fov, scale, self.outline_boost);
                 // Mods build only: a mod model drawn with its own transform (a pickup, the model
                 // held in first person with FirstPersonModelScale) keeps the table's thickness on
                 // screen whatever its scale, as the game's own guns held in first person.
@@ -7461,11 +7563,14 @@ impl Renderer {
                 }
             }
             self.cartoon = cartoons;
-            let cull = 0;
+            // SetCullMode of the draw's determinant (FDynamicActor::Init): the Hook item mirrored to the
+            // right hand (DrawScale3D.X = -1) shows its faces the other way round.
+            let cull = openxiii_vm::dyn_init_cull::cull_mode_dynamic(self.active_light_draw().and_then(|d| d.cull_mode), true, false, 0);
             let own_zone = true;
             let actor_zone = self.prop_lights.get(owner).and_then(Option::as_ref).and_then(|p| p.zone).or(u8::try_from(zone).ok());
             let state = DrawState { zone: actor_zone.filter(|_| own_zone && overlay == 0), ..Default::default() };
             self.push_cartoon(library, view, &desc, &sections, (Which::Dynamic, overlay), cull, draw_matrix, local_positions, &state);
+            self.push_character_projectors(library, view, owner, &sections, overlay);
         }
         self.push_near_framed = false;
         self.push_hook_rope = false;
@@ -8246,7 +8351,20 @@ impl Renderer {
         let delayed = stage == Stage::Delayed;
         let note = self.note_read_flag.get();
         if note {
-            for b in [&self.frame_buffer, &self.overlay_frame_buffer, &self.overlay_eye_frame_buffer, &self.sky_frame_buffer, &self.pass_buffers.buffer] {
+            // Every frame uniform a comic panel's stages can bind (the delayed and near ones
+            // included): the main view rewrites them later in the same submission, and an
+            // unordered write would give the panel's delayed draws (an explosion's overlay
+            // emitter) the player's camera instead of the panel's.
+            for b in [
+                &self.frame_buffer,
+                &self.overlay_frame_buffer,
+                &self.overlay_eye_frame_buffer,
+                &self.delayed_frame_buffer,
+                &self.delayed_eye_frame_buffer,
+                &self.near_frame_buffer,
+                &self.sky_frame_buffer,
+                &self.pass_buffers.buffer,
+            ] {
                 note_read_back(&self.queue, b);
             }
         }

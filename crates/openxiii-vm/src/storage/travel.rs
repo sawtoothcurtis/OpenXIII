@@ -1223,6 +1223,10 @@ impl Vm {
         self.state_code_obj = None;
         self.level = None;
         self.collision = None;
+        // Unless another server's level follows (load_map), its packages are left with the level.
+        if self.ipdrv.pending.is_none() {
+            self.use_received_packages(&[]);
+        }
         // collision_materials is kept: the collision triangles of the StaticMeshes (sm_local, read
         // once per mesh) carry its indices from one map to the next.
         self.movers = fresh.movers;

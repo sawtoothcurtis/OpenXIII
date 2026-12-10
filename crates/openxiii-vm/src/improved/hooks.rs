@@ -39,6 +39,7 @@ edition_hooks! {
         ComboResize ["Update"];
         OpeningPanels ["DrawCartoonWindowBis"];
         PanelShot ["Timer"];
+        HeldAgain ["ServerChangedItem"];
     }
 }
 
@@ -146,6 +147,13 @@ impl Hook {
                     return Break(r);
                 }
             }
+            Self::HeldAgain => {
+                if let Some(held) = vm.held_again_begin(this, &args) {
+                    let r = vm.call_inner(f, this, args);
+                    vm.held_again_end(held);
+                    return Break(r);
+                }
+            }
         }
         Continue(args)
     }
@@ -161,7 +169,45 @@ const CELL_LINES: [(usize, &str); 3] = [
     (CELL_PORTE1, "' deverrouillage_porte1"),
 ];
 
+/// The item a pawn takes back in hand, where the last frame left it (`held_again_begin`).
+pub(crate) struct HeldAgain {
+    held: ObjId,
+    controller: ObjId,
+    location: Value,
+    rotation: Value,
+}
+
 impl Vm {
+    /// Improved build: the choice goes round the items and comes back to the one in hand. It is put
+    /// down, then XIIIPawn.ServerChangedItem brings the same one up again and
+    /// first sends it to its default place, the controller's own location. The original draws it there
+    /// for one frame, at the bottom left of the view, since the scene is drawn before RenderOverlays
+    /// puts it back in front of the eye (another item is still hidden at that moment). Here it stays
+    /// where it was. (A weapon chosen again never goes through that function.)
+    pub(crate) fn held_again_begin(&mut self, pawn: ObjId, args: &Arguments) -> Option<HeldAgain> {
+        let object = |i: usize| args.get(i).and_then(|a| a.as_ref()).and_then(|a| a.as_object());
+        let held = object(0)?;
+        if object(1) != Some(held) || self.propr(held, "bHidden").as_bool() {
+            return None;
+        }
+        let controller = self.propr(pawn, "Controller").as_object()?;
+        if self.propr(held, "Base").as_object() != Some(controller) || !self.is_a(controller, "PlayerController") {
+            return None;
+        }
+        Some(HeldAgain { held, controller, location: self.prop(held, "Location"), rotation: self.prop(held, "Rotation") })
+    }
+
+    /// As RenderOverlays does: SetLocation, SetRotation, SetBase.
+    pub(crate) fn held_again_end(&mut self, held: HeldAgain) {
+        let HeldAgain { held, controller, location, rotation } = held;
+        if self.objects.get(held).is_none_or(|o| o.is_none()) {
+            return;
+        }
+        let _ = crate::natives::call(self, "SetLocation", held, &mut [location], &[true]);
+        let _ = crate::natives::call(self, "SetRotation", held, &mut [rotation], &[true]);
+        let _ = crate::natives::call(self, "SetBase", held, &mut [Value::Object(Some(controller))], &[true]);
+    }
+
     /// Improved build, solo and co-op: Hual02, Carrington's cell (CineController2.Trigger). When
     /// XIII reaches the cell door (NearCellDoor), the script registers "on event
     /// Carrington_CellDoorUnlocked deverrouillage_porte1", rises for 2 s, then starts
@@ -252,3 +298,7 @@ impl Vm {
 #[cfg(test)]
 #[path = "../../tests/unit/improved/carrington_cell_test.rs"]
 mod carrington_cell_test;
+
+#[cfg(test)]
+#[path = "../../tests/unit/improved/held_again_test.rs"]
+mod held_again_test;

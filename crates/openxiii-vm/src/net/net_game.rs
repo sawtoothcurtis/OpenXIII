@@ -5,7 +5,7 @@
 //! ULevel::Tick: TickDispatch at the start (reception, UNetDriver::TickDispatch: Time +=
 //! DeltaSeconds, closed connections destroyed), TickFlush at the end (UNetConnection::Tick of
 //! each connection: timeouts, resends, keep-alive, sending).
-//! Not reimplemented: package downloading (SKIP, DLMGR, FAILCODE).
+//! Not reimplemented: SKIP, FAILCODE.
 
 use crate::net::{ConnState, Connection, NetEvent, CHTYPE_ACTOR, CHTYPE_CONTROL, CHTYPE_FILE};
 use crate::net_map::{PackageInfo, PackageMap};
@@ -50,6 +50,8 @@ pub struct NetConn {
     /// Packages sent by the server (UFileChannels opened by this client) and package received by the client (net_file.rs).
     pub sends: Vec<crate::net_file::SendFile>,
     pub download: Option<crate::net_file::Download>,
+    /// Download managers announced by the server (+0x3EC8).
+    pub managers: Vec<crate::net_file::DownloadManager>,
 }
 }
 
@@ -74,6 +76,7 @@ impl NetConn {
             resolve: None,
             sends: Vec::new(),
             download: None,
+            managers: Vec::new(),
         })
     }
 }
@@ -89,6 +92,8 @@ pub struct PendingLevel {
     pub sent_join: bool,
     pub files_needed: i32,
     pub error: String,
+    /// Packages of the server found in the cache or received into it: name and file.
+    pub received: Vec<(String, std::path::PathBuf)>,
 }
 
 /// appTimestamp: _strdate then _strtime ("MM/DD/YY HH:MM:SS").
@@ -1006,6 +1011,9 @@ impl Vm {
             }
             // UFileChannel::Tick of the connection's file channels.
             self.net_files_tick(which);
+            if which.is_none() {
+                self.net_http_tick();
+            }
             let Some(c) = self.net_conn(which) else { continue };
             let pc = c.pc;
             let fatal = std::mem::take(&mut c.conn.fatal);
@@ -1304,6 +1312,11 @@ impl Vm {
             if let Some(c) = self.net_conn(None) {
                 c.package_map.list.push(info);
             }
+        } else if let Some(rest) = parse_command(text, "DLMGR") {
+            let manager = crate::net_file::DownloadManager::parse(rest);
+            if let Some(c) = self.net_conn(None) {
+                c.managers.extend(manager);
+            }
         } else if let Some(rest) = parse_command(text, "USERFLAG") {
             let v = crate::config::atoi(&rest.chars().collect::<Vec<_>>(), 0);
             if let Some(c) = self.net_conn(None) {
@@ -1364,15 +1377,16 @@ impl Vm {
             let list = self.net_conn(None).map(|c| c.package_map.list.clone()).unwrap_or_default();
             let dir = self.config.as_ref().map(|c| c.dir().to_path_buf()).unwrap_or_default();
             let mut packages_list = Vec::new();
+            let mut received = Vec::new();
             for p in &list {
                 // appFindPackageFile (Core): a file with this name and this GUID; a "Name.dll" with a size > 0 replaces it.
-                let mut here = self.packages.iter().find(|q| q.name.eq_ignore_ascii_case(&p.name)).map(|q| q.package.header.guid).or_else(|| self.library.as_mut().and_then(|l| l.get(&p.name)).map(|q| q.package.header.guid));
+                // The packages of the server being left give way to the game's own.
+                let in_use = self.received.iter().any(|r| r.name.eq_ignore_ascii_case(&p.name));
+                let mut here = if in_use { None } else { self.packages.iter().find(|q| q.name.eq_ignore_ascii_case(&p.name)).map(|q| q.package.header.guid).or_else(|| self.library.as_mut().and_then(|l| l.get(&p.name)).map(|q| q.package.header.guid)) };
                 // appFindPackageFile: a package with this GUID already received into the cache (Cache\cache.ini, GUID.uxx).
                 if here != Some(p.guid) {
                     if let Some(path_buf) = self.cache_finds(&p.guid) {
-                        if let Some(lib) = self.library.as_mut() {
-                            lib.set_file(&p.name, path_buf);
-                        }
+                        received.push((p.name.clone(), path_buf));
                         here = Some(p.guid);
                     }
                 }
@@ -1396,6 +1410,7 @@ impl Vm {
             let p = self.ipdrv.pending.as_mut().unwrap();
             p.level = level;
             p.lone = lone;
+            p.received = received;
             p.files_needed += r.files_needed;
             if let Some(e) = r.error {
                 p.error = e;

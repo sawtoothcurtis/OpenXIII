@@ -251,9 +251,8 @@ impl CharacterModel {
         // The pose only changes the points: no copy of the whole mesh (with_points), and
         // the two rotation matrices computed once.
         let mesh = &self.mesh;
-        let o = crate::level::rotation_matrix(mesh.rot_origin);
-        let r = crate::level::rotation_matrix(actor.rotation);
-        let mut positions: Vec<[f32; 3]> = points.iter().map(|&p| actor.transform_with(&r, mesh.transform_point_with(&o, p))).collect();
+        let place = SkeletalPlacement::new(mesh, actor);
+        let mut positions: Vec<[f32; 3]> = points.iter().map(|&p| place.point(p)).collect();
         // Prolonged arms (improved build, wide display): shortened to the length chosen in play
         // (`arm_extension::shown_length`), then kept out of the 4:3 picture the game draws the first-person
         // models in; folded onto their cuts while that picture is not known (and in local split
@@ -274,7 +273,7 @@ impl CharacterModel {
         // Normal brought into world space and normalised once per point (same operations as
         // per wedge: several wedges share a point).
         #[allow(unused_mut)]
-        let mut normals: Vec<[f32; 3]> = normals.iter().map(|&n| unit(actor.transform_normal_with(&r, mesh.transform_normal_with(&o, n)))).collect();
+        let mut normals: Vec<[f32; 3]> = normals.iter().map(|&n| unit(place.normal(n))).collect();
         // An added point folded back onto its cut takes the cut's normal too, so that the outline
         // pass (pushed along the normals) leaves the folded faces flat.
         if let Some((_, first, from, _)) = &self.prolonged_from {
@@ -315,9 +314,10 @@ impl CharacterModel {
             crate::arm_extension::fold(&mut points, *first, from);
         }
         let posed = &self.mesh;
-        let o = crate::level::rotation_matrix(posed.rot_origin);
-        let r = crate::level::rotation_matrix(actor.rotation);
-        let positions: Vec<[f32; 3]> = points.iter().map(|&p| actor.transform_with(&r, posed.transform_point_with(&o, p))).collect();
+        let place = SkeletalPlacement::new(posed, actor);
+        // A mirrored actor's faces turn the other way round: their outward normal too.
+        let side = if place.mirrored() { -1.0 } else { 1.0 };
+        let positions: Vec<[f32; 3]> = points.iter().map(|&p| place.point(p)).collect();
         let mut normals = vec![[0.0f32; 3]; positions.len()];
         for f in &posed.faces {
             let [a, b, c] = f.wedges.map(|w| posed.wedges[w as usize].point as usize);
@@ -329,7 +329,7 @@ impl CharacterModel {
             let n = [e2[1] * e1[2] - e2[2] * e1[1], e2[2] * e1[0] - e2[0] * e1[2], e2[0] * e1[1] - e2[1] * e1[0]];
             for i in [a, b, c] {
                 for k in 0..3 {
-                    normals[i][k] += n[k];
+                    normals[i][k] += n[k] * side;
                 }
             }
         }
@@ -344,6 +344,61 @@ impl CharacterModel {
             })
             .collect()
     }
+}
+
+/// Mesh to world for a skeletal mesh, as USkeletalMeshInstance::GetFrame's frame (skel.rs
+/// `frame_actor`): DrawScale3D applies along the mesh's own axes, with the mesh's
+/// Scale, before RotOrigin. (A StaticMesh has no RotOrigin.) The Hook item mirrors its model that
+/// way (DrawScale3D.X = -1) to hold the winch's remote control in the right hand: along the
+/// actor's axes, the model would end up behind the eye.
+struct SkeletalPlacement<'a> {
+    mesh: &'a SkeletalMesh,
+    actor: &'a MeshActor,
+    origin_rotation: [[f32; 3]; 3],
+    actor_rotation: [[f32; 3]; 3],
+    /// A scale that differs along the axes; None when it is the same along the three (the order
+    /// makes no difference then).
+    mesh_axes_scale: Option<[f32; 3]>,
+}
+
+impl<'a> SkeletalPlacement<'a> {
+    fn new(mesh: &'a SkeletalMesh, actor: &'a MeshActor) -> Self {
+        let s = actor.scale;
+        SkeletalPlacement {
+            mesh,
+            actor,
+            origin_rotation: crate::level::rotation_matrix(mesh.rot_origin),
+            actor_rotation: crate::level::rotation_matrix(actor.rotation),
+            mesh_axes_scale: (s[0] != s[1] || s[1] != s[2]).then_some(s),
+        }
+    }
+
+    fn mirrored(&self) -> bool {
+        self.actor.scale.iter().filter(|s| **s < 0.0).count() % 2 == 1
+    }
+
+    fn point(&self, p: [f32; 3]) -> [f32; 3] {
+        let Some(s) = self.mesh_axes_scale else {
+            return self.actor.transform_with(&self.actor_rotation, self.mesh.transform_point_with(&self.origin_rotation, p));
+        };
+        let (m, a) = (self.mesh, self.actor);
+        let p = rotate(&self.origin_rotation, [0, 1, 2].map(|k| (p[k] - m.origin[k]) * m.scale[k] * s[k]));
+        let p = rotate(&self.actor_rotation, p);
+        [0, 1, 2].map(|k| p[k] + a.location[k] + a.pre_pivot[k])
+    }
+
+    /// Not normalised.
+    fn normal(&self, n: [f32; 3]) -> [f32; 3] {
+        let Some(s) = self.mesh_axes_scale else {
+            return self.actor.transform_normal_with(&self.actor_rotation, self.mesh.transform_normal_with(&self.origin_rotation, n));
+        };
+        let n = [0, 1, 2].map(|k| if s[k] != 0.0 { n[k] / s[k] } else { n[k] });
+        rotate(&self.actor_rotation, self.mesh.transform_normal_with(&self.origin_rotation, n))
+    }
+}
+
+fn rotate(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [0, 1, 2].map(|k| v[0] * m[0][k] + v[1] * m[1][k] + v[2] * m[2][k])
 }
 
 /// Static mesh object moved by the game (door, lift…).
@@ -512,4 +567,50 @@ fn coop_arms_reach_the_eye_as_the_mesh_they_copy() {
     assert!(copies_reaches_eye("Mod.SheridanGrey.fpsbazookam"));
     assert!(!copies_reaches_eye("Mod.Jones.FpsBerrettaM"));
     assert!(!copies_reaches_eye("Mod.Jones.FpsBazookaMX"));
+}
+
+/// A skeletal mesh whose DrawScale3D differs along the axes stands where ULodMesh::MeshToWorld
+/// puts it, mirrored or not; applied along the actor's axes, the mirrored grappling
+/// hook item ends up on the other side of the eye.
+#[cfg(test)]
+#[test]
+fn a_mirrored_skeletal_mesh_stands_where_the_game_puts_it() {
+    use crate::coords::{matrix_mul, rotation_translation_matrix, scale_rotation_matrix};
+    let mut mesh = SkeletalMesh {
+        version: 0, legacy_vertices: Vec::new(), legacy_triangles: Vec::new(), textures: Vec::new(), scale: [1.0; 3], origin: [0.0; 3], rot_origin: [0; 3],
+        faces: Vec::new(), wedges: Vec::new(), materials: Vec::new(), points: Vec::new(), bones: Vec::new(), animation: 0, influences: Vec::new(),
+    };
+    let mut seed = 0x1357_9bdfu32;
+    let mut random = |range: f32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * range
+    };
+    let mut elsewhere = 0;
+    for case in 0..300 {
+        mesh.rot_origin = [0; 3].map(|_| random(32768.0) as i32);
+        mesh.scale = [0; 3].map(|_| 1.0 + random(0.5));
+        mesh.origin = [0; 3].map(|_| random(10.0));
+        let draw_scale = 0.3 + random(0.1);
+        let ds3 = if case % 2 == 0 { [-1.0, 1.0, 1.0] } else { [0; 3].map(|_| 1.0 + random(0.5)) };
+        let actor = MeshActor {
+            actor: String::new(), mesh: String::new(), location: [0; 3].map(|_| random(500.0)), rotation: [0; 3].map(|_| random(32768.0) as i32),
+            scale: ds3.map(|s| s * draw_scale), pre_pivot: [0; 3].map(|_| random(5.0)), blocks: false,
+        };
+        let a = scale_rotation_matrix(mesh.rot_origin, [0, 1, 2].map(|k| actor.scale[k] * mesh.scale[k]));
+        let b = rotation_translation_matrix(actor.rotation, [0, 1, 2].map(|k| actor.pre_pivot[k] + actor.location[k]));
+        let m = matrix_mul(&a, &b);
+        let place = SkeletalPlacement::new(&mesh, &actor);
+        assert_eq!(place.mirrored(), case % 2 == 0);
+        for _ in 0..4 {
+            let p = [0; 3].map(|_| random(60.0));
+            let v = [0, 1, 2].map(|k| p[k] - mesh.origin[k]);
+            let wanted = [0, 1, 2].map(|k| v[0] * m[k] + v[1] * m[4 + k] + v[2] * m[8 + k] + m[12 + k]);
+            let ours = place.point(p);
+            // The game reads its sines in a table of 16384 steps.
+            assert!((0..3).all(|k| (ours[k] - wanted[k]).abs() < 0.1), "case {case}: {ours:?} instead of {wanted:?}");
+            let before = actor.transform_with(&place.actor_rotation, mesh.transform_point_with(&place.origin_rotation, p));
+            elsewhere += usize::from((0..3).any(|k| (before[k] - wanted[k]).abs() > 1.0));
+        }
+    }
+    assert!(elsewhere > 1000, "the actor's axes would do as well: {elsewhere}");
 }

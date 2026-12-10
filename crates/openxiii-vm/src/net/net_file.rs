@@ -7,8 +7,10 @@
 //! Deliberate differences in OpenXIII: downloading is allowed
 //! (shipped XIII.ini: AllowDownloads=False); the client only writes into the Cache folder, under the GUID's name, never
 //! overwriting a file (the original replaces it); it refuses a file larger than SIZE_MAX or that is not the announced
-//! package (signature and GUID). Not reimplemented: the F10 key (Skip/Cancel, TrySkipFile) and compressed
-//! packages (never sent: no DownloadManagers with COMPRESSION).
+//! package (signature and GUID). Not reimplemented: the F10 key (Skip/Cancel, TrySkipFile).
+//!
+//! The server may announce download managers (DLMGR): IpDrv.HTTPDownload (net_http.rs), from a web address, possibly
+//! compressed (uz.rs), and Engine.ChannelDownload, over the connection. One that fails gives way to the next.
 
 use crate::net::{OutBunch, CHTYPE_FILE};
 use crate::net_actor::Which;
@@ -21,7 +23,7 @@ use std::path::PathBuf;
 /// Maximum size of a received package (the game's largest package, XIIIPersos, is 32.7 MiB).
 pub const SIZE_MAX: u64 = 96 << 20;
 /// PKG_Need (0x8000): package missing, to be received.
-const PKG_NEED: u32 = 0x8000;
+pub(crate) const PKG_NEED: u32 = 0x8000;
 /// Signature of an Unreal package.
 const PACKAGE_TAG: u32 = 0x9E2A_83C1;
 
@@ -39,11 +41,45 @@ pub struct SendFile {
     pub credit_time: Option<f64>,
 }
 
-/// Reception of a package by the client (UChannelDownload: Info +0x30, PackageIndex +0x2C, FileAr +0x44, TempFilename
-/// +0x48, Error +0x148, Transfered +0x248).
+/// Classes of the download managers (UDownload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadClass {
+    Channel,
+    Http,
+}
+
+/// One entry of the connection's download managers (+0x3EC8): class, Params (+0x10), Compression (+0x1C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadManager {
+    pub class: DownloadClass,
+    pub params: String,
+    pub compression: bool,
+}
+
+impl DownloadManager {
+    /// DLMGR of UNetPendingLevel::NotifyReceivedText. None: the class is not found, the entry is removed.
+    pub(crate) fn parse(text: &str) -> Option<DownloadManager> {
+        let value = |key: &str| crate::value::parse_fstring(text, key).unwrap_or_default();
+        let class = match value("CLASS=").to_ascii_lowercase().as_str() {
+            "engine.channeldownload" => DownloadClass::Channel,
+            "ipdrv.httpdownload" => DownloadClass::Http,
+            _ => return None,
+        };
+        // ParseUBOOL (Core).
+        let compression = value("COMPRESSION=");
+        let compression = ["On", "True", "1"].iter().any(|yes| compression.eq_ignore_ascii_case(yes));
+        Some(DownloadManager { class, params: value("PARAMS="), compression })
+    }
+}
+
+/// Reception of a package by the client (UDownload: Info +0x30, PackageIndex +0x2C, FileAr +0x44, TempFilename
+/// +0x48, Error +0x148, Transfered +0x248, Compressed +0x250).
 #[derive(Debug)]
 pub struct Download {
-    pub ch: usize,
+    /// UChannelDownload: the file channel.
+    pub ch: Option<usize>,
+    /// UHTTPDownload.
+    pub http: Option<Box<crate::net_http::HttpDownload>>,
     pub package: usize,
     pub name_value: String,
     pub guid: [u8; 16],
@@ -52,6 +88,33 @@ pub struct Download {
     pub file_value: Option<std::fs::File>,
     pub received: i32,
     pub error_value: String,
+}
+
+impl Download {
+    fn new(package: usize, info: &crate::net_map::PackageInfo, ch: Option<usize>, http: Option<Box<crate::net_http::HttpDownload>>) -> Download {
+        Download {
+            ch,
+            http,
+            package,
+            name_value: info.name.clone(),
+            guid: info.guid,
+            size_value: info.file_size,
+            temporary: None,
+            file_value: None,
+            received: 0,
+            error_value: String::new(),
+        }
+    }
+
+    /// The compressed part of DownloadDone: the received file is replaced by its content. Error: the
+    /// localized key. OpenXIII check: nothing much larger than the announced package is written.
+    fn uncompress(&self) -> Result<(), &'static str> {
+        let path = self.temporary.as_ref().ok_or("NetOpen")?;
+        let data = std::fs::read(path).map_err(|_| "NetOpen")?;
+        let limit = (self.size_value.max(0) as u64).min(SIZE_MAX) as usize * 2 + 0x10000;
+        let content = crate::uz::decompress(&data, limit).map_err(|_| "NetSize")?;
+        std::fs::write(path, content).map_err(|_| "NetOpen")
+    }
 }
 
 /// UChannel::MaxSendBytes: MaxPacket × 8, minus the packet header if Out is empty, minus Out and
@@ -377,11 +440,27 @@ impl Vm {
         }
     }
 
-    /// UNetConnection::ReceiveFile then UChannelDownload::ReceiveFile: file channel opened
-    /// here, GUID sent in a reliable bunch.
+    /// UNetConnection::ReceiveFile: the first download manager, Engine.ChannelDownload without any.
+    /// UChannelDownload::ReceiveFile: file channel opened here, GUID sent in a reliable bunch.
     fn net_receive_file(&mut self, package: usize) {
         let Some(info) = self.net_conn_ref(None).and_then(|c| c.package_map.list.get(package).cloned()) else { return };
         let Some(c) = self.net_conn(None) else { return };
+        if c.managers.is_empty() {
+            c.managers.push(DownloadManager { class: DownloadClass::Channel, params: String::new(), compression: false });
+        }
+        let manager = c.managers[0].clone();
+        if manager.class == DownloadClass::Http {
+            let http = (!manager.params.is_empty()).then(|| {
+                let proxy = self.http_proxy();
+                let http = crate::net_http::HttpDownload::start(&manager.params, &info.url, manager.compression, proxy);
+                self.log.push(format!("DevNet: Downloading '{}' from {}", info.name, http.url.string()));
+                Box::new(http)
+            });
+            if let Some(c) = self.net_conn(None) {
+                c.download = Some(Download::new(package, &info, None, http));
+            }
+            return;
+        }
         let Some(ch) = c.conn.create_channel(CHTYPE_FILE, true, None) else {
             let e = self.error_engine("ChAllocate");
             self.net_received_file(package, &info.name, e);
@@ -391,26 +470,56 @@ impl Vm {
         bunch.data.write_bytes(&info.guid);
         bunch.b_reliable = true;
         c.conn.send_bunch(bunch, false);
-        c.download = Some(Download {
-            ch,
-            package,
-            name_value: info.name.clone(),
-            guid: info.guid,
-            size_value: info.file_size,
-            temporary: None,
-            file_value: None,
-            received: 0,
-            error_value: String::new(),
-        });
+        c.download = Some(Download::new(package, &info, Some(ch), None));
+    }
+
+    /// ProxyServerHost and ProxyServerPort of [IpDrv.HTTPDownload] (UHTTPDownload::StaticConstructor).
+    fn http_proxy(&mut self) -> Option<(String, u16)> {
+        let ini = self.config.as_mut()?;
+        let host = ini.get_string("IpDrv.HTTPDownload", "ProxyServerHost", "System").filter(|h| !h.is_empty())?;
+        let port = ini.get_string("IpDrv.HTTPDownload", "ProxyServerPort", "System").unwrap_or_default();
+        Some((host, crate::config::atoi(&port.chars().collect::<Vec<_>>(), 0) as u16))
+    }
+
+    /// UHTTPDownload::Tick, called by the connection's tick.
+    pub(crate) fn net_http_tick(&mut self) {
+        let Some(t) = self.net_conn(None).and_then(|c| c.download.as_mut()) else { return };
+        let Some(mut http) = t.http.take() else { return };
+        let mut events = Vec::new();
+        http.tick(t.received, t.size_value, &mut |e| events.push(e));
+        t.http = Some(http);
+        for event in events {
+            match event {
+                crate::net_http::Event::Data(bytes) => self.net_download_data(&bytes),
+                crate::net_http::Event::Error(key, argument) => {
+                    let e = crate::value::printf_s(&self.error_engine(key), &[&argument]);
+                    if let Some(t) = self.net_conn(None).and_then(|c| c.download.as_mut()) {
+                        t.error_value = e;
+                    }
+                }
+                crate::net_http::Event::Done => {
+                    if let Some(t) = self.net_conn(None).and_then(|c| c.download.take()) {
+                        self.net_download_done(t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// UFileChannel::ReceivedBunch on the client.
+    fn net_file_data(&mut self, ch: usize, data: &mut BitReader) {
+        let n = data.num.saturating_sub(data.pos) / 8;
+        let bytes_value = data.read_bytes(n);
+        if self.net_conn_ref(None).and_then(|c| c.download.as_ref()).is_some_and(|t| t.ch == Some(ch)) {
+            self.net_download_data(&bytes_value);
+        }
     }
 
     /// UDownload::ReceiveData: on the first block, "Receiving package '%s'" and a temporary file in the
     /// cache (otherwise "NetOpen"); write (otherwise "NetWrite"); Transfered, then the progress messages.
-    fn net_file_data(&mut self, ch: usize, data: &mut BitReader) {
-        let n = data.num.saturating_sub(data.pos) / 8;
-        let bytes_value = data.read_bytes(n);
+    fn net_download_data(&mut self, bytes_value: &[u8]) {
         let dir = self.folder_cache();
-        let Some(t) = self.net_conn(None).and_then(|c| c.download.as_mut()).filter(|t| t.ch == ch) else { return };
+        let Some(t) = self.net_conn(None).and_then(|c| c.download.as_mut()) else { return };
         // OpenXIII check: nothing more after an error.
         if !t.error_value.is_empty() {
             return;
@@ -438,7 +547,7 @@ impl Vm {
             t.error_value = "size exceeded".into();
             return;
         }
-        if t.file_value.as_mut().is_some_and(|f| f.write_all(&bytes_value).is_err()) {
+        if t.file_value.as_mut().is_some_and(|f| f.write_all(bytes_value).is_err()) {
             let temp = t.temporary.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             let e = crate::value::printf_s(&self.error_engine("NetWrite"), &[&temp]);
             self.net_conn(None).and_then(|c| c.download.as_mut()).unwrap().error_value = e;
@@ -464,8 +573,18 @@ impl Vm {
             }
             return;
         }
-        let Some(mut t) = self.net_conn(None).and_then(|c| c.download.take()).filter(|t| t.ch == ch) else { return };
+        let Some(t) = self.net_conn(None).and_then(|c| if c.download.as_ref()?.ch == Some(ch) { c.download.take() } else { None }) else { return };
+        self.net_download_done(t);
+    }
+
+    /// UDownload::DownloadDone: a compressed file is decoded, then checked and moved (end_download).
+    fn net_download_done(&mut self, mut t: Download) {
         t.file_value = None;
+        if t.error_value.is_empty() && t.received != 0 && t.http.as_ref().is_some_and(|h| h.compressed) {
+            if let Err(key) = t.uncompress() {
+                t.error_value = self.error_engine(key);
+            }
+        }
         let dir = self.folder_cache();
         let g = guid_string(&t.guid);
         let dest = dir.join(format!("{g}.uxx"));
@@ -493,7 +612,7 @@ impl Vm {
             }
         } else {
             // Cache\cache.ini [Cache] GUID=value (Info.URL, the USES's FNAME, if it is not empty, otherwise the package name),
-            // then the library knows the package.
+            // then the level being joined uses it (received.rs).
             let ini = dir.join("cache.ini");
             let mut text_value = std::fs::read_to_string(&ini).unwrap_or_default();
             if !text_value.lines().any(|l| l.trim().eq_ignore_ascii_case("[Cache]")) {
@@ -502,8 +621,8 @@ impl Vm {
             let value_value = self.net_conn_ref(None).and_then(|c| c.package_map.list.get(t.package)).map(|p| p.url.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| t.name_value.clone());
             text_value.push_str(&format!("{g}={value_value}\r\n"));
             let _ = std::fs::write(&ini, text_value);
-            if let Some(lib) = self.library.as_mut() {
-                lib.set_file(&t.name_value, dest.clone());
+            if let Some(p) = self.ipdrv.pending.as_mut() {
+                p.received.push((t.name_value.clone(), dest.clone()));
             }
             // Notify->NotifyProgress("Success", "Received '%s'", 4.0).
             self.engine_set_progress("Success", &format!("Received '{}'", t.name_value), 4.0);
@@ -511,14 +630,18 @@ impl Vm {
         self.net_received_file(t.package, &t.name_value, error_value);
     }
 
-    /// UNetPendingLevel::NotifyReceivedFile (received_file) with a single manager, Engine.ChannelDownload.
+    /// UNetPendingLevel::NotifyReceivedFile (received_file).
     fn net_received_file(&mut self, package: usize, name_value: &str, error_value: String) {
         let Some(p) = self.ipdrv.pending.as_ref() else { return };
         let flags: Vec<u32> = self.net_conn_ref(None).map(|c| c.package_map.list.iter().map(|p| p.package_flags).collect()).unwrap_or_default();
-        let mut state_value = ReceivedState { flags, files_needed: p.files_needed, error_value: p.error.clone(), handlers: 1 };
+        let handlers = self.net_conn_ref(None).map_or(0, |c| c.managers.len());
+        let mut state_value = ReceivedState { flags, files_needed: p.files_needed, error_value: p.error.clone(), handlers };
         let fmt = self.error_engine("DownloadFailed");
         let next_one = received_file(&mut state_value, package, &error_value, false, || crate::value::printf_s(&fmt, &[name_value, &error_value]));
         if let Some(c) = self.net_conn(None) {
+            if state_value.handlers < c.managers.len() {
+                c.managers.remove(0);
+            }
             for (p, f) in c.package_map.list.iter_mut().zip(&state_value.flags) {
                 p.package_flags = *f;
             }

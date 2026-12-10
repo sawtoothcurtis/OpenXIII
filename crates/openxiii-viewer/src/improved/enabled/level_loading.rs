@@ -2,9 +2,9 @@
 /// actors, not as static geometry), then `load`. Both only read the game's files: the game
 /// thread keeps drawing the loading picture meanwhile (finding the movers loads every System
 /// package into a VM of its own, about half a second, which used to run on the game thread).
-fn load_level(game: &Path, map: &str) -> Loaded {
-    let exclude = game::Game::mover_names(game, map).unwrap_or_default();
-    load(game, map, &exclude)
+fn load_level(game: &Path, map: &str, received: &Received) -> Loaded {
+    let exclude = game::Game::mover_names(game, map, received).unwrap_or_default();
+    load(game, map, &exclude, received)
 }
 
 /// Improved build: a map change held by a mod's script (`hold_start()` in its `on("loading")`
@@ -43,10 +43,10 @@ impl App {
     }
 }
 
-fn level_exclusions(_game: &Path, _map: &str) {}
+fn level_exclusions(_game: &Path, _map: &str, _received: &Received) {}
 
-fn load_travel_level(game: &Path, map: &str, _exclusions: &()) -> Loaded {
-    load_level(game, map)
+fn load_travel_level(game: &Path, map: &str, _exclusions: &(), received: &Received) -> Loaded {
+    load_level(game, map, received)
 }
 
 fn refresh_level_graphics(g: &mut game::Game, game_dir: &Path) {
@@ -312,7 +312,7 @@ impl App {
             (_, Some(w)) => {
                 let dir = self.options.game.clone();
                 let stem = w.clone();
-                self.viewer.preload = Some((w, std::thread::spawn(move || load_level(&dir, &stem))));
+                self.viewer.preload = Some((w, std::thread::spawn(move || load_level(&dir, &stem, &Received::new()))));
             }
             (Some(_), None) => self.viewer.preload = None,
             (None, None) => {}
@@ -373,7 +373,8 @@ impl App {
 
     fn start_loading_recap(&mut self, req: openxiii_vm::travel::TravelRequest, map: String, game_dir: &Path) {
         let (dir, stem) = (game_dir.to_path_buf(), map.clone());
-        let job = std::thread::spawn(move || load_level(&dir, &stem));
+        let received = self.game.as_ref().map(|g| g.vm.received_packages()).unwrap_or_default();
+        let job = std::thread::spawn(move || load_level(&dir, &stem, &received));
         let pad_down = self.recap_pad_buttons();
         self.viewer.recap_wait = Some(RecapWait {
             req: Some(req),

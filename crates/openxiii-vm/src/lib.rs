@@ -393,6 +393,8 @@ pub mod kdop;
 pub mod layout;
 #[path = "storage/load.rs"]
 pub mod load;
+#[path = "storage/received.rs"]
+mod received;
 #[path = "audio/material_sound.rs"]
 pub mod material_sound;
 #[path = "physics/mover_physics.rs"]
@@ -417,6 +419,10 @@ pub mod net;
 pub mod server;
 #[path = "net/net_file.rs"]
 pub mod net_file;
+#[path = "net/net_http.rs"]
+pub mod net_http;
+#[path = "net/uz.rs"]
+mod uz;
 #[path = "net/net_game.rs"]
 pub mod net_game;
 #[path = "storage/order_original.rs"]
@@ -1081,6 +1087,8 @@ pub struct Vm {
     /// Exports of the script packages whose class is a script class (lowercase path
     /// "package.outer.name" → package, export).
     pub(crate) script_exports: HashMap<String, (usize, usize)>,
+    /// Packages received from the server whose level is loaded (received.rs).
+    pub(crate) received: Vec<received::ReceivedPackage>,
     /// UGameEngine subsystems that survive the map change (saves, music).
     pub engine: save::EngineState,
     /// EXIT / QUIT requested by a command (appRequestExit).
@@ -1459,6 +1467,7 @@ impl Vm {
             library: None,
             asset_cache: HashMap::new(),
             script_exports: HashMap::new(),
+            received: Vec::new(),
             engine: Default::default(),
             quit_requested: false,
             command_from_pc: false,

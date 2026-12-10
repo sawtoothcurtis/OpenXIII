@@ -248,8 +248,17 @@ fn parse_args() -> Result<Options, String> {
     Ok(options)
 }
 
-fn load(game: &Path, map: &str, exclude: &std::collections::HashSet<String>) -> Result<(openxiii_assets::world::World, Library), String> {
-    let path = openxiii_package::library::map_path(game, map);
+/// Packages received from the server being joined (name, file): its map and what it uses.
+type Received = Vec<(String, PathBuf)>;
+
+/// File of the map: the one received from the server, otherwise the game's.
+fn map_file_path(game: &Path, map: &str, received: &Received) -> PathBuf {
+    let received = received.iter().find(|(name, _)| name.eq_ignore_ascii_case(map)).map(|(_, path)| path.clone());
+    received.unwrap_or_else(|| openxiii_package::library::map_path(game, map))
+}
+
+fn load(game: &Path, map: &str, exclude: &std::collections::HashSet<String>, received: &Received) -> Result<(openxiii_assets::world::World, Library), String> {
+    let path = map_file_path(game, map, received);
     openxiii_package::events::log("map_start", || map.to_string(), String::new);
     let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     openxiii_package::events::file_read(&path, data.len());
@@ -257,6 +266,9 @@ fn load(game: &Path, map: &str, exclude: &std::collections::HashSet<String>) -> 
     let mut library = Library::new(game).map_err(|e| e.to_string())?;
     // Improved build: the menus' onomatopoeias redrawn on other cores while the map loads.
     prepare_menu_art(game);
+    for (name, file) in received {
+        library.set_file(name, file.clone());
+    }
     library.insert(map, path, data, package);
     let world = openxiii_assets::world::build_world_excluding(&mut library, map, exclude).ok_or("unreadable map")?;
     openxiii_package::events::log("map_end", || map.to_string(), String::new);
@@ -273,8 +285,9 @@ fn headless_travel(
 ) -> Option<(openxiii_assets::world::World, Library, game::Game)> {
     let _math = vm.session.math.enter();
     let map = map_stem(&req.url);
-    let exclude = game::Game::mover_names(game_dir, &map).unwrap_or_default();
-    let (world, mut library) = match load(game_dir, &map, &exclude) {
+    let received = vm.received_packages();
+    let exclude = game::Game::mover_names(game_dir, &map, &received).unwrap_or_default();
+    let (world, mut library) = match load(game_dir, &map, &exclude, &received) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("travel to {map}: {e}");
@@ -1000,6 +1013,9 @@ fn draw_viewport_frame(
         let mut projectors = g.projector_draws(&camera, model.as_deref(), f.fov);
         // Improved build: the character screen's other players' shadows are not this view's.
         projectors.retain(|d| !f.hidden_projectors.contains(&d.info.projector));
+        let mut skin_projectors = g.character_projectors(c);
+        skin_projectors.retain(|(_, d)| !f.hidden_projectors.contains(&d.info.projector));
+        r.set_character_projectors(&skin_projectors, library);
         r.set_trails(g.trail_batches(&camera));
         r.set_particles(&sprites, &meshes, library);
         r.set_bsp_projectors(&projectors, library);
@@ -2398,6 +2414,7 @@ impl App {
             if let Some(library) = self.library.as_mut() {
                 r.set_particles(&sprites, &meshes, library);
                 r.set_bsp_projectors(&projectors, library);
+                r.set_character_projectors(&g.character_projectors(c), library);
             }
         }
         mark_step(&mut self.perf_steps, 5);
@@ -2560,7 +2577,8 @@ impl App {
         println!("travel to {}", req.url.string());
         // Faithful build: the level's movers found here, on the game thread, as before (the
         // improved build finds them on the worker thread, load_level).
-        let exclusions = level_exclusions(&game_dir, &map);
+        let received = self.game.as_ref().map(|g| g.vm.received_packages()).unwrap_or_default();
+        let exclusions = level_exclusions(&game_dir, &map, &received);
         // UWinLoadingAnimationThreadLauncher: during LoadMap, the loading animation is
         // redrawn every 75 to 124 ms (loading_anim.rs).
         // The animation thread has its own rand() (multithreaded msvcr70: _tiddata->_holdrand,
@@ -2594,7 +2612,7 @@ impl App {
             renderer::diag(&format!("load: waited {} ms for the preloaded packages", self.travel_started.elapsed().as_millis()));
             job.join().unwrap_or_else(|_| Err("loading: panic".to_string()))
         } else { std::thread::scope(|scope| {
-                let job = scope.spawn(openxiii_math::inherit(|| load_travel_level(&game_dir, &map, &exclusions)));
+                let job = scope.spawn(openxiii_math::inherit(|| load_travel_level(&game_dir, &map, &exclusions, &received)));
             while !job.is_finished() {
                 let Some(a) = anim.as_mut() else { break };
                 self.loading_frame(a);
@@ -3646,8 +3664,8 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
     // Start URL: options from [DefaultPlayer], map and portal ("Hual02#Teleporter2").
     let url = openxiii_vm::travel::start_url(&openxiii_package::system_dir(&options.game), &options.map);
     options.map = map_stem(&url);
-    let exclude = if options.play { game::Game::mover_names(&options.game, &options.map).unwrap_or_default() } else { Default::default() };
-    let (mut world, mut library) = match load(&options.game, &options.map, &exclude) {
+    let exclude = if options.play { game::Game::mover_names(&options.game, &options.map, &Received::new()).unwrap_or_default() } else { Default::default() };
+    let (mut world, mut library) = match load(&options.game, &options.map, &exclude, &Received::new()) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("error: {e}");
@@ -4111,6 +4129,7 @@ async fn capture_shot(
         let model = r.model();
         let projectors = g.projector_draws(&camera, model.as_deref(), g.fov().unwrap_or(85.0));
         r.set_bsp_projectors(&projectors, library);
+        r.set_character_projectors(&g.character_projectors(&chars), library);
         r.fov = g.fov();
         r.world_widen = g.world_widen();
         r.hook_rope = g.hook_rope();

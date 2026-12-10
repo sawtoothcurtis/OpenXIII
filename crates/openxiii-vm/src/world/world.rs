@@ -161,6 +161,11 @@ impl Vm {
     /// Loads a map: its classes, if any, then one VM object per actor.
     pub fn load_map(&mut self, path: &Path) -> std::io::Result<Vec<ObjId>> {
         let _math = self.session.math.enter();
+        // Client of a server: the packages received from it, before the map that uses them.
+        if self.ipdrv.pending.is_some() {
+            let list = self.received_packages();
+            self.use_received_packages(&list);
+        }
         // Map received from a server (net_file.rs): the library finds it in the cache under its GUID (like
         // appFindPackageFile with the announced GUID, before the game folders); the package keeps the map's name.
         let received = path.file_stem().and_then(|s| s.to_str()).map(str::to_string).and_then(|name_value| self.library.as_ref().and_then(|l| l.file_of(&name_value).cloned()).filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("uxx"))).map(|f| (name_value, f)));

@@ -49,8 +49,8 @@ pub fn cull_mode_draw(snapshot: Option<u8>, two_sided: bool, legacy: u8) -> u8 {
     if two_sided { 2 } else { snapshot.unwrap_or(legacy) }
 }
 
-/// Only non-pre-inverted Dynamic geometry. World/Replaced and the cartoon
-/// paths keep their old choices until their representation is proven.
+/// Only non-pre-inverted Dynamic geometry: World/Replaced keep their old choices until their
+/// representation is proven. The skeletal cartoon pass takes the same choice as its mesh.
 pub fn cull_mode_dynamic(snapshot: Option<u8>, dynamic: bool, two_sided: bool, legacy: u8) -> u8 {
     cull_mode_draw(if dynamic { snapshot } else { None },two_sided,legacy)
 }

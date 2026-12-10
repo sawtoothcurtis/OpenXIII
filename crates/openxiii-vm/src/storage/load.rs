@@ -186,12 +186,15 @@ impl Vm {
             // on (or read back from the cache), so they are ready when the menu shows them.
             crate::improved::storage::prefetch_menu_pictures(&self.engine.video.dir);
         }
-        self.register_classes();
+        let all: Vec<usize> = (0..self.packages.len()).collect();
+        self.register_classes(&all, 0);
         Ok(())
     }
 
-    fn register_classes(&mut self) {
-        for pi in 0..self.packages.len() {
+    /// Classes of the packages `list`; the default values from class `first` on are then bound
+    /// to the script objects they name.
+    pub(crate) fn register_classes(&mut self, list: &[usize], first: usize) {
+        for &pi in list {
             let p = &self.packages[pi].package;
             for i in 0..p.exports.len() {
                 if p.exports[i].serial_size == 0 {
@@ -261,11 +264,11 @@ impl Vm {
             self.create_cdo(c);
         }
         // ULinkerLoad: the objects referenced by the default values are loaded with them.
-        self.index_script_exports();
+        self.index_script_exports(list);
         // Mods build only: values of sub-objects (mod_defaults.rs), which need the index.
         #[cfg(feature = "mods")]
         self.apply_mod_subobjects();
-        for c in 0..self.classes.len() {
+        for c in first..self.classes.len() {
             let cdo = self.classes[c].cdo;
             self.resolve_object_refs(cdo);
         }
@@ -312,11 +315,12 @@ impl Vm {
     /// values ("gui.GUIController.GUI_SmallFont", "xiii.BloodShotEmitter.BloodShotEmitterA"…).
     /// Resources (materials, fonts, sounds, meshes…) stay paths (Value::Asset)
     /// that rendering and sound read from their packages.
-    fn index_script_exports(&mut self) {
+    fn index_script_exports(&mut self, list: &[usize]) {
         const RESOURCES: [&str; 8] = ["Material", "Font", "Sound", "Primitive", "MeshAnimation", "Palette", "Level", "Actor"];
         let bases: Vec<crate::value::ClassId> = RESOURCES.iter().filter_map(|n| self.class(n)).collect();
-        let mut index = HashMap::new();
-        for (pi, lp) in self.packages.iter().enumerate() {
+        let mut index = std::mem::take(&mut self.script_exports);
+        for &pi in list {
+            let lp = &self.packages[pi];
             let p = &lp.package;
             for e in 0..p.exports.len() {
                 let class_name = p.export_class(e);
@@ -507,7 +511,16 @@ impl Vm {
             self.clear_slot_cache();
             return;
         }
-        let super_class = self.classes[c].super_name.as_ref().and_then(|n| self.class_index.get(&n.to_lowercase()).copied());
+        // A package received from a server may name a class like one of the game's: its parent is
+        // looked up with its package.
+        let (package, export) = (self.classes[c].package, self.classes[c].export);
+        let super_class = if self.is_received_package(package) {
+            let lp = &self.packages[package];
+            let parent = objects::read_class(&lp.package, &lp.data, export).map_or(0, |k| k.state.body.header.super_field);
+            self.class_of_ref(package, parent)
+        } else {
+            self.classes[c].super_name.as_ref().and_then(|n| self.class_index.get(&n.to_lowercase()).copied())
+        };
         if let Some(s) = super_class {
             self.link_class(s);
         }

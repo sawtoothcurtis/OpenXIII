@@ -1557,9 +1557,15 @@ fn layout(game: &Path, class: &str) -> Result<(), String> {
 /// Collision geometry of the loaded map, built as for the viewer (BSP and
 /// fixed StaticMeshes, Mover shapes apart).
 pub(crate) fn prepare_collisions(vm: &mut openxiii_vm::Vm, game: &Path, map: &str, map_path: &Path) -> Result<(), String> {
-    let data = std::fs::read(&map_path).map_err(|e| e.to_string())?;
+    // Client of a server: the map and the packages received from it.
+    let received = vm.received_packages();
+    let map_path = received.iter().find(|(name, _)| name.eq_ignore_ascii_case(map)).map_or(map_path, |(_, path)| path.as_path());
+    let data = std::fs::read(map_path).map_err(|e| e.to_string())?;
     let package = Package::parse(&data).map_err(|e| e.to_string())?;
     let mut library = openxiii_package::library::Library::new(game).map_err(|e| e.to_string())?;
+    for (name, path) in &received {
+        library.set_file(name, path.clone());
+    }
     library.insert(map, map_path.to_path_buf(), data, package);
     // Like the viewer in play mode: Movers (doors, gates…) have their own collision
     // shape that follows their movements, outside the fixed geometry.

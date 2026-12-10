@@ -1058,6 +1058,14 @@ impl Vm {
         self.particle_frame_with(view, true)
     }
 
+    /// A hidden emitter held by a bone is drawn all the same with its support: FDynamicActor::Render
+    /// draws each actor attached to a bone of a drawn mesh without reading bHidden, which it sets
+    /// afterwards, so that the pass over the level's actors leaves it out.
+    fn drawn_on_bone(&self, a: ObjId, other_view: bool) -> bool {
+        let drawn = if other_view { &self.target_rendered } else { &self.rendered };
+        !self.native_prop(a, Field::AttachmentBone).as_name().is_empty() && drawn.contains(&a)
+    }
+
     fn particle_frame_with(&mut self, view: &pa::ViewFrame, other_view: bool) -> (Vec<SpriteBatch>, Vec<MeshBatch>) {
         let lockstep_drawing = other_view || self.lockstep.as_ref().is_some_and(|l| l.drawing());
         let mut out = Vec::new();
@@ -1075,7 +1083,7 @@ impl Vm {
             if self.objects[a].is_none() {
                 continue;
             }
-            if self.native_prop(a, Field::Hidden).as_bool() {
+            if self.native_prop(a, Field::Hidden).as_bool() && !self.drawn_on_bone(a, other_view) {
                 continue;
             }
             // Mods build only: a mod's own emitter seen only by its owner, or by everybody but

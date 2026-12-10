@@ -88,10 +88,11 @@ impl Game {
     }
 
     /// Lowercase names of the map's Mover actors, to exclude from the static geometry.
-    pub fn mover_names(game: &Path, map: &str) -> Result<std::collections::HashSet<String>, String> {
+    pub fn mover_names(game: &Path, map: &str, received: &crate::Received) -> Result<std::collections::HashSet<String>, String> {
         let mut vm = Vm::new();
         vm.session.math = openxiii_math::Mode::current();
         vm.load_dir(&openxiii_package::system_dir(&game)).map_err(|e| e.to_string())?;
+        vm.use_received_packages(received);
         vm.load_map(&openxiii_package::library::map_path(game, map)).map_err(|e| e.to_string())?;
         let mover = vm.class("Mover");
         Ok(vm
@@ -497,6 +498,13 @@ impl MeshVertices {
 }
 
 impl CharacterFrame<'_> {
+    /// Vertices given as they are (renderer tests).
+    #[cfg(test)]
+    pub(crate) fn of(vertices: Vec<Vertex>) -> CharacterFrame<'static> {
+        let count = vertices.len();
+        CharacterFrame { meshes: vec![FrameMesh { first: 0, count, vertices: Some(MeshVertices::Animated(vertices)) }], collapsed: &[], vertex_count: count }
+    }
+
     pub fn mesh(&self, owner: usize) -> &[Vertex] {
         let mesh = &self.meshes[owner];
         mesh.vertices.as_ref().map_or(&self.collapsed[..mesh.count], MeshVertices::slice)
@@ -1961,8 +1969,12 @@ impl Game {
         if !(n > 1e-3) {
             return None;
         }
-        // HookLink's LinkLength (100) / 2.
-        Some([[0, 1, 2].map(|k| at[k] - d[k] / n * 50.0), end])
+        // HookLink's LinkLength (100) / 2. Just thrown, the rope is shorter than that: the link stands
+        // past the HookProjectile and only its rotation (rotator(vEnd - vStart)) tells the way.
+        let turn = openxiii_assets::level::rotation_matrix(self.vm.native_prop(last, Field::Rotation).as_rotator())[0];
+        let ahead = (0..3).map(|k| d[k] * turn[k]).sum::<f32>() >= 0.0;
+        let half = if ahead { 50.0 } else { -50.0 };
+        Some([[0, 1, 2].map(|k| at[k] - d[k] / n * half), end])
     }
 
     /// bIgnoreVignetteAlpha of each animated actor (list set aside by when
@@ -2100,6 +2112,20 @@ impl Game {
         let actors = self.drawn_view();
         out.extend(self.vm.actor_projector_draws(&actors.members));
         out
+    }
+
+    /// Projectors of the drawn animated actors (Vm::skin_projector_draws), each with the rank of
+    /// its actor in `chars`.
+    pub fn character_projectors(&mut self, chars: &Characters) -> Vec<(usize, openxiii_vm::projector::SkinProjectorDraw)> {
+        let actors = self.drawn_view();
+        self.vm
+            .skin_projector_draws(&actors.members)
+            .into_iter()
+            .filter_map(|d| {
+                let &(owner, _) = chars.ranks.get(&d.actor)?;
+                matches!(&*chars.models[chars.actors[owner].1], Model::Skeletal(_)).then_some((owner, d))
+            })
+            .collect()
     }
 
     /// Particles of the frame seen from `camera` (AEmitter::Render of each Emitter).
@@ -2438,6 +2464,8 @@ impl Game {
                 no_ambient: row.inputs.no_ambient,
                 pivot_ambient: row.inputs.pivot_ambient,
                 location: row.inputs.location,
+                scale: self.vm.native_value(a, Field::DrawScale).as_float().abs()
+                    * self.vm.native_value(a, Field::DrawScale3D).as_vector().iter().fold(0.0f32, |m, v| m.max(v.abs())),
                 zone: match self.vm.native_value(a, Field::Region) {
                     openxiii_vm::value::Value::Struct(_, f) => f.get(2).map(|z| z.as_int() as u8),
                     _ => None,

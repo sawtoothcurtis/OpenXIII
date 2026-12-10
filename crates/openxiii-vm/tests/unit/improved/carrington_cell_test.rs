@@ -10,12 +10,19 @@ use crate::Vm;
 use std::path::{Path, PathBuf};
 
 const STEP: f32 = 1.0 / 30.0;
+const WINDOW: (i32, i32) = (1152, 864);
 
-fn game() -> Option<PathBuf> {
+pub(super) fn game() -> Option<PathBuf> {
     openxiii_package::env::var_os("OXIII_GAME").map(PathBuf::from).filter(|g| g.join("System").exists())
 }
 
 fn solo_map(game: &Path, map: &str) -> (Vm, ObjId) {
+    let (vm, players) = map_with_players(game, map, false);
+    (vm, players[0])
+}
+
+/// The map started solo, or in local co-op (two players on this screen).
+pub(super) fn map_with_players(game: &Path, map: &str, coop: bool) -> (Vm, Vec<ObjId>) {
     let mut vm = Vm::new();
     vm.ipdrv.offline = true;
     vm.load_dir(&game.join("System")).unwrap();
@@ -44,6 +51,9 @@ fn solo_map(game: &Path, map: &str) -> (Vm, ObjId) {
     let class = vm.game_class_for(&url);
     let gi = vm.start_game(&class, &url.options_string()).unwrap();
     vm.begin_play();
+    if coop {
+        vm.set_coop(true);
+    }
     let players = vm.spawn_play_actors(gi, &url.portal, &url.options_string(), None).unwrap();
     vm.audio_init(game, map);
     vm.audio_start_level();
@@ -52,10 +62,10 @@ fn solo_map(game: &Path, map: &str) -> (Vm, ObjId) {
     for mi in infos {
         vm.set_prop(mi, "EndCartoonEffect", Value::Bool(true));
     }
-    (vm, players[0])
+    (vm, players)
 }
 
-fn ticks(vm: &mut Vm, seconds: f32) {
+pub(super) fn ticks(vm: &mut Vm, seconds: f32) {
     for _ in 0..(seconds / STEP).round() as usize {
         // One engine frame as `oxiii simulate` runs it: level, draw, then sound on the level clock
         // (the voices' ends warn the cinematic scripts).
@@ -63,8 +73,7 @@ fn ticks(vm: &mut Vm, seconds: f32) {
         vm.audio_listeners_from_viewports();
         vm.audio_set_clock(now + STEP as f64);
         vm.tick(STEP);
-        let size = vm.viewport;
-        let _ = vm.draw_viewports(size);
+        let _ = vm.draw_viewports(WINDOW);
         vm.audio_set_clock(now);
         vm.audio_tick(STEP);
     }

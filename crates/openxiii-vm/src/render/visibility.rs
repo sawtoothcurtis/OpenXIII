@@ -942,6 +942,12 @@ impl Vm {
                     self.add_dyn_disp(a);
                 } else {
                     self.refresh_dyn_bounds(i, a);
+                    // The determinant (entry +0x44) that SetCullMode reads is computed
+                    // again here too, not only by Init: the grappling hook item mirrors its scale
+                    // (DrawScale3D.X = -1) then calls RefreshDisplaying.
+                    if let Some(m) = self.display.entries[i].refresh.as_ref().map(|r| r.matrix) {
+                        self.display.entries[i].init_determinant = crate::dyn_init_cull::determinant3(&m);
+                    }
                 }
             }
             None => self.add_dyn_disp(a),

@@ -105,6 +105,15 @@ pub struct ProjectorDraw {
     pub info: ProjInfo,
 }
 
+/// A projector to draw over an animated actor (`skin_projector_draws`).
+#[derive(Debug, Clone)]
+pub struct SkinProjectorDraw {
+    pub actor: ObjId,
+    /// Path of ProjTexture.
+    pub texture: String,
+    pub info: ProjInfo,
+}
+
 #[derive(Default)]
 pub struct Projectors {
     infos: Vec<Option<ProjInfo>>,
@@ -1236,6 +1245,54 @@ impl Vm {
             }
         }
         self.projectors.draw_actors = keys;
+        out
+    }
+
+    /// Projectors of the drawn animated actors, in Actor.Projectors order. The original goes
+    /// through them after the sections and the outline of the mesh (D3DDrv, end of
+    /// the cartoon drawing called by USkeletalMeshInstance::Render;
+    /// the same loop without cartoon rendering): stale entries removed,
+    /// then every triangle of the skinned mesh drawn again with the
+    /// material of GetProjectorMaterial, SetZBias(1), without lighting. The vertices are
+    /// the drawn ones: the renderer has them, only the entries are given here.
+    pub fn skin_projector_draws(&mut self, drawn: &std::collections::HashSet<ObjId>) -> Vec<SkinProjectorDraw> {
+        const DT_MESH: u8 = 2;
+        if self.projectors.actors.is_empty() {
+            return Vec::new();
+        }
+        let now = self.projector_now();
+        let mut out = Vec::new();
+        let keys: Vec<ObjId> = self.projectors.actors.keys().copied().filter(|a| drawn.contains(a)).collect();
+        for a in keys {
+            if !self.alive(a) || self.prop(a, "DrawType").as_byte() != DT_MESH {
+                continue;
+            }
+            let mut k = 0;
+            while let Some(index) = self.projectors.actors.get(&a).and_then(|l| l.get(k)).map(|e| e.info) {
+                let valid = self.projectors.infos.get_mut(index).and_then(Option::as_mut).is_some_and(|info| info.still_valid(now));
+                if !valid {
+                    self.projectors.actors.get_mut(&a).unwrap().remove(k);
+                    self.info_release(index);
+                    continue;
+                }
+                k += 1;
+                let info = self.projectors.infos[index].clone().unwrap();
+                let shadow = self.alive(info.projector) && self.is_a(info.projector, "ShadowProjector");
+                if shadow && !self.projectors.shadow_valid.contains(&info.projector) {
+                    continue;
+                }
+                let texture = if shadow {
+                    let slot = self.projectors.shadow_slots.iter().position(|s| s.is_some_and(|(p, _)| p == info.projector)).unwrap_or(0);
+                    format!("#shadow:{slot}:{}", self.projectors.shadow_intensity.get(&info.projector).copied().unwrap_or(0))
+                } else {
+                    crate::canvas::material_path(&info.material)
+                };
+                out.push(SkinProjectorDraw { actor: a, texture, info });
+            }
+            if self.projectors.actors.get(&a).is_some_and(|l| l.is_empty()) {
+                self.projectors.actors.remove(&a);
+            }
+        }
         out
     }
 

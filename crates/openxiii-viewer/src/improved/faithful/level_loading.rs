@@ -37,12 +37,12 @@ impl App {
     }
 }
 
-fn level_exclusions(game: &Path, map: &str) -> HashSet<String> {
-    game::Game::mover_names(game, map).unwrap_or_default()
+fn level_exclusions(game: &Path, map: &str, received: &Received) -> HashSet<String> {
+    game::Game::mover_names(game, map, received).unwrap_or_default()
 }
 
-fn load_travel_level(game: &Path, map: &str, exclusions: &HashSet<String>) -> Loaded {
-    load(game, map, exclusions)
+fn load_travel_level(game: &Path, map: &str, exclusions: &HashSet<String>, received: &Received) -> Loaded {
+    load(game, map, exclusions, received)
 }
 
 fn refresh_level_graphics(_g: &mut game::Game, _game_dir: &Path) {}
