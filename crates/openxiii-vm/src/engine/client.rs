@@ -94,6 +94,9 @@ pub struct ClientState {
     /// EXTENDVIEWPORTBEFOREMENU: the console's viewport takes the whole client, the others a
     /// zero size, until RESTOREVIEWPORTAFTERMENU.
     pub extended: Option<u8>,
+    /// Improved build: the player's viewport whose Video page takes the whole client, the others
+    /// a zero size (video_page_view.rs); `extended` comes first.
+    pub(crate) menu_view: Option<u8>,
     /// Viewport+0x1C4: gamepad (enumeration number) of each active viewport, AttribPadToViewport.
     pub viewport_pads: Vec<Option<usize>>,
     /// Game window open (UWindowsViewport::OpenWindow, "Opened viewport"): UGameEngine::Init
@@ -131,7 +134,7 @@ impl Default for ClientState {
     /// UGameEngine::Init: WindowsViewport0 then CreateNewViewport ×3 (WindowsViewport1 to 3), +0x78
     /// = 1, ActiveViewports: the last three go into reserve, the last one first.
     fn default() -> Self {
-        let mut c = ClientState { loaded_windowed_size: None, initial_window: None, window_open: false, viewport_rects: std::array::from_fn(|_| std::cell::Cell::new([0; 4])), viewport_locks: std::collections::HashMap::new(), wanted: 1, viewports: vec![0, 1, 2, 3], reserve: Vec::new(), fractions: [[0.0, 0.0, 0.5, 0.5]; 4], extended: None, viewport_pads: Vec::new(), local_players: 1, pad_owners: Vec::new(), character_screen_side_by_side: false, session_graphics: Default::default(), lockstep_sizes: None, display_hz: None };
+        let mut c = ClientState { loaded_windowed_size: None, initial_window: None, window_open: false, viewport_rects: std::array::from_fn(|_| std::cell::Cell::new([0; 4])), viewport_locks: std::collections::HashMap::new(), wanted: 1, viewports: vec![0, 1, 2, 3], reserve: Vec::new(), fractions: [[0.0, 0.0, 0.5, 0.5]; 4], extended: None, menu_view: None, viewport_pads: Vec::new(), local_players: 1, pad_owners: Vec::new(), character_screen_side_by_side: false, session_graphics: Default::default(), lockstep_sizes: None, display_hz: None };
         c.active_viewports();
         c
     }
@@ -179,6 +182,11 @@ impl ClientState {
         sizes.get(i).copied()
     }
 
+    /// The viewport that has the whole client, the others a zero size (`extended`, `menu_view`).
+    pub(crate) fn whole_view(&self) -> Option<u8> {
+        self.extended.or(self.menu_view)
+    }
+
     /// UWindowsViewport::UpdateSizeAndOffset: origin (+0x90, +0x94) and size
     /// (+0x88, +0x8C) in pixels, fractions × client size truncated; nothing if a size
     /// fraction is zero. During EXTENDVIEWPORTBEFOREMENU, the console has the whole client and the
@@ -195,7 +203,7 @@ impl ClientState {
             self.viewport_rects[slot as usize & 3].set(rect);
             return rect;
         }
-        match self.extended {
+        match self.whole_view() {
             Some(s) if s == slot => return [0, 0, client.0, client.1],
             Some(_) => return [0, 0, 0, 0],
             None => {}
@@ -534,6 +542,9 @@ impl Vm {
     /// UGameEngine::Draw of viewport `slot` (see `draw_viewports`); `None` if it is not
     /// drawn (zero size).
     pub fn draw_viewport(&mut self, slot: u8, client: (i32, i32)) -> Option<ViewportFrame> {
+        if self.engine.client.viewports.first() == Some(&slot) {
+            crate::improved::gui::before_views(self);
+        }
         // Split-screen multiplayer (split_versus.rs): the local players' shared state.
         if self.coop.versus {
             self.versus_frame();

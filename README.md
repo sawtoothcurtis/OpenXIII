@@ -40,8 +40,8 @@ compatibility settings. The first time, select your original game's folder.
 **Android** (64-bit)
 
 1. Copy your original game's folder to the phone.
-2. Download an APK on the phone and install it: [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-android.apk) (the XIII app)
-   or [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-android.apk) (the XIII Classic app). Both can be installed side by side.
+2. Download an APK on the phone and install it: [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-android.apk) (the OpenXIII app)
+   or [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-android.apk) (the OpenXIII Classic app). Both can be installed side by side.
 3. Open OpenXIII and pick that folder.
 
 Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or the app's storage (Android). The game checks for

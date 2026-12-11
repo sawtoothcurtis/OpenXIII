@@ -146,7 +146,7 @@ pub fn folder_game() -> Option<PathBuf> {
             Some(dir) => {
                 keep_game(&dir);
                 if shortcut {
-                    crate::desktop_shortcut::create_on_desktop(&dir, &folder_data());
+                    crate::desktop_shortcut::create_on_desktop();
                 }
                 return Some(dir);
             }

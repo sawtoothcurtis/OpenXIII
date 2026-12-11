@@ -347,6 +347,8 @@ mod coop_generators;
 mod coop_items;
 #[path = "coop/coop_shared.rs"]
 mod coop_shared;
+#[path = "coop/coop_poison.rs"]
+mod coop_poison;
 #[path = "coop/coop_story.rs"]
 mod coop_story;
 #[path = "coop/coop_cine.rs"]
@@ -373,6 +375,8 @@ pub mod gui;
 pub mod gui_native;
 #[path = "gui/gui_glue.rs"]
 mod gui_glue;
+#[path = "gui/menu_signature.rs"]
+mod menu_signature;
 #[path = "gui/hud_native.rs"]
 pub mod hud_native;
 #[path = "ai/ai_natives.rs"]

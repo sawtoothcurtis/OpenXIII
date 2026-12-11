@@ -909,7 +909,11 @@ impl Vm {
                     _ => [0x28, 0x58, 0x28, 0xff],
                 };
                 let (on, delay) = (args[0].as_bool(), args[1].as_float());
-                self.screen_fx_all(|fx| fx.set_poison(on, delay, max, hue));
+                // Co-op: the view of the player who was hit only (coop_poison.rs).
+                match self.coop_poison_view() {
+                    Some(pc) => self.screen_fx_of(pc).set_poison(on, delay, max, hue),
+                    None => self.screen_fx_all(|fx| fx.set_poison(on, delay, max, hue)),
+                }
                 Value::Void
             }
             // ALevelInfo::execSetBlurEffect / execSetSharpEffect:

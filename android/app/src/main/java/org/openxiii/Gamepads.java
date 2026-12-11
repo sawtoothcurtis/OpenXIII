@@ -34,7 +34,11 @@ final class Gamepads implements InputManager.InputDeviceListener {
         int vibratorId;
         float lx, ly, rx, ry, lt, rt;
         int keys, hat;
+        int layout;
     }
+
+    /** Layouts of Sony and Microsoft gamepads that Android has no file for (layoutOf). */
+    private static final int KNOWN = 0, SONY_NUMBERED = 1, DRIVER_AXES = 2;
 
     private final Pad[] slots = new Pad[4];
     /** deviceId → place. */
@@ -212,6 +216,7 @@ final class Gamepads implements InputManager.InputDeviceListener {
                 Pad p = new Pad();
                 p.deviceId = deviceId;
                 p.vibratorId = vibratorOf(deviceId);
+                p.layout = layoutOf(InputDevice.getDevice(deviceId));
                 slots[i] = p;
                 slotOf.put(deviceId, i);
                 rumbleRefused[i] = false;
@@ -303,6 +308,42 @@ final class Gamepads implements InputManager.InputDeviceListener {
         Toast.makeText(context, s, Toast.LENGTH_SHORT).show();
     }
 
+    /**
+     * How to read a gamepad. Android names the buttons and axes from a file per model; without one
+     * (DualSense before Android 12, or on Android 12 when the phone's kernel lacks Sony's driver;
+     * Xbox Elite 2 by USB) they come under generic names, wrong for these gamepads:
+     * SONY_NUMBERED: no driver, the buttons are the gamepad's own numbers in order from Square and
+     *   the triggers are RX and RY; only then does a Sony gamepad have a button C.
+     * DRIVER_AXES: a driver names the buttons well, but the right stick is RX and RY and the
+     *   triggers are Z and RZ; Sony's gives Square and Triangle the codes of Y and X (onKey).
+     */
+    private static int layoutOf(InputDevice d) {
+        if (d == null || (d.getVendorId() != 0x054c && d.getVendorId() != 0x045e)) return KNOWN;
+        boolean rx = d.getMotionRange(MotionEvent.AXIS_RX) != null && d.getMotionRange(MotionEvent.AXIS_RY) != null;
+        boolean trigger = d.getMotionRange(MotionEvent.AXIS_LTRIGGER) != null || d.getMotionRange(MotionEvent.AXIS_BRAKE) != null;
+        if (!rx || trigger) return KNOWN;
+        if (!d.hasKeys(KeyEvent.KEYCODE_BUTTON_C)[0]) return DRIVER_AXES;
+        return d.getVendorId() == 0x054c ? SONY_NUMBERED : KNOWN;
+    }
+
+    /** Button of a SONY_NUMBERED gamepad, by Linux key code (BTN_GAMEPAD, 304, is the first). */
+    private static int sonyBit(int scanCode) {
+        switch (scanCode) {
+            case 304: return X;
+            case 305: return A;
+            case 306: return B;
+            case 307: return Y;
+            case 308: return LB;
+            case 309: return RB;
+            // 310 and 311: the triggers, read from their axes.
+            case 312: return BACK;
+            case 313: return START;
+            case 314: return THUMB_L;
+            case 315: return THUMB_R;
+            default: return 0;
+        }
+    }
+
     private static int bit(int keyCode) {
         switch (keyCode) {
             case KeyEvent.KEYCODE_BUTTON_A: return A;
@@ -337,7 +378,9 @@ final class Gamepads implements InputManager.InputDeviceListener {
     /** A gamepad key: taken (true) or left to the rest of the activity. */
     boolean onKey(KeyEvent e) {
         if (!fromGamepad(e.getSource()) || !isGamepad(e.getDevice())) return false;
+        if (layoutOf(e.getDevice()) == SONY_NUMBERED) return onSonyKey(e);
         int b = bit(e.getKeyCode());
+        if ((b == X || b == Y) && e.getDevice().getVendorId() == 0x054c && layoutOf(e.getDevice()) == DRIVER_AXES) b ^= X | Y;
         // Triggers reported as buttons by some gamepads.
         int code = e.getKeyCode();
         boolean left = code == KeyEvent.KEYCODE_BUTTON_L2 || code == KeyEvent.KEYCODE_BUTTON_7;
@@ -359,6 +402,18 @@ final class Gamepads implements InputManager.InputDeviceListener {
         return true;
     }
 
+    /** Key of a SONY_NUMBERED gamepad: its other keys (triggers, PS, touchpad) do nothing. */
+    private boolean onSonyKey(KeyEvent e) {
+        int b = sonyBit(e.getScanCode());
+        int i = slot(e.getDeviceId());
+        if (b == 0 || i < 0) return true;
+        Pad p = slots[i];
+        if (e.getAction() == KeyEvent.ACTION_DOWN) p.keys |= b;
+        else if (e.getAction() == KeyEvent.ACTION_UP) p.keys &= ~b;
+        send(i);
+        return true;
+    }
+
     /** Sticks, triggers and d-pad (HAT axes) of a gamepad. */
     boolean onMotion(MotionEvent e) {
         if (!fromGamepad(e.getSource()) || e.getAction() != MotionEvent.ACTION_MOVE || !isGamepad(e.getDevice())) return false;
@@ -368,16 +423,28 @@ final class Gamepads implements InputManager.InputDeviceListener {
         InputDevice d = e.getDevice();
         p.lx = axis(e, d, MotionEvent.AXIS_X);
         p.ly = axis(e, d, MotionEvent.AXIS_Y);
-        p.rx = axis(e, d, MotionEvent.AXIS_Z);
-        p.ry = axis(e, d, MotionEvent.AXIS_RZ);
+        boolean driver = p.layout == DRIVER_AXES;
+        p.rx = axis(e, d, driver ? MotionEvent.AXIS_RX : MotionEvent.AXIS_Z);
+        p.ry = axis(e, d, driver ? MotionEvent.AXIS_RY : MotionEvent.AXIS_RZ);
         float lt = Math.max(axis(e, d, MotionEvent.AXIS_LTRIGGER), axis(e, d, MotionEvent.AXIS_BRAKE));
         float rt = Math.max(axis(e, d, MotionEvent.AXIS_RTRIGGER), axis(e, d, MotionEvent.AXIS_GAS));
         if (d != null && (d.getMotionRange(MotionEvent.AXIS_LTRIGGER) != null || d.getMotionRange(MotionEvent.AXIS_BRAKE) != null)) p.lt = lt;
         if (d != null && (d.getMotionRange(MotionEvent.AXIS_RTRIGGER) != null || d.getMotionRange(MotionEvent.AXIS_GAS) != null)) p.rt = rt;
+        if (p.layout != KNOWN) {
+            p.lt = fromRest(e, d, driver ? MotionEvent.AXIS_Z : MotionEvent.AXIS_RX);
+            p.rt = fromRest(e, d, driver ? MotionEvent.AXIS_RZ : MotionEvent.AXIS_RY);
+        }
         float hx = e.getAxisValue(MotionEvent.AXIS_HAT_X), hy = e.getAxisValue(MotionEvent.AXIS_HAT_Y);
         p.hat = (hx < -0.5f ? LEFT : 0) | (hx > 0.5f ? RIGHT : 0) | (hy < -0.5f ? UP : 0) | (hy > 0.5f ? DOWN : 0);
         send(i);
         return true;
+    }
+
+    /** Trigger on a stick's axis (its minimum at rest), 0 to 1. */
+    private static float fromRest(MotionEvent e, InputDevice d, int axis) {
+        InputDevice.MotionRange r = d == null ? null : d.getMotionRange(axis, e.getSource());
+        if (r == null || r.getRange() <= 0f) return 0f;
+        return (e.getAxisValue(axis) - r.getMin()) / r.getRange();
     }
 
     /** Axis without the gamepad's dead zone (flat). */

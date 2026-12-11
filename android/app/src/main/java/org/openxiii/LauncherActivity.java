@@ -448,7 +448,7 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** "OpenXIII 0.1.9": the app's own version name, as the PC window title shows it. */
+    /** "OpenXIII 0.1.10": the app's own version name, as the PC window title shows it. */
     private String brandWithVersion() {
         try {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;

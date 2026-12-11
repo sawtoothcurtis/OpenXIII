@@ -4,6 +4,10 @@ struct ViewerState;
 #[cfg(not(target_os = "android"))]
 const UPDATE_PACKAGE: &str = "OpenXIII-Classic-windows.zip";
 
+/// Name of this build's desktop shortcut: the two editions can be installed side by side.
+#[cfg(windows)]
+const SHORTCUT_NAME: &str = "OpenXIII Classic";
+
 impl ViewerState {
     fn new(_options: &Options) -> Self {
         Self

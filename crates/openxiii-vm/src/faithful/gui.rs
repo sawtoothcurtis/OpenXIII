@@ -18,6 +18,12 @@ pub(crate) fn begin_wide_menu(_: &mut Vm, _: &MenuFrame, _: f32, whole_window: b
 pub(crate) fn end_wide_menu(_: &mut Vm, _: usize) {}
 
 pub(crate) fn prepare_menu_figures(_: &mut Vm) {}
+pub(crate) fn before_views(_: &mut Vm) {}
+
+pub(crate) fn view_covered(_: &Vm, _: ObjId) -> bool {
+    false
+}
+
 pub(crate) fn before_menu_frame(_: &mut Vm, _: ObjId) {}
 
 pub(crate) fn update_menu_hover(_: &mut Vm, _: ObjId) {}

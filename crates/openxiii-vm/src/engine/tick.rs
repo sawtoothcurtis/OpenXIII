@@ -411,6 +411,8 @@ impl Vm {
     /// Tick (vt 0x78) of an actor; false if it is postponed.
     fn actor_tick(&mut self, a: ObjId, dt: f32, tick_type: u8, deferred: &mut Vec<ObjId>) -> bool {
         crate::tally::inc(crate::tally::ACTOR_TICKS);
+        // Not in the original: co-op, a player slowed alone (coop_poison.rs).
+        let dt = self.coop_actor_dt(a, dt);
         if !self.tick_ordinary && self.idle_actor_tick(a, dt, tick_type) { return true; }
         if self.is(a, crate::flags_classes::D::PlayerController) {
             self.player_controller_tick(a, dt, tick_type);

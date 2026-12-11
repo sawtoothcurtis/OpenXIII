@@ -1287,6 +1287,8 @@ impl Vm {
         let invert = self.propr(input, "bInvertMouse").as_bool();
         let zoomed = self.propr(pc, "DesiredFOV").as_float() != self.propr(pc, "DefaultFOV").as_float();
         let dilation = self.level.map(|l| self.propr(l, "TimeDilation").as_float()).filter(|&d| d != 0.0).unwrap_or(1.0);
+        // A player slowed alone turns slower too, as with a slowed level (coop_poison.rs).
+        let speed = self.coop_player_speed(pc);
         let Some(l) = self.lockstep.as_mut() else { return };
         let look = &mut l.local_look;
         look.clock += f64::from(dt * dilation);
@@ -1304,7 +1306,7 @@ impl Vm {
             look.zero_time = look.clock;
         }
         // UpdateRotation: 43 (21.5 zoomed) × DeltaTime × aTurn, aTurn being the smoothed value × 0.24.
-        let k = if zoomed { 21.5 } else { 43.0 } * dt * dilation * 0.24;
+        let k = if zoomed { 21.5 } else { 43.0 } * dt * dilation * speed * 0.24;
         let pitch = if invert { -sy } else { sy };
         look.acc.0 += k * sx + stick.0;
         look.acc.1 += k * pitch + stick.1;
@@ -1376,6 +1378,7 @@ impl Vm {
         let zoomed = f("DesiredFOV") != f("DefaultFOV");
         let fov = crate::ai_move::fmul_d(f("DesiredFOV"), 0.01111);
         let dilation = self.level.map(|l| self.propr(l, "TimeDilation").as_float()).filter(|&d| d != 0.0).unwrap_or(1.0);
+        let dilation = dilation * self.coop_player_speed(pc);
         let Some(l) = self.lockstep.as_mut() else { return (0.0, 0.0) };
         let s = &mut l.local_look;
         // ViewTurnAcc / ViewTurnBoost (the walking part of the boost is left out: aBaseY 0).

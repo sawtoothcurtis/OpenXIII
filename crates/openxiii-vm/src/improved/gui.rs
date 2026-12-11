@@ -38,6 +38,16 @@ pub(crate) fn end_wide_menu(vm: &mut Vm, start: usize) {
     vm.wide_menu_end(start);
 }
 
+/// Before the views of a frame are drawn (video_page_view.rs).
+pub(crate) fn before_views(vm: &mut Vm) {
+    vm.video_page_view_update();
+}
+
+/// Split screen: another player's menu covers the view of `pc` (video_page_view.rs).
+pub(crate) fn view_covered(vm: &Vm, pc: ObjId) -> bool {
+    vm.video_page_covers(pc)
+}
+
 /// Each frame of the menus, with the window's real size still in place: the Video page waiting to
 /// be made again (video_menu.rs; made inside the menus' scaled frame it would read the scaled
 /// size as the window's resolution).

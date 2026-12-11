@@ -445,6 +445,8 @@ impl Vm {
         if seen.len() == n {
             for k in 0..IMPOSED.len() {
                 let changed: Vec<usize> = (0..n)
+                    // A missile's vapour slows the player it touched only (coop_poison.rs).
+                    .filter(|&i| IMPOSED[k] != "SpeedFactorLimit" || !self.coop_vapour_on(self.coop.players[i]))
                     .filter(|&i| match (&now[i], &seen[i]) {
                         (Some(a), Some(b)) => a[k] != b[k],
                         _ => false,
@@ -468,6 +470,7 @@ impl Vm {
                 }
             }
         }
+        self.coop_vapours_over();
         self.coop_imposed_seen();
     }
 

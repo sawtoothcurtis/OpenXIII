@@ -68,6 +68,7 @@ impl Vm {
     /// (SetViewPortNumberForNextMap N, as the split-screen menu does), any other map one.
     pub(crate) fn versus_before_logins(&mut self, game: ObjId) {
         self.coop.versus = false;
+        self.engine.client.menu_view = None;
         let n = self.engine.client.local_players;
         if n <= 1 || self.coop.on {
             return;

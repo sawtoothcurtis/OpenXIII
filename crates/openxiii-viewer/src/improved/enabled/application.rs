@@ -17,6 +17,10 @@ mod install_pictures;
 #[cfg(not(target_os = "android"))]
 const UPDATE_PACKAGE: &str = "OpenXIII-Enhanced-windows.zip";
 
+/// Name of this build's desktop shortcut: the two editions can be installed side by side.
+#[cfg(windows)]
+const SHORTCUT_NAME: &str = "OpenXIII";
+
 #[derive(Default)]
 struct ViewerState {
     /// Why a network game could not start or ended, to tell on the menus (lockstep_play.rs).

@@ -313,6 +313,74 @@ fn each_player_keeps_their_video_page() {
     done(player);
 }
 
+/// Split screen (co-op): the Video page of either player takes the whole window, the other view is
+/// not drawn and its player's keys wait, and the game is paused; all of it is given back when the
+/// page closes. A second player without a gamepad could not close it: their page stays in their
+/// view, as in a game with players on the network.
+#[test]
+fn split_screen_page_takes_the_whole_window() {
+    let Some((mut vm, first, player)) = page_in("whole-window", true) else { return };
+    let second = another_page(&mut vm);
+    let level = vm.spawn(vm.class("LevelInfo").expect("LevelInfo"));
+    vm.level = Some(level);
+    vm.engine.client.wanted = 2;
+    vm.engine.client.active_viewports();
+    vm.engine.client.viewport_pads = vec![None; 4];
+    // The second player's viewport is the first one of the engine's reserve.
+    let slots = [vm.engine.client.viewports[0], vm.engine.client.viewports[1]];
+    let client = (1280, 720);
+    let mut players = Vec::new();
+    for (slot, page) in [(slots[0], first), (slots[1], second)] {
+        let class = vm.class("XIIIPlayerController").expect("XIIIPlayerController");
+        let pc = vm.exec_new(None, None, 0, Some(class)).0.expect("new XIIIPlayerController");
+        let pri = vm.spawn(vm.class("PlayerReplicationInfo").expect("PlayerReplicationInfo"));
+        vm.set_prop(pc, "PlayerReplicationInfo", Value::Object(Some(pri)));
+        let viewport = vm.viewport_object(slot).expect("viewport");
+        vm.set_prop(viewport, "Actor", Value::Object(Some(pc)));
+        vm.set_prop(pc, "Player", Value::Object(Some(viewport)));
+        let root = vm.propr(page, "myRoot").as_object().unwrap();
+        vm.set_prop(root, "ViewportOwner", Value::Object(Some(viewport)));
+        vm.coop.players.push(pc);
+        players.push((pc, pri, root));
+    }
+    let halves = slots.map(|s| vm.slot_rect(s, client));
+    let stack = |vm: &mut Vm, root: ObjId, page: Option<ObjId>| {
+        vm.set_prop(root, "MenuStack", Value::Array(page.into_iter().map(|p| Value::Object(Some(p))).collect()));
+        vm.video_page_view_update();
+    };
+    let pauser = |vm: &Vm| vm.propr(level, "Pauser").as_object();
+
+    for (rank, page) in [(0usize, first), (1, second)] {
+        let (_, pri, root) = players[rank];
+        if rank == 1 {
+            stack(&mut vm, root, Some(page));
+            assert_eq!(vm.engine.client.menu_view, None, "player 2 without a gamepad");
+            vm.engine.client.viewport_pads[usize::from(slots[1])] = Some(0);
+        }
+        stack(&mut vm, root, Some(page));
+        assert_eq!(vm.slot_rect(slots[rank], client), [0, 0, 1280, 720], "player {}: the whole window", rank + 1);
+        assert_eq!(vm.slot_rect(slots[1 - rank], client), [0; 4], "the other view not drawn");
+        assert_eq!(pauser(&vm), Some(pri), "the game waits");
+        assert!(vm.video_page_covers(players[1 - rank].0) && !vm.video_page_covers(players[rank].0));
+        stack(&mut vm, root, None);
+        assert_eq!(slots.map(|s| vm.slot_rect(s, client)), halves, "both views back");
+        assert_eq!(pauser(&vm), None, "the game goes on");
+        assert!(!vm.video_page_covers(players[1 - rank].0));
+    }
+    // A pause that is not the page's own is left alone.
+    let other = players[1].1;
+    vm.set_prop(level, "Pauser", Value::Object(Some(other)));
+    stack(&mut vm, players[0].2, Some(first));
+    stack(&mut vm, players[0].2, None);
+    assert_eq!(pauser(&vm), Some(other));
+    vm.set_prop(level, "Pauser", Value::Object(None));
+    // Players on the network: the game cannot wait, the page stays in its player's view.
+    vm.set_prop(level, "NetMode", Value::Byte(2));
+    stack(&mut vm, players[0].2, Some(first));
+    assert_eq!((vm.engine.client.menu_view, pauser(&vm)), (None, None));
+    done(player);
+}
+
 /// Original, alone and in split screen: the Resolution line offers the original's sizes, from
 /// 640 x 480 to 1600 x 1200 with nothing in between (no 1280 x 720), then the monitor's larger
 /// sizes. Right from 640 x 480 stays Original up to 1600 x 1200; the next size makes the page

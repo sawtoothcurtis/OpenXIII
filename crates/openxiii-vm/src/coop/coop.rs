@@ -154,6 +154,13 @@ pub struct Coop {
     pub(crate) cine_rules: crate::coop_cine::CoopCine,
     /// A sharing rule's own call is running (coop_shared.rs).
     pub(crate) shared_busy: bool,
+    /// Players slowed alone, the syringe's effect being set, and the last Trace of a script
+    /// (who traced, what it hit) (coop_poison.rs).
+    pub(crate) slowed: Vec<crate::coop_poison::Slowed>,
+    pub(crate) poison_busy: bool,
+    /// Vapours acting on a player: (the vapour, the player's controller).
+    pub(crate) vapours: Vec<(ObjId, ObjId)>,
+    pub(crate) last_trace: Option<(ObjId, Option<ObjId>)>,
     /// Portal of the travel that loaded this map, and the start the second player logged in
     /// at (coop_spawns.rs).
     pub(crate) spawn_portal: String,
@@ -345,6 +352,10 @@ impl Vm {
         self.coop.dazzles.clear();
         self.coop.defeat_shown = false;
         self.coop.screen_fx.clear();
+        self.coop.slowed.clear();
+        self.coop.poison_busy = false;
+        self.coop.vapours.clear();
+        self.coop.last_trace = None;
         self.coop.flash = Default::default();
         self.coop.rules = Default::default();
         self.coop.cine_rules = Default::default();
@@ -565,6 +576,8 @@ impl Vm {
     /// medkit, left stick click walk.
     pub(crate) fn coop_pad_input(&mut self, pc: ObjId, state: crate::pad::PadState) {
         use crate::player_input::{IST_PRESS, IST_RELEASE};
+        // Another player's menu covers this player's view: the gamepad at rest.
+        let state = if crate::improved::gui::view_covered(self, pc) { crate::pad::PadState::default() } else { state };
         // Each player has their own menu, in their own half of the screen: Start opens it
         // (Escape on this player's UInput, as the keyboard does for the first player), and
         // while it is open this gamepad moves in it (d-pad or left stick, A to choose, B or

@@ -507,6 +507,10 @@ impl Vm {
         if self.ipdrv.connection_failure {
             return false;
         }
+        // Split screen: a player whose view another player's menu covers (releases still count).
+        if action != IST_RELEASE && crate::improved::gui::view_covered(self, pc) {
+            return true;
+        }
         if self.master_key_event(key, action, value) {
             if (200..=0xd7).contains(&key) || action == IST_RELEASE {
                 self.input_pre_process(key, action);

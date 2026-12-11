@@ -51,6 +51,7 @@ core_hooks! {
         CoopMirror Coop ["LocalizedMessage"];
         CoopDialog Coop ["DrawDlg"];
         CoopShared Coop ["GiveObject", "AddBossBar", "AddChronoDisplay", "LocalizedMessage", "Tick", "Timer", "BeginState"];
+        CoopPoison Coop ["XIIIPoisoned", "SetGameSpeed"];
         CoopScenery Coop ["ShowAndHide"];
         CoopPlaceEffect Coop ["UseCurrentColor", "TurnFilterOff", "InitDazzleAndShake"];
         CoopItem Coop ["Activate"];
@@ -263,6 +264,11 @@ impl Vm {
                 Hook::CoopShared => {
                     if let Some(shared) = self.coop_shared_before(f, this, &args) {
                         return self.coop_shared_call(f, this, args, shared);
+                    }
+                }
+                Hook::CoopPoison => {
+                    if let Some(r) = self.coop_poison_call(f, this, &args) {
+                        return r;
                     }
                 }
                 Hook::CoopScenery => {

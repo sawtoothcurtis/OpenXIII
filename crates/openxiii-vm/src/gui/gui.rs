@@ -408,7 +408,7 @@ impl Vm {
         self.propr(o, name).as_byte()
     }
 
-    fn objects_of(&self, o: ObjId, name: &str) -> Vec<Option<ObjId>> {
+    pub(crate) fn objects_of(&self, o: ObjId, name: &str) -> Vec<Option<ObjId>> {
         match self.prop(o, name) {
             Value::Array(items) => items.iter().map(|v| v.as_object().filter(|&x| self.alive(x))).collect(),
             _ => Vec::new(),
@@ -1253,7 +1253,7 @@ impl Vm {
     /// window): the split-screen menu frame (`split_menu_frame`) applies instead of the whole
     /// window's 4:3 frame (`menu_frame`).
     fn split_screen_menus(&self) -> bool {
-        self.local_split() && self.engine.client.viewports.len() >= 2 && self.engine.client.extended.is_none()
+        self.local_split() && self.engine.client.viewports.len() >= 2 && self.engine.client.whole_view().is_none()
     }
 
     /// Local split screen (OpenXIII addition): the menus are laid out for a 640 × 480 screen
@@ -1484,10 +1484,19 @@ impl Vm {
     /// UGUIController::NativePostRender: pages, then the mouse cursor.
     pub(crate) fn gui_controller_post_render(&mut self, ctrl: ObjId, c: ObjId) {
         let frame = self.menu_frame_begin(c);
+        // The whole window's frame (None: the menus on the canvas itself), not a split-screen one.
+        let window_frame = match &frame {
+            Some(s) if s.whole_window => Some(Some(s.frame)),
+            Some(_) => None,
+            None => Some(None),
+        };
         edition::help_bar_frame(self, ctrl, false);
         self.gui_controller_post_render_in(ctrl, c);
         edition::help_bar_frame(self, ctrl, true);
         self.menu_frame_end(c, frame);
+        if let Some(f) = window_frame {
+            self.menu_signature(ctrl, c, f);
+        }
     }
 
     fn gui_controller_post_render_in(&mut self, ctrl: ObjId, c: ObjId) {

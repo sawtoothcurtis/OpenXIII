@@ -2161,6 +2161,10 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
             if additional & crate::bone_hit::TRACE_REQUEST_BONES != 0 {
                 vm.last_trace_bone = vm.trace_bone_name(&hit).unwrap_or_default();
             }
+            // Co-op: whom a boss's syringe hit (coop_poison.rs).
+            if vm.coop.on {
+                vm.coop.last_trace = Some((this, hit.actor));
+            }
             Value::Object(hit.actor)
         }
         // AActor::execFastTrace: SingleLineCheck without extent, TRACE_World |

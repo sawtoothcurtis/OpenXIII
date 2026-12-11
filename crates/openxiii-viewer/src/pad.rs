@@ -10,11 +10,14 @@
 //! Hot plugging: the list is redone at each `poll` (gamepads still connected kept in their
 //! order, new ones appended); main.rs's loop then redoes NbJoy (set_pad_count) when the count
 //! changes, like on Android.
+//!
+//! A PlayStation gamepad that gilrs does not list on Windows is read by sony_hid.rs.
 
 use gilrs::{Axis, Button, Gilrs};
 use openxiii_vm::pad::PadState;
 
 use crate::pad_keys::{B_A, B_B, B_BACK, B_HIGH, B_LB, B_LEFT, B_LOW, B_RB, B_RIGHT, B_START, B_THUMB_L, B_THUMB_R, B_X, B_Y};
+use crate::sony_hid::{unlisted, Reading, SonyPad, SonyPads};
 
 /// At most 4 gamepads (EnumJoysticksCallback).
 const MAX_PADS: usize = 4;
@@ -27,6 +30,10 @@ const RETRY_SECONDS: u64 = 2;
 
 pub struct Pads {
     gilrs: Option<Gilrs>,
+    /// PlayStation gamepads read from their HID reports (Windows).
+    sony: Option<SonyPads>,
+    /// Those gilrs does not list, read at the last `refresh`.
+    sony_read: Vec<SonyPad>,
     /// Last failed gilrs start.
     last_try: std::time::Instant,
     /// Connected gamepads, in order (aJoyHandle).
@@ -36,8 +43,35 @@ pub struct Pads {
     pub dpad_buttons: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PadId {
+    Gilrs(gilrs::GamepadId),
+    Sony(u32),
+}
+
+/// Added to a PlayStation gamepad's number in `ids`, apart from gilrs's numbers.
+const SONY_ID: u64 = 1 << 32;
+
+/// gilrs's buttons and pad_keys.rs's bits, in the order of the game's buttons (the d-pad last).
+const GILRS_BUTTONS: [(Button, u32); 14] = [
+    (Button::South, B_A),
+    (Button::East, B_B),
+    (Button::West, B_X),
+    (Button::North, B_Y),
+    (Button::LeftTrigger, B_LB),
+    (Button::RightTrigger, B_RB),
+    (Button::Select, B_BACK),
+    (Button::Start, B_START),
+    (Button::LeftThumb, B_THUMB_L),
+    (Button::RightThumb, B_THUMB_R),
+    (Button::DPadUp, B_HIGH),
+    (Button::DPadDown, B_LOW),
+    (Button::DPadLeft, B_LEFT),
+    (Button::DPadRight, B_RIGHT),
+];
+
 struct Pad {
-    id: gilrs::GamepadId,
+    id: PadId,
     /// Vibration, created on first request (None: no force feedback).
     engines: Option<Engines>,
     /// No force feedback (creation refused once: no further attempts).
@@ -120,7 +154,8 @@ impl Pads {
     /// Enumeration at client startup: the connected gamepads, at most 4. Without gilrs, a new
     /// attempt is made every 2 seconds.
     pub fn new() -> Option<Self> {
-        let mut pads = Pads { gilrs: None, last_try: std::time::Instant::now(), list: Vec::new(), dpad_buttons: false };
+        let mut pads =
+            Pads { gilrs: None, sony: SonyPads::start(), sony_read: Vec::new(), last_try: std::time::Instant::now(), list: Vec::new(), dpad_buttons: false };
         match Gilrs::new() {
             Ok(mut gilrs) => {
                 // Windows.Gaming.Input (gilrs) sees no gamepad right after launch: they
@@ -147,27 +182,33 @@ impl Pads {
 
     /// Pending events, then the list of connected gamepads (kept order, new ones at the end).
     fn refresh(&mut self) {
-        if self.gilrs.is_none() {
-            if self.last_try.elapsed().as_secs() < RETRY_SECONDS {
-                return;
-            }
+        if self.gilrs.is_none() && self.last_try.elapsed().as_secs() >= RETRY_SECONDS {
             self.last_try = std::time::Instant::now();
             self.gilrs = Gilrs::new().ok();
             if self.gilrs.is_some() {
                 eprintln!("gamepads: gilrs started");
             }
         }
-        let Some(gilrs) = &mut self.gilrs else { return };
         let mut plugged = false;
-        while let Some(e) = gilrs.next_event() {
-            plugged |= matches!(e.event, gilrs::EventType::Connected | gilrs::EventType::Disconnected);
+        let mut connected: Vec<PadId> = Vec::new();
+        let mut products: Vec<(u16, u16)> = Vec::new();
+        if let Some(gilrs) = &mut self.gilrs {
+            while let Some(e) = gilrs.next_event() {
+                plugged |= matches!(e.event, gilrs::EventType::Connected | gilrs::EventType::Disconnected);
+            }
+            for (id, g) in gilrs.gamepads().filter(|(_, g)| g.is_connected()) {
+                connected.push(PadId::Gilrs(id));
+                products.extend(g.vendor_id().zip(g.product_id()));
+            }
         }
-        let connected: Vec<gilrs::GamepadId> = gilrs.gamepads().filter(|(_, g)| g.is_connected()).map(|(id, _)| id).collect();
-        let current: Vec<gilrs::GamepadId> = self.list.iter().map(|p| p.id).collect();
+        self.sony_read = self.sony.as_ref().map_or_else(Vec::new, |s| unlisted(&s.read(), &products));
+        connected.extend(self.sony_read.iter().map(|p| PadId::Sony(p.id)));
+        let current: Vec<PadId> = self.list.iter().map(|p| p.id).collect();
         let order = pad_order(&current, &connected, MAX_PADS);
         if order == current {
             return;
         }
+        plugged |= order.iter().chain(&current).any(|id| matches!(id, PadId::Sony(_)));
         // A removed gamepad drops its vibration effects.
         let mut old = std::mem::take(&mut self.list);
         self.list = order
@@ -183,9 +224,18 @@ impl Pads {
         }
         let mut line = format!("gamepads seen: {}", self.list.len());
         for (k, p) in self.list.iter().enumerate() {
-            let g = gilrs.gamepad(p.id);
+            let id = match p.id {
+                PadId::Gilrs(id) => id,
+                PadId::Sony(id) => {
+                    let (vendor, product) = self.sony_read.iter().find(|s| s.id == id).map_or((0, 0), |s| (s.vendor, s.product));
+                    line.push_str(&format!(" | {k}: PlayStation gamepad read directly (id {id}, {vendor:04x}:{product:04x})"));
+                    continue;
+                }
+            };
+            let Some(gilrs) = &self.gilrs else { continue };
+            let g = gilrs.gamepad(id);
             let uuid: String = g.uuid().iter().map(|b| format!("{b:02x}")).collect();
-            line.push_str(&format!(" | {k}: \"{}\" (os \"{}\", id {}, uuid {uuid}, mapping {:?})", g.name(), g.os_name(), usize::from(p.id), g.mapping_source()));
+            line.push_str(&format!(" | {k}: \"{}\" (os \"{}\", id {}, uuid {uuid}, mapping {:?})", g.name(), g.os_name(), usize::from(id), g.mapping_source()));
         }
         crate::renderer::diag(&line);
     }
@@ -200,7 +250,11 @@ impl Pads {
                 if f == [0.0; 2] || pad.without_vibrations {
                     continue;
                 }
-                pad.engines = Engines::new(gilrs, pad.id);
+                // No vibration for a gamepad read directly: nothing is sent to it.
+                pad.engines = match pad.id {
+                    PadId::Gilrs(id) => Engines::new(gilrs, id),
+                    PadId::Sony(_) => None,
+                };
                 if pad.engines.is_none() {
                     eprintln!("gamepad {k}: no rumble");
                     pad.without_vibrations = true;
@@ -215,7 +269,13 @@ impl Pads {
 
     /// Identity of each gamepad, in order (stays the same while it is plugged in).
     pub fn ids(&self) -> Vec<u64> {
-        self.list.iter().map(|p| usize::from(p.id) as u64).collect()
+        self.list
+            .iter()
+            .map(|p| match p.id {
+                PadId::Gilrs(id) => usize::from(id) as u64,
+                PadId::Sony(id) => SONY_ID + u64::from(id),
+            })
+            .collect()
     }
 
     /// Number of gamepads (NbJoy).
@@ -223,27 +283,48 @@ impl Pads {
         self.list.len()
     }
 
-    fn connected(&self) -> impl Iterator<Item = gilrs::Gamepad<'_>> {
-        self.gilrs.iter().flat_map(|gilrs| self.list.iter().map(move |p| gilrs.gamepad(p.id))).filter(|g| g.is_connected())
+    /// State of a connected gamepad: axes −1…1 (Y down) and triggers 0…1, buttons as pad_keys.rs's
+    /// bits.
+    fn reading(&self, id: PadId) -> Option<Reading> {
+        let id = match id {
+            PadId::Gilrs(id) => id,
+            PadId::Sony(id) => return self.sony_read.iter().find(|p| p.id == id).map(|p| p.reading),
+        };
+        let g = self.gilrs.as_ref()?.gamepad(id);
+        if !g.is_connected() {
+            return None;
+        }
+        let axis = |a: Axis| g.axis_data(a).map_or(0.0, |d| d.value());
+        let trigger = |b: Button| g.button_data(b).map_or(0.0, |d| d.value());
+        let axes = [
+            axis(Axis::LeftStickX),
+            -axis(Axis::LeftStickY),
+            axis(Axis::RightStickX),
+            -axis(Axis::RightStickY),
+            trigger(Button::LeftTrigger2),
+            trigger(Button::RightTrigger2),
+        ];
+        let buttons = GILRS_BUTTONS.iter().filter(|&&(b, _)| g.is_pressed(b)).fold(0, |bits, &(_, bit)| bits | bit);
+        Some(Reading { axes, buttons })
     }
 
     /// Level selection buttons (choice_level.rs), all gamepads: d-pad or left stick
     /// up / down, A, B, X, Y, LB, RB. Read after `poll`.
     pub fn menu(&self) -> crate::choice_level::ButtonsMenu {
         let mut b = crate::choice_level::ButtonsMenu::default();
-        for g in self.connected() {
-            let y = g.axis_data(Axis::LeftStickY).map_or(0.0, |d| d.value());
-            let x = g.axis_data(Axis::LeftStickX).map_or(0.0, |d| d.value());
-            b.left |= g.is_pressed(Button::DPadLeft) || x < -0.5;
-            b.right |= g.is_pressed(Button::DPadRight) || x > 0.5;
-            b.high |= g.is_pressed(Button::DPadUp) || y > 0.5;
-            b.low_value |= g.is_pressed(Button::DPadDown) || y < -0.5;
-            b.validate |= g.is_pressed(Button::South);
-            b.return_value |= g.is_pressed(Button::East);
-            b.open_flag |= g.is_pressed(Button::North);
-            b.weapons |= g.is_pressed(Button::West);
-            b.previous |= g.is_pressed(Button::LeftTrigger);
-            b.next_one |= g.is_pressed(Button::RightTrigger);
+        for r in self.list.iter().filter_map(|p| self.reading(p.id)) {
+            let (x, y) = (r.axes[0], r.axes[1]);
+            let pressed = |bit: u32| r.buttons & bit != 0;
+            b.left |= pressed(B_LEFT) || x < -0.5;
+            b.right |= pressed(B_RIGHT) || x > 0.5;
+            b.high |= pressed(B_HIGH) || y < -0.5;
+            b.low_value |= pressed(B_LOW) || y > 0.5;
+            b.validate |= pressed(B_A);
+            b.return_value |= pressed(B_B);
+            b.open_flag |= pressed(B_Y);
+            b.weapons |= pressed(B_X);
+            b.previous |= pressed(B_LB);
+            b.next_one |= pressed(B_RB);
         }
         b
     }
@@ -258,37 +339,13 @@ impl Pads {
     /// `merged` of the gamepads whose number (handle) `keep` accepts.
     pub fn merged_where(&self, keep: impl Fn(usize) -> bool) -> Option<([f32; 6], u32)> {
         let mut out: Option<([f32; 6], u32)> = None;
-        let Some(gilrs) = &self.gilrs else { return None };
-        let kept = self.list.iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, p)| gilrs.gamepad(p.id));
-        for g in kept.filter(|g| g.is_connected()) {
-            let axis = |a: Axis| g.axis_data(a).map_or(0.0, |d| d.value()).clamp(-1.0, 1.0);
-            let trigger = |b: Button| g.button_data(b).map_or(0.0, |d| d.value()).clamp(0.0, 1.0);
+        let kept = self.list.iter().enumerate().filter(|(i, _)| keep(*i)).filter_map(|(_, p)| self.reading(p.id));
+        for Reading { axes: a, buttons: bits } in kept {
             let stick = |x: f32, y: f32| if x.hypot(y) < DEAD_ZONE { (0.0, 0.0) } else { (x, y) };
-            let (lx, ly) = stick(axis(Axis::LeftStickX), -axis(Axis::LeftStickY));
-            let (rx, ry) = stick(axis(Axis::RightStickX), -axis(Axis::RightStickY));
-            let t = |v: f32| if v < TRIGGER_DEAD_ZONE { 0.0 } else { v };
-            let pad_axes = [lx, ly, rx, ry, t(trigger(Button::LeftTrigger2)), t(trigger(Button::RightTrigger2))];
-            let mut bits = 0;
-            for (b, bit) in [
-                (Button::South, B_A),
-                (Button::East, B_B),
-                (Button::West, B_X),
-                (Button::North, B_Y),
-                (Button::LeftTrigger, B_LB),
-                (Button::RightTrigger, B_RB),
-                (Button::Select, B_BACK),
-                (Button::Start, B_START),
-                (Button::LeftThumb, B_THUMB_L),
-                (Button::RightThumb, B_THUMB_R),
-                (Button::DPadUp, B_HIGH),
-                (Button::DPadDown, B_LOW),
-                (Button::DPadLeft, B_LEFT),
-                (Button::DPadRight, B_RIGHT),
-            ] {
-                if g.is_pressed(b) {
-                    bits |= bit;
-                }
-            }
+            let (lx, ly) = stick(a[0].clamp(-1.0, 1.0), a[1].clamp(-1.0, 1.0));
+            let (rx, ry) = stick(a[2].clamp(-1.0, 1.0), a[3].clamp(-1.0, 1.0));
+            let t = |v: f32| if v < TRIGGER_DEAD_ZONE { 0.0 } else { v.min(1.0) };
+            let pad_axes = [lx, ly, rx, ry, t(a[4]), t(a[5])];
             let (axes, buttons_list) = out.get_or_insert(([0.0; 6], 0));
             for (a, v) in axes.iter_mut().zip(pad_axes) {
                 if v.abs() > a.abs() {
@@ -303,42 +360,16 @@ impl Pads {
     /// Reads the pending events (gamepads plugged or removed) then the state of each gamepad.
     pub fn poll(&mut self) -> Vec<PadState> {
         self.refresh();
-        let Some(gilrs) = &self.gilrs else { return Vec::new() };
         let dpad = self.dpad_buttons;
         self.list
             .iter()
             .map(|p| {
-                let g = gilrs.gamepad(p.id);
-                let axis = |a: Axis| g.axis_data(a).map_or(0.0, |d| d.value());
-                let trigger = |b: Button| g.button_data(b).map_or(0.0, |d| d.value());
+                let r = self.reading(p.id).unwrap_or_default();
                 let di = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i32;
-                let axes = [
-                    di(axis(Axis::LeftStickX)),
-                    di(-axis(Axis::LeftStickY)),
-                    di(trigger(Button::LeftTrigger2) - trigger(Button::RightTrigger2)),
-                    di(axis(Axis::RightStickX)),
-                    di(-axis(Axis::RightStickY)),
-                    0,
-                ];
-                let order = [
-                    Button::South,
-                    Button::East,
-                    Button::West,
-                    Button::North,
-                    Button::LeftTrigger,
-                    Button::RightTrigger,
-                    Button::Select,
-                    Button::Start,
-                    Button::LeftThumb,
-                    Button::RightThumb,
-                    Button::DPadUp,
-                    Button::DPadDown,
-                    Button::DPadLeft,
-                    Button::DPadRight,
-                ];
+                let axes = [di(r.axes[0]), di(r.axes[1]), di(r.axes[4] - r.axes[5]), di(r.axes[2]), di(r.axes[3]), 0];
                 let mut buttons = [false; 16];
-                for (i, b) in order.into_iter().enumerate().filter(|&(i, _)| dpad || i < 10) {
-                    buttons[i] = g.is_connected() && g.is_pressed(b);
+                for (i, &(_, bit)) in GILRS_BUTTONS.iter().enumerate().filter(|&(i, _)| dpad || i < 10) {
+                    buttons[i] = r.buttons & bit != 0;
                 }
                 PadState { axes, buttons }
             })
@@ -348,7 +379,16 @@ impl Pads {
 
 #[cfg(test)]
 mod tests {
-    use super::pad_order;
+    use super::{pad_order, GILRS_BUTTONS};
+
+    /// `poll` numbers the game's buttons by place in this table, `merged` and the PlayStation
+    /// gamepads by bit: both say the same button.
+    #[test]
+    fn button_places_are_their_bits() {
+        for (i, &(b, bit)) in GILRS_BUTTONS.iter().enumerate() {
+            assert_eq!(bit, 1 << i, "{b:?}");
+        }
+    }
 
     #[test]
     fn order_kept_added_removed_max() {

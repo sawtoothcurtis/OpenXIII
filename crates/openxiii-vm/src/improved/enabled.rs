@@ -62,6 +62,9 @@ pub(crate) struct State {
     /// Improved build only: the Video and Enhancements pages of the other split-screen players,
     /// each player's set to the fore when one of its pages is called (video_menu.rs).
     pub(crate) video_pages_set_aside: Vec<(crate::video_menu::VideoMenu, crate::enhancements_page::EnhPage)>,
+    /// Improved build only: the level and Pauser set for a Video page over the whole window
+    /// (video_page_view.rs).
+    pub(crate) video_page_pause: Option<(crate::ObjId, crate::ObjId)>,
     /// Improved build only: the in-game menus' Video line (pause_video.rs).
     pub(crate) pause_video: crate::pause_video::PauseVideo,
     /// Improved build only: the in-game menus' bands of the GUI frame being drawn (wide_menu.rs).

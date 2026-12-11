@@ -51,6 +51,8 @@ mod screen_fx;
 mod screen_drops;
 mod sprites;
 mod pad_keys;
+#[cfg(not(target_os = "android"))]
+mod sony_hid;
 #[cfg(target_os = "android")]
 mod touch_controls;
 #[cfg(any(target_os = "android", test))]

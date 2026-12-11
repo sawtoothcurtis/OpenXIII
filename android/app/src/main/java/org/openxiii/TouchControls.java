@@ -66,6 +66,7 @@ public final class TouchControls extends FrameLayout {
     private final SparseArray<Finger> fingers = new SparseArray<>();
     /** Where this view is on the screen (from the last touch event): touch() gets screen pixels. */
     private float screenX, screenY;
+    private final int[] place = new int[2];
     /** Run as a finger lands, before it is sent (the activity reports where the game image is). */
     private Runnable beforeDown;
     /** How many fingers hold each key or mouse button (copies share it). */
@@ -300,19 +301,23 @@ public final class TouchControls extends FrameLayout {
         handleLabel.setSingleLine(true);
         handle.addView(handleLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         handleLabel.setOnTouchListener(new OnTouchListener() {
-            private float startRawX, startRawY, startX, startY;
+            private final int[] at = new int[2];
+            private float fingerX, fingerY, startX, startY;
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
+                // The finger in the app's pixels (see onTouchEvent); the label moves with the panel.
+                v.getLocationOnScreen(at);
+                float x = at[0] + e.getX(), y = at[1] + e.getY();
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        startRawX = e.getRawX();
-                        startRawY = e.getRawY();
+                        fingerX = x;
+                        fingerY = y;
                         startX = panelBox.getTranslationX();
                         startY = panelBox.getTranslationY();
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        placePanel(startX + e.getRawX() - startRawX, startY + e.getRawY() - startRawY);
+                        placePanel(startX + x - fingerX, startY + y - fingerY);
                         return true;
                     default:
                         return true;
@@ -465,9 +470,12 @@ public final class TouchControls extends FrameLayout {
     public boolean onTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
         // Screen pixels for touch(), as the game image's place (NativeInput.viewRect): the view can
-        // be laid out elsewhere for a moment at launch.
-        screenX = e.getRawX() - e.getX();
-        screenY = e.getRawY() - e.getY();
+        // be laid out elsewhere for a moment at launch. Not from getRawX/Y: when Android scales the
+        // app (Game Mode downscaling, DOWNSCALED / DOWNSCALED_INVERSE), the raw position stays in
+        // the phone's own pixels while every view is in the app's.
+        getLocationOnScreen(place);
+        screenX = place[0];
+        screenY = place[1];
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
