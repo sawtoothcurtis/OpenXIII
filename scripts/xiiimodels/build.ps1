@@ -28,6 +28,7 @@ if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse 
 New-Item -ItemType Directory -Force -Path $folder | Out-Null
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\oxiii.exe") (Join-Path $folder "XIIIModels.exe")
 Copy-Item (Join-Path $PSScriptRoot "README.txt") (Join-Path $folder "README.txt")
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "Fit a PSA to a set.cmd") -Destination (Join-Path $folder "Fit a PSA to a set.cmd")
 
 $exe = [IO.File]::ReadAllBytes((Join-Path $folder "XIIIModels.exe"))
 $text = [Text.Encoding]::ASCII.GetString($exe)

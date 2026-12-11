@@ -47,7 +47,7 @@ fn valid_game(dir: &Path) -> bool {
 }
 
 /// The game folder OpenXIII remembers (chosen at its first launch), or one next to this program.
-fn known_game() -> Option<PathBuf> {
+pub fn known_game() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OXIII_GAME").map(PathBuf::from).filter(|d| valid_game(d)) {
         return Some(dir);
     }

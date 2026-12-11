@@ -107,6 +107,22 @@ or unpack once from a command window (copy XIIIModels.exe to oxiii.exe for the c
 The PlayStation 2 characters and first-person weapons are read from their PS2 display lists
 (same points, faces, bones and weights as the Xbox builds of the same months).
 
+Editing animations for XIIIEd (PSK + PSA)
+-----------------------------------------
+Each set of animations of the game lists its own bones, in its own order, and XIIIEd appends a
+PSA to a set by that list. Many sets have bones the mesh does not, such as a held object or
+face bones, or list the bones in another order.
+A PSA with other bones, or the same bones in another order, makes XIIIEd crash when the
+animation plays.
+So, in PSK + PSA, every set whose bones differ from the mesh also gets its own pair:
+  <Mesh>.<Set>.psk   the mesh on the set's skeleton (import this one in Blender)
+  <Mesh>.<Set>.psa   that set's animations, exactly as the game has them
+Work on the armature of <Mesh>.<Set>.psk: the PSA you export from it has the set's bones.
+Already made a PSA on the mesh's own skeleton (<Mesh>.psk)? Drop it on "Fit a PSA to a set.cmd"
+and type the set as Package.Set: it is rewritten on the set's bones, in the set's order (a
+missing bone, like a held object, follows the set's sequence of the same name, or holds its
+usual pose for a new one).
+
 Without the web page
 --------------------
   XIIIModels.exe --console                     asks its questions in this window

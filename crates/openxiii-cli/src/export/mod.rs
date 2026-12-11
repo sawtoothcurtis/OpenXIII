@@ -8,7 +8,7 @@ pub mod anim;
 mod ase;
 pub mod browser;
 mod bvh;
-mod psk;
+pub mod psk;
 mod fbx;
 pub mod gltf;
 pub mod images;
@@ -473,6 +473,13 @@ pub fn export_package(library: &mut Library, file: &Path, out: &Path, options: &
                 match psk::write_skeletal(&dir, &base, library, &stem, &package, &data, model.export, &name_of, mesh_file, animations, options.animations.as_deref(), options.all_animation_sets, &mut report.written) {
                     Ok(n) => report.animations += n,
                     Err(e) => report.failed.push(format!("{stem}.{}: {e}", model.name)),
+                }
+                // Sets with bones of their own (a weapon in a scripted scene): a PSK and a PSA on
+                // the set's skeleton, what an editor needs to append to that set.
+                if animations && options.animations.is_none() {
+                    if let Err(e) = psk::write_set_rigs(&dir, &base, library, &stem, &package, &data, model.export, &name_of, options.all_animation_sets, &mut report.written) {
+                        report.failed.push(format!("{stem}.{}: {e}", model.name));
+                    }
                 }
             } else if let Err(e) = psk::write_static(&dir, &base, &package, &data, model.export, &name_of, &mut report.written) {
                 report.failed.push(format!("{stem}.{}: {e}", model.name));

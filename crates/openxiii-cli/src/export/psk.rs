@@ -446,3 +446,385 @@ mod tests {
         assert!(!close(q_rotate(q, file_vector(v)), file_vector(q_rotate(q, v))));
     }
 }
+
+// ---- Sets of animations with bones of their own ----
+//
+// A set of animations lists its own bones, in its own order, which need not be the mesh's: a
+// set can add bones the mesh does not have (a held object, face bones) or list them in another
+// order. An editor appends a PSA to a set by the set's bone list: a PSA made on the mesh's own
+// bones does not fit such a set.
+
+/// The bones of a set of animations, in the set's order, as a PSK or PSA lists them. A bone the
+/// mesh has keeps the mesh's reference pose; a bone only the set has takes its first key.
+pub fn set_skeleton(anims: &super::anim::Animations, mesh: &SkeletalMesh, package: &Package) -> Vec<Bone> {
+    let mesh_names: Vec<String> = mesh.bones.iter().map(|b| package.name(b.name).to_string()).collect();
+    let n = anims.animation.bones.len();
+    let parent = |i: usize| {
+        let p = anims.animation.bones[i].2;
+        if i == 0 || p < 0 || p as usize >= i {
+            0
+        } else {
+            p as usize
+        }
+    };
+    (0..n)
+        .map(|i| {
+            let name = anims.package.name(anims.animation.bones[i].0).to_string();
+            let (q, t) = match mesh_names.iter().position(|m| m.eq_ignore_ascii_case(&name)) {
+                Some(b) => (mesh.bones[b].orientation, mesh.bones[b].position),
+                None => first_key(anims, i),
+            };
+            Bone { name, parent: parent(i), children: (1..n).filter(|&k| k != i && parent(k) == i).count() as i32, q: file_rotation(q), t: file_vector(t) }
+        })
+        .collect()
+}
+
+/// The first key of a bone in a set (its pose at the start of the first sequence that moves it).
+fn first_key(anims: &super::anim::Animations, bone: usize) -> ([f32; 4], [f32; 3]) {
+    anims
+        .animation
+        .moves
+        .iter()
+        .find_map(|m| openxiii_vm::skel::sample(m, bone, 0.0))
+        .map_or(([0.0, 0.0, 0.0, 1.0], [0.0; 3]), |p| (p.rotation, p.position))
+}
+
+/// Whether a set's bones are not the mesh's, name for name and in the same order.
+pub fn set_differs(anims: &super::anim::Animations, skeleton: &[Bone]) -> bool {
+    anims.animation.bones.len() != skeleton.len()
+        || anims.animation.bones.iter().zip(skeleton).any(|(a, b)| !anims.package.name(a.0).eq_ignore_ascii_case(&b.name))
+}
+
+/// The game's keys of one sequence of a set, every bone of the set in the set's order, as the
+/// engine reads them: a bone the mesh has as `engine_locals` gives it, a bone only the set has
+/// straight from its track.
+fn set_keys(anims: &super::anim::Animations, mesh: &SkeletalMesh, package: &Package, s: usize, frame: f32) -> Vec<([f32; 3], [f32; 4])> {
+    let mesh_names: Vec<String> = mesh.bones.iter().map(|b| package.name(b.name).to_string()).collect();
+    let link = link(&mesh_names, anims);
+    let locals = engine_locals(mesh, &link, anims, s, frame);
+    let first = anims.sequences.iter().position(|n| n.eq_ignore_ascii_case(&anims.sequences[s])).unwrap_or(s);
+    let movement = anims.animation.moves.get(first);
+    let frames = anims.animation.sequences[first].num_frames;
+    let fraction = if frames > 0 { (frame / frames as f32).clamp(0.0, 1.0) } else { 0.0 };
+    (0..anims.animation.bones.len())
+        .map(|i| {
+            let name = anims.package.name(anims.animation.bones[i].0);
+            match mesh_names.iter().position(|m| m.eq_ignore_ascii_case(name)) {
+                Some(b) => (locals[b].1, locals[b].0),
+                None => {
+                    let pose = movement.filter(|m| !m.tracks.is_empty()).and_then(|m| openxiii_vm::skel::sample(m, i, fraction * m.track_time));
+                    let (q, t) = pose.map_or_else(|| first_key(anims, i), |p| (p.rotation, p.position));
+                    (t, q)
+                }
+            }
+        })
+        .collect()
+}
+
+/// For each set whose bones are not the mesh's: `<base>.<set>.psk`, the mesh on the set's
+/// skeleton (the bones only the set has weigh nothing), and `<base>.<set>.psa`, the set's
+/// sequences with the game's keys on that skeleton. A PSA exported from that PSK's armature has
+/// the set's bones in the set's order, the way an editor appends it to the set.
+#[allow(clippy::too_many_arguments)]
+pub fn write_set_rigs(
+    dir: &Path,
+    base: &str,
+    library: &mut Library,
+    stem: &str,
+    package: &Package,
+    data: &[u8],
+    index: usize,
+    material_name: &dyn Fn(i32) -> Option<String>,
+    all_sets: bool,
+    written: &mut Vec<std::path::PathBuf>,
+) -> Result<usize, String> {
+    let mesh = SkeletalMesh::read(package, data, index).map_err(|e| e.to_string())?;
+    let skeleton = skeleton(&mesh, package);
+    let mut count = 0;
+    for anims in animation_sets(library, stem, package, &mesh, all_sets) {
+        if !set_differs(&anims, &skeleton) {
+            continue;
+        }
+        let set = set_skeleton(&anims, &mesh, package);
+        // Mesh bones the set does not list come after the set's own, so the mesh keeps its weights.
+        let mut rig = set;
+        let extra: Vec<usize> = (0..skeleton.len()).filter(|&b| !rig.iter().any(|s| s.name.eq_ignore_ascii_case(&skeleton[b].name))).collect();
+        for &b in &extra {
+            let parent_name = &skeleton[skeleton[b].parent].name;
+            let parent = rig.iter().position(|s| s.name.eq_ignore_ascii_case(parent_name)).unwrap_or(0);
+            rig.push(Bone { name: skeleton[b].name.clone(), parent, children: 0, q: skeleton[b].q, t: skeleton[b].t });
+        }
+        let total = rig.len();
+        for i in 0..total {
+            rig[i].children = (1..total).filter(|&k| k != i && rig[k].parent == i).count() as i32;
+        }
+        let to_rig: Vec<usize> = skeleton.iter().map(|b| rig.iter().position(|r| r.name.eq_ignore_ascii_case(&b.name)).unwrap_or(0)).collect();
+        let label = file_name(&anims.label);
+
+        let mut g = mesh_geometry(&mesh, material_name);
+        for w in &mut g.weights {
+            w.2 = to_rig.get(w.2 as usize).copied().unwrap_or(0) as i32;
+        }
+        let path = dir.join(format!("{base}.{label}.psk"));
+        write_psk(&path, &g, &rig).map_err(|e| e.to_string())?;
+        written.push(path);
+
+        let mut infos = Vec::new();
+        let mut keys = Vec::new();
+        for s in 0..anims.sequences.len() {
+            if anims.animation.moves.get(s).is_none() {
+                continue;
+            }
+            let (frames, rate) = sequence_frames(&anims.animation, s);
+            let first = keys.len() / total.max(1);
+            for f in 0..frames {
+                let mut frame = set_keys(&anims, &mesh, package, s, f as f32);
+                for &b in &extra {
+                    frame.push((mesh.bones[b].position, mesh.bones[b].orientation));
+                }
+                keys.extend(frame);
+            }
+            // The set's own sequence names: the PSA goes back into this set.
+            infos.push((anims.sequences[s].clone(), frames, rate, first));
+        }
+        if !infos.is_empty() {
+            let path = dir.join(format!("{base}.{label}.psa"));
+            std::fs::write(&path, psa(&rig, &infos, &keys, &|_| &[])).map_err(|e| e.to_string())?;
+            written.push(path);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// The mesh's points, wedges, faces, materials and influences, as `write_skeletal` writes them.
+fn mesh_geometry(mesh: &SkeletalMesh, material_name: &dyn Fn(i32) -> Option<String>) -> Geometry {
+    let mut g = Geometry { points: mesh.points.clone(), wedges: Vec::new(), faces: Vec::new(), materials: Vec::new(), weights: Vec::new() };
+    let mut face_material = Vec::new();
+    for f in &mesh.faces {
+        let name = material_name(mesh.face_texture(f.material)).unwrap_or_else(|| "none".into());
+        face_material.push(material_index(&mut g.materials, file_name(&name)));
+    }
+    let mut wedge_material = vec![0u8; mesh.wedges.len()];
+    for (f, &m) in mesh.faces.iter().zip(&face_material) {
+        for &w in &f.wedges {
+            if let Some(x) = wedge_material.get_mut(w as usize) {
+                *x = m;
+            }
+        }
+    }
+    g.wedges = mesh.wedges.iter().zip(&wedge_material).map(|(w, &m)| (w.point as u32, w.uv, m)).collect();
+    g.faces = mesh.faces.iter().zip(&face_material).map(|(f, &m)| (f.wedges.map(|w| w as u32), m)).collect();
+    let bones = mesh.bones.len();
+    for (p, inf) in mesh.influences.iter().enumerate() {
+        let known = || inf.iter().filter(|&&(b, _)| (b as usize) < bones);
+        if known().next().is_none() {
+            g.weights.push((1.0, p as i32, 0));
+        }
+        for &(b, w) in known() {
+            g.weights.push((w, p as i32, b as i32));
+        }
+    }
+    g
+}
+
+// ---- Fitting a PSA to a set ----
+
+struct PsaFile {
+    bones: Vec<Bone>,
+    infos: Vec<(String, usize, f32, usize)>,
+    /// File keys (position, rotation), bone after bone, frame after frame.
+    keys: Vec<([f32; 3], [f32; 4])>,
+}
+
+fn read_name(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).trim().to_string()
+}
+
+fn read_psa(bytes: &[u8]) -> Result<PsaFile, String> {
+    let f32at = |o: usize| f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    let i32at = |o: usize| i32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    let mut file = PsaFile { bones: Vec::new(), infos: Vec::new(), keys: Vec::new() };
+    let mut pos = 0;
+    while pos + 32 <= bytes.len() {
+        let id = read_name(&bytes[pos..pos + 20]);
+        let (size, count) = (i32at(pos + 24).max(0) as usize, i32at(pos + 28).max(0) as usize);
+        let body = pos + 32;
+        if body + size * count > bytes.len() {
+            return Err(format!("{id}: the file ends too early"));
+        }
+        match id.as_str() {
+            "BONENAMES" if size >= 120 => {
+                for i in 0..count {
+                    let o = body + i * size;
+                    file.bones.push(Bone {
+                        name: read_name(&bytes[o..o + 64]),
+                        children: i32at(o + 68),
+                        parent: i32at(o + 72).max(0) as usize,
+                        q: [f32at(o + 76), f32at(o + 80), f32at(o + 84), f32at(o + 88)],
+                        t: [f32at(o + 92), f32at(o + 96), f32at(o + 100)],
+                    });
+                }
+            }
+            "ANIMINFO" if size >= 168 => {
+                for i in 0..count {
+                    let o = body + i * size;
+                    file.infos.push((read_name(&bytes[o..o + 64]), i32at(o + 164).max(0) as usize, f32at(o + 152), i32at(o + 160).max(0) as usize));
+                }
+            }
+            "ANIMKEYS" if size >= 32 => {
+                for i in 0..count {
+                    let o = body + i * size;
+                    file.keys.push(([f32at(o), f32at(o + 4), f32at(o + 8)], [f32at(o + 12), f32at(o + 16), f32at(o + 20), f32at(o + 24)]));
+                }
+            }
+            _ => {}
+        }
+        pos = body + size * count;
+    }
+    if file.bones.is_empty() || file.infos.is_empty() {
+        return Err("not a PSA file (no bones or no sequences)".into());
+    }
+    Ok(file)
+}
+
+/// A PSA (from Blender or another tool) rewritten on the bones of a set, in the set's order: the
+/// keys of each bone the PSA has are kept (matched by name), a bone it lacks holds the set's pose
+/// (`held`: its keys in the set's sequence of the same name, else its first key), a bone the set
+/// does not have is left out. Returns the bones added and left out.
+pub fn fit_psa(bytes: &[u8], set: &[Bone], held: &dyn Fn(usize, &str, usize, usize) -> Option<([f32; 3], [f32; 4])>) -> Result<(Vec<u8>, Vec<String>, Vec<String>), String> {
+    let file = read_psa(bytes)?;
+    let n_in = file.bones.len();
+    let from: Vec<Option<usize>> = set.iter().map(|b| file.bones.iter().position(|x| x.name.eq_ignore_ascii_case(&b.name))).collect();
+    let added: Vec<String> = set.iter().zip(&from).filter(|(_, f)| f.is_none()).map(|(b, _)| b.name.clone()).collect();
+    let dropped: Vec<String> = file.bones.iter().filter(|b| !set.iter().any(|s| s.name.eq_ignore_ascii_case(&b.name))).map(|b| b.name.clone()).collect();
+    let bones: Vec<Bone> = set
+        .iter()
+        .zip(&from)
+        .map(|(b, f)| {
+            let (q, t) = f.map_or((b.q, b.t), |i| (file.bones[i].q, file.bones[i].t));
+            Bone { name: b.name.clone(), parent: b.parent, children: b.children, q, t }
+        })
+        .collect();
+    let mut infos = Vec::new();
+    let mut keys: Vec<([f32; 3], [f32; 4])> = Vec::new();
+    for (name, frames, rate, first) in &file.infos {
+        if (first + frames) * n_in > file.keys.len() {
+            return Err(format!("{name}: fewer keys than its frames"));
+        }
+        let start = keys.len() / set.len().max(1);
+        for f in 0..*frames {
+            for (k, (b, src)) in set.iter().zip(&from).enumerate() {
+                keys.push(match src {
+                    Some(i) => file.keys[(first + f) * n_in + i],
+                    None => held(k, name, f, *frames).unwrap_or((b.t, b.q)),
+                });
+            }
+        }
+        infos.push((name.clone(), *frames, *rate, start));
+    }
+    // `psa` mirrors the engine's keys into the file: give it back the engine's.
+    // (Its bone list is written as given, already in the file's terms.)
+    let engine: Vec<([f32; 3], [f32; 4])> = keys.iter().map(|(t, q)| (file_vector(*t), file_rotation(*q))).collect();
+    Ok((psa(&bones, &infos, &engine, &|_| &[]), added, dropped))
+}
+
+/// `oxiii psa-fit <in.psa> <Package.Set> <out.psa> [--game <XIII folder>]`.
+pub fn fit_command(input: &Path, args: &[String]) -> Result<(), String> {
+    let (Some(set_path), Some(out)) = (args.first(), args.get(1)) else {
+        return Err("usage: oxiii psa-fit <in.psa> <Package.Set> <out.psa> [--game <XIII folder>]".into());
+    };
+    let game = match args.iter().position(|a| a == "--game") {
+        Some(i) => std::path::PathBuf::from(args.get(i + 1).ok_or("--game needs a folder")?),
+        None => super::game_above(input).or_else(super::wizard::known_game).ok_or("XIII folder not found: give it with --game <XIII folder>")?,
+    };
+    let mut library = Library::new(&game).map_err(|e| format!("{}: {e}", game.display()))?;
+    let anims = super::anim::read_animations(&mut library, set_path, false).ok_or_else(|| format!("{set_path}: no MeshAnimation of that name"))?;
+    // Bone poses of the set's own bones only (no mesh at hand): their first key.
+    let n = anims.animation.bones.len();
+    let parent = |i: usize| {
+        let p = anims.animation.bones[i].2;
+        if i == 0 || p < 0 || p as usize >= i {
+            0
+        } else {
+            p as usize
+        }
+    };
+    let set: Vec<Bone> = (0..n)
+        .map(|i| {
+            let (q, t) = first_key(&anims, i);
+            Bone { name: anims.package.name(anims.animation.bones[i].0).to_string(), parent: parent(i), children: (1..n).filter(|&k| k != i && parent(k) == i).count() as i32, q: file_rotation(q), t: file_vector(t) }
+        })
+        .collect();
+    let bytes = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    // A bone the PSA lacks follows the set's sequence of the same name ("Anim" or "Set.Anim"),
+    // frame for frame, so a reworked sequence keeps the set's own bones moving.
+    let held = |bone: usize, name: &str, frame: usize, frames: usize| -> Option<([f32; 3], [f32; 4])> {
+        let short = name.rsplit('.').next().unwrap_or(name);
+        let s = anims.sequences.iter().position(|n| n.eq_ignore_ascii_case(short))?;
+        let m = anims.animation.moves.get(s).filter(|m| !m.tracks.is_empty())?;
+        let fraction = if frames > 1 { frame as f32 / frames as f32 } else { 0.0 };
+        let p = openxiii_vm::skel::sample(m, bone, fraction * m.track_time)?;
+        Some((file_vector(p.position), file_rotation(p.rotation)))
+    };
+    let (fitted, added, dropped) = fit_psa(&bytes, &set, &held)?;
+    std::fs::write(out, fitted).map_err(|e| format!("{out}: {e}"))?;
+    println!("{out}: {} bones in the order of {set_path}", set.len());
+    if !added.is_empty() {
+        println!("added, holding the set's pose: {}", added.join(", "));
+    }
+    if !dropped.is_empty() {
+        println!("left out (not in the set): {}", dropped.join(", "));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod set_tests {
+    use super::*;
+
+    fn bone(name: &str, parent: usize, x: f32) -> Bone {
+        Bone { name: name.into(), parent, children: 0, q: [0.0, 0.0, 0.0, 1.0], t: [x, 0.0, 0.0] }
+    }
+
+    /// A PSA of the bones "Root" and "Hand", one sequence of two frames.
+    fn blender_psa() -> Vec<u8> {
+        let skeleton = [bone("Root", 0, 0.0), bone("Hand", 0, 1.0)];
+        // Engine keys: frame 0 then frame 1, Root then Hand.
+        let keys = [([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), ([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), ([0.0, 0.0, 5.0], [0.0, 0.0, 0.0, 1.0]), ([1.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0])];
+        psa(&skeleton, &[("Swim".into(), 2, 30.0, 0)], &keys, &|_| &[])
+    }
+
+    #[test]
+    fn a_psa_takes_the_bones_and_order_of_the_set() {
+        // The set has a weapon between the two bones and no "Extra".
+        let set = [bone("Root", 0, 0.0), bone("Gun", 0, 7.0), bone("Hand", 0, 1.0)];
+        let (bytes, added, dropped) = fit_psa(&blender_psa(), &set, &|_, _, _, _| None).unwrap();
+        assert_eq!(added, ["Gun"]);
+        assert!(dropped.is_empty());
+        let file = read_psa(&bytes).unwrap();
+        let names: Vec<&str> = file.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Root", "Gun", "Hand"]);
+        assert_eq!(file.infos, [("Swim".to_string(), 2, 30.0, 0)]);
+        assert_eq!(file.keys.len(), 6, "2 frames of 3 bones");
+        // Frame 1, Hand: the input's key (mirrored into the file: y negated) kept as it was.
+        assert_eq!(file.keys[5].0, [1.0, -2.0, 0.0]);
+        // The weapon holds the set's pose when nothing gives its keys…
+        assert_eq!(file.keys[1].0, [7.0, 0.0, 0.0]);
+        // …and the set's own keys when the set has that sequence.
+        let (bytes, _, _) = fit_psa(&blender_psa(), &set, &|b, name, f, _| (b == 1 && name == "Swim").then_some(([f as f32, 9.0, 0.0], [0.0, 0.0, 0.0, 1.0]))).unwrap();
+        let file = read_psa(&bytes).unwrap();
+        assert_eq!(file.keys[4].0, [1.0, 9.0, 0.0]);
+    }
+
+    #[test]
+    fn bones_the_set_lacks_are_left_out() {
+        let set = [bone("Root", 0, 0.0)];
+        let (bytes, added, dropped) = fit_psa(&blender_psa(), &set, &|_, _, _, _| None).unwrap();
+        assert!(added.is_empty());
+        assert_eq!(dropped, ["Hand"]);
+        assert_eq!(read_psa(&bytes).unwrap().keys.len(), 2);
+        assert!(fit_psa(b"not a psa", &set, &|_, _, _, _| None).is_err());
+    }
+}

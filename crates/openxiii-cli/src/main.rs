@@ -132,6 +132,14 @@ fn main() -> ExitCode {
 Press Enter to close.");
         return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
+    // XIIIModels.exe psa-fit <in.psa> <Package.Set> <out.psa>: "Fit a PSA to a set.cmd".
+    if models_tool && args.first().is_some_and(|a| a == "psa-fit") && args.len() >= 2 {
+        let result = export::psk::fit_command(Path::new(&args[1]), &args[2..]);
+        if let Err(e) = &result {
+            eprintln!("error: {e}");
+        }
+        return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     if models_tool || args.first().is_some_and(|a| a == "browse") {
         let rest = if models_tool { &args[..] } else { &args[1..] };
         return match export::browser::command(rest) {
@@ -320,6 +328,7 @@ Press Enter to close.");
         },
         "export" => export::command(path, &args[2..]),
         "export-list" => export::list(path),
+        "psa-fit" => export::psk::fit_command(path, &args[2..]),
         "unpack" => export::unpack::command(path, &args[2..]),
         "meshes" => meshes(path, args.get(2).map(Path::new)),
         "skeletal" => skeletal(path, args.get(2).map(Path::new)),

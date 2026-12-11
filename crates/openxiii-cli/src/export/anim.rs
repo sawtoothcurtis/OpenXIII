@@ -163,7 +163,7 @@ impl Animations {
     }
 }
 
-fn read_animations(library: &mut Library, path: &str, default: bool) -> Option<Animations> {
+pub fn read_animations(library: &mut Library, path: &str, default: bool) -> Option<Animations> {
     let (loaded, index) = library.resolve(path)?;
     let animation = MeshAnimation::read(&loaded.package, &loaded.data, index).ok()?;
     let sequences = animation.sequences.iter().map(|s| loaded.package.name(s.name).to_string()).collect();
