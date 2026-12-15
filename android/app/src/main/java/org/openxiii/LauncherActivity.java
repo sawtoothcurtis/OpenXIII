@@ -119,6 +119,14 @@ public class LauncherActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.BLACK);
         scroll.addView(box);
+        // Android 15 and later draw the page under the status and navigation bars (edge to edge):
+        // the page keeps clear of them and of a camera cutout. Earlier versions give no insets here.
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(scroll, (v, insets) -> {
+            androidx.core.graphics.Insets bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                    | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return androidx.core.view.WindowInsetsCompat.CONSUMED;
+        });
         setContentView(scroll);
         refresh();
     }
@@ -448,7 +456,7 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** "OpenXIII 0.1.10": the app's own version name, as the PC window title shows it. */
+    /** "OpenXIII 0.1.11": the app's own version name, as the PC window title shows it. */
     private String brandWithVersion() {
         try {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;

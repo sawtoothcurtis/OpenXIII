@@ -44,7 +44,7 @@ public final class TouchControls extends FrameLayout {
     private static final float MOVE_ZONE_RIGHT = 0.45f;
     private static final float MOVE_ZONE_TOP = 0.30f;
 
-    private static final int FREE = 0, BUTTON = 1, STICK = 2, EDIT_BUTTON = 3, EDIT_DRAG = 4, EDIT_IDLE = 5;
+    private static final int FREE = 0, BUTTON = 1, STICK = 2, EDIT_BUTTON = 3, EDIT_DRAG = 4, EDIT_IDLE = 5, CHAT_BUTTON = 6;
 
     private static final class Finger {
         int mode;
@@ -63,6 +63,9 @@ public final class TouchControls extends FrameLayout {
     private final float density;
     private boolean shown = true;
     private boolean editing;
+    private TextKeyboard keyboard;
+    /** The Chat button is shown (network co-op lobby). */
+    private boolean chat;
     private final SparseArray<Finger> fingers = new SparseArray<>();
     /** Where this view is on the screen (from the last touch event): touch() gets screen pixels. */
     private float screenX, screenY;
@@ -96,6 +99,10 @@ public final class TouchControls extends FrameLayout {
     /** Panel place and folded state, kept for the whole session (also across activities). */
     private static boolean panelPlaced, panelCollapsed;
     private static float panelX, panelY;
+    /** NativeInput.multiplayer() as last read: the multiplayer-only controls show when it is not 0. */
+    private int multiplayer;
+    /** NativeInput.scoresShown() as last read: the Scores button is drawn held while it is. */
+    private boolean scoresShown;
     /** A gamepad is connected (see buttonsHidden). */
     private boolean gamepadMode;
     /** "Touch controls" setting of the panel (TouchLayout.touchMode). */
@@ -355,6 +362,31 @@ public final class TouchControls extends FrameLayout {
         invalidate();
     }
 
+    /** The phone's keyboard, which the Chat button opens with the line. */
+    void setKeyboard(TextKeyboard k) {
+        keyboard = k;
+    }
+
+    private void openChat() {
+        if (keyboard != null) keyboard.openChat();
+        else NativeInput.openConsole();
+    }
+
+    /** Called regularly (UI thread): the Chat button comes and goes with network co-op (its
+     *  lobby over the menus, and its game). It stays when a gamepad hides the other controls:
+     *  a phone played with a gamepad still types its chat with the finger. */
+    void pollChat() {
+        boolean now;
+        try {
+            now = NativeInput.lobbyChat() && !(NativeInput.consoleTyping() && (keyboard == null || keyboard.consoleServed())) && !editing;
+        } catch (UnsatisfiedLinkError e) {
+            now = false;
+        }
+        if (now == chat) return;
+        chat = now;
+        invalidate();
+    }
+
     public boolean isControlsShown() {
         return shown;
     }
@@ -372,6 +404,49 @@ public final class TouchControls extends FrameLayout {
 
     public boolean isGamepadMode() {
         return gamepadMode;
+    }
+
+    /** The game's kind (NativeInput.multiplayer()): the Scores and Chat buttons show in multiplayer. */
+    public void setMultiplayer(int kind) {
+        if (kind == multiplayer) return;
+        if (kind == 0 && !editing) releaseMultiplayerButtons();
+        multiplayer = kind;
+        invalidate();
+    }
+
+    /** The scoreboard shown or not (NativeInput.scoresShown()): the Scores button's look. */
+    public void setScoresShown(boolean shown) {
+        if (shown == scoresShown) return;
+        scoresShown = shown;
+        invalidate();
+    }
+
+    /** Reads NativeInput.multiplayer() now. */
+    private void pollMultiplayer() {
+        try {
+            setMultiplayer(NativeInput.multiplayer());
+        } catch (UnsatisfiedLinkError e) {
+            // No game library.
+        }
+    }
+
+    /** Drawn and touchable now: every control in edit mode, the multiplayer ones only in multiplayer. */
+    private boolean active(TouchLayout.Control c) {
+        // In network co-op the Chat button is the co-op one (chatButton...), at this one's place.
+        if (!editing && c.kind == TouchLayout.Kind.CHAT && chat) return false;
+        return editing || !c.kind.multiplayerOnly() || multiplayer != 0;
+    }
+
+    /** The multiplayer game ended under a finger: its button is let go. */
+    private void releaseMultiplayerButtons() {
+        for (int i = fingers.size() - 1; i >= 0; i--) {
+            Finger f = fingers.valueAt(i);
+            if (f.mode == BUTTON && f.control.kind.multiplayerOnly()) {
+                if (f.aiming) sendTouch(2, fingers.keyAt(i) + AIM_ID_OFFSET, f.downX, f.downY);
+                press(f.control.kind, false);
+                f.mode = EDIT_IDLE;
+            }
+        }
     }
 
     /** Only the Edit button is drawn while playing: setting Off, or Auto with a gamepad. */
@@ -527,6 +602,7 @@ public final class TouchControls extends FrameLayout {
             try {
                 boolean captured = NativeInput.captured();
                 if (captured != shown) setControlsShown(captured);
+                pollMultiplayer();
             } catch (UnsatisfiedLinkError e) {
                 // No game library.
             }
@@ -535,6 +611,10 @@ public final class TouchControls extends FrameLayout {
         f.downX = f.lastX = x;
         f.downY = f.lastY = y;
         fingers.put(id, f);
+        if (chat && onChatButton(x, y)) {
+            f.mode = CHAT_BUTTON;
+            return;
+        }
         if (!shown) {
             f.mode = FREE;
             sendTouch(0, id, x, y);
@@ -617,6 +697,9 @@ public final class TouchControls extends FrameLayout {
                 press(f.control.kind, false);
                 invalidate();
                 break;
+            case CHAT_BUTTON:
+                if (chat && onChatButton(x, y)) openChat();
+                break;
             case EDIT_BUTTON:
                 if (onEditButton(x, y)) setEditing(true);
                 break;
@@ -670,6 +753,11 @@ public final class TouchControls extends FrameLayout {
     }
 
     private void press(TouchLayout.Kind k, boolean down) {
+        // Scores toggles on each tap (a held F1 would hide the scoreboard on release).
+        if (k == TouchLayout.Kind.SCORES) {
+            if (down) NativeInput.showScores();
+            return;
+        }
         if (k.type == TouchLayout.Type.WHEEL) {
             if (down) NativeInput.wheel(k.code);
             return;
@@ -703,6 +791,7 @@ public final class TouchControls extends FrameLayout {
         int w = getWidth(), h = getHeight();
         for (int i = layout.controls.size() - 1; i >= 0; i--) {
             TouchLayout.Control c = layout.controls.get(i);
+            if (!active(c)) continue;
             float r = c.diameter(density) / 2f * (c.kind.isStick() ? 1f : 1.15f);
             if (Math.hypot(x - c.x * w, y - c.y * h) <= r) return c;
         }
@@ -720,6 +809,49 @@ public final class TouchControls extends FrameLayout {
         editButtonRect(rect);
         rect.inset(-dp(8), -dp(8));
         return rect.contains(x, y);
+    }
+
+    // --- Chat button (network co-op: its lobby, and its game) ---------------------
+    // The multiplayer Chat control of the layout (TouchLayout.Kind.CHAT), at its place and size,
+    // but shown over the lobby's menus too and with a gamepad, and opening the co-op chat line
+    // (NativeInput.openConsole). Without that control in the layout: a small button at the top
+    // left.
+
+    /** The layout's Chat control, if the player kept it. */
+    private TouchLayout.Control chatControl() {
+        return layout.find(TouchLayout.Kind.CHAT);
+    }
+
+    private void chatButtonRect(RectF r) {
+        float left = dp(16), top = dp(12);
+        r.set(left, top, left + dp(72), top + dp(34));
+    }
+
+    private boolean onChatButton(float x, float y) {
+        TouchLayout.Control c = chatControl();
+        if (c != null) {
+            float r = c.diameter(density) / 2f * 1.15f;
+            return Math.hypot(x - c.x * getWidth(), y - c.y * getHeight()) <= r;
+        }
+        chatButtonRect(rect);
+        rect.inset(-dp(8), -dp(8));
+        return rect.contains(x, y);
+    }
+
+    private void drawChatButton(Canvas canvas) {
+        TouchLayout.Control c = chatControl();
+        if (c == null) {
+            chatButtonRect(rect);
+            drawLabelButton(canvas, "Chat", 0.9f);
+            return;
+        }
+        float alpha = Math.max(layout.opacity, 0.7f);
+        float r = c.diameter(density) / 2f, x = c.x * getWidth(), y = c.y * getHeight();
+        fill.setColor(withAlpha(Color.BLACK, alpha * 0.45f));
+        canvas.drawCircle(x, y, r, fill);
+        stroke.setColor(withAlpha(Color.WHITE, alpha));
+        canvas.drawCircle(x, y, r, stroke);
+        drawLabel(canvas, c.kind.label, x, y, r, alpha);
     }
 
     // --- Edit mode ------------------------------------------------------------
@@ -804,7 +936,8 @@ public final class TouchControls extends FrameLayout {
         for (int i = 0; i < kinds.length; i++) {
             int count = 0;
             for (TouchLayout.Control c : layout.controls) if (c.kind == kinds[i]) count++;
-            names[i] = kinds[i].label + (count > 0 ? "  (" + count + " shown)" : "");
+            names[i] = kinds[i].label + (kinds[i].multiplayerOnly() ? " (multiplayer)" : "")
+                    + (count > 0 ? "  (" + count + " shown)" : "");
         }
         new AlertDialog.Builder(getContext())
                 .setTitle("Add a control")
@@ -926,6 +1059,7 @@ public final class TouchControls extends FrameLayout {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        if (chat) drawChatButton(canvas);
         if (!shown) return;
         int w = getWidth(), h = getHeight();
         float alpha = editing ? Math.max(layout.opacity, 0.7f) : layout.opacity;
@@ -944,6 +1078,7 @@ public final class TouchControls extends FrameLayout {
         }
 
         for (TouchLayout.Control c : layout.controls) {
+            if (!active(c)) continue;
             float r = c.diameter(density) / 2f;
             float x = c.x * w, y = c.y * h;
             if (c.kind.isStick()) {
@@ -954,7 +1089,7 @@ public final class TouchControls extends FrameLayout {
                 }
                 drawStick(canvas, c, x, y, r, f, alpha);
             } else {
-                boolean pressed = !editing && isPressed(c);
+                boolean pressed = !editing && (isPressed(c) || (c.kind == TouchLayout.Kind.SCORES && scoresShown));
                 fill.setColor(pressed ? withAlpha(Color.WHITE, alpha * 0.5f) : withAlpha(Color.BLACK, alpha * 0.45f));
                 canvas.drawCircle(x, y, r, fill);
                 stroke.setColor(withAlpha(Color.WHITE, alpha));
@@ -974,13 +1109,18 @@ public final class TouchControls extends FrameLayout {
 
     private void drawEditButton(Canvas canvas, float alpha) {
         editButtonRect(rect);
+        drawLabelButton(canvas, "Edit", alpha);
+    }
+
+    /** A small rounded button at `rect`. */
+    private void drawLabelButton(Canvas canvas, String label, float alpha) {
         fill.setColor(withAlpha(Color.BLACK, alpha * 0.45f));
         canvas.drawRoundRect(rect, dp(13), dp(13), fill);
         stroke.setColor(withAlpha(Color.WHITE, alpha));
         canvas.drawRoundRect(rect, dp(13), dp(13), stroke);
         text.setTextSize(dp(12));
         text.setColor(withAlpha(Color.WHITE, alpha));
-        canvas.drawText("Edit", rect.centerX(), rect.centerY() - (text.ascent() + text.descent()) / 2f, text);
+        canvas.drawText(label, rect.centerX(), rect.centerY() - (text.ascent() + text.descent()) / 2f, text);
     }
 
     private void drawStick(Canvas canvas, TouchLayout.Control c, float x, float y, float r, Finger f, float alpha) {

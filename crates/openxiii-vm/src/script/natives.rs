@@ -1992,6 +1992,11 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
         // through the first player's window (UInteractionMaster::Exec), true if taken;
         // AActor::execConsoleCommand: UGameEngine::Exec. The written text is returned.
         "ConsoleCommand" => {
+            // Lockstep co-op: this machine's own in-game menu (lockstep_local_menu.rs) asks the game
+            // through its player's next command, run by every machine at the same step.
+            if vm.lockstep_menu_console(&s(0)) {
+                return Ok(if vm.is_a(this, "Interaction") { Value::Bool(true) } else { Value::Str(String::new()) });
+            }
             // Flag set even without a Player.
             let from_pc = vm.is_a(this, "PlayerController");
             if from_pc { vm.command_from_pc = true; }
@@ -2068,6 +2073,13 @@ fn rest_value(vm: &mut Vm, name: &str, this: ObjId, args: &mut [Value], supplied
         // Player of a remote client (UTcpipConnection) makes CastChecked<UViewport> fail
         // (GError: fatal error of the original game, ProcessServerTravel with clients).
         "ClientTravel" => {
+            // Lockstep co-op: from this machine's own in-game menu (Main menu), with its player's
+            // next command (lockstep_local_menu.rs).
+            if vm.lockstep_local_scope() {
+                let (type_, items) = (args.get(1).map_or(0, |v| v.as_byte()), args.get(2).is_some_and(|v| v.as_bool()));
+                vm.lockstep_menu_defer(format!("travel {type_} {} {}", u8::from(items), s(0)));
+                return Ok(Value::Void);
+            }
             let player = vm.propr(this, "Player").as_object();
             let remote = player.is_some_and(|p| vm.ipdrv.net_driver.as_ref().is_some_and(|d| d.conns.iter().any(|c| c.player == Some(p))));
             if let Some(p) = player {

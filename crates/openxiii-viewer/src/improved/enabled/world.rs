@@ -2,6 +2,11 @@ fn set_character_screen_url(vm: &mut Vm, url: &openxiii_vm::travel::Url) {
     vm.character_screen_from_url(url);
 }
 
+/// The co-op character screen of a network lobby: both players' pages, as in split screen.
+fn lobby_two_pages(vm: &Vm, url: &openxiii_vm::travel::Url) -> bool {
+    vm.lobby_two_pages(url)
+}
+
 fn character_camera(vm: &Vm, actor: Option<ObjId>, location: &mut [f32; 3], rotation: &mut [i32; 3]) -> Option<ObjId> {
     match vm.character_screen_view(0) {
         Some((l, r)) => {

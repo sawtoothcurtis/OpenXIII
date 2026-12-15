@@ -57,6 +57,9 @@ pub struct WinInput {
     pub active: bool,
     /// Windows keyboard state per virtual key code: 0x80 pressed, 1 toggled.
     keys: [u8; 256],
+    /// Keys whose press the window passed on (`win_message`) and no release yet: what lockstep
+    /// co-op reads in place of UInput::KeyDown, which the steps set later (`released_keys`).
+    passed: [bool; 256],
     /// The viewport's window has focus (GetFocus).
     pub focus: bool,
     /// Viewport+0x1B4: mouse capture (UWindowsViewport::SetMouseCapture).
@@ -80,6 +83,7 @@ impl Default for WinInput {
         Self {
             active: false,
             keys: [0; 256],
+            passed: [false; 256],
             focus: true,
             capture: 0,
             capture_vp: crate::wndproc::CaptureViewport { cursor: [-1, -1], ..Default::default() },
@@ -119,6 +123,24 @@ impl WinInput {
         } else {
             *b &= !0x80;
         }
+    }
+
+    /// Lockstep co-op: the releases UpdateInput's keyboard reading gives (
+    /// `update_input_key`), for this machine's next command: the keys passed on as pressed that
+    /// Windows no longer sees pressed. WM_KEYUP names Shift, Ctrl and Alt by their generic code
+    /// only: the release of their left and right codes comes from this reading alone.
+    pub(crate) fn released_keys(&mut self) -> Vec<(u8, u8, f32)> {
+        let mut out = Vec::new();
+        if !self.active {
+            return out;
+        }
+        for k in (0..=255u8).filter(|k| ![1, 2, 4].contains(k)) {
+            if self.passed[usize::from(k)] && self.get_key_state(u32::from(k)) & 0x8000 == 0 {
+                self.passed[usize::from(k)] = false;
+                out.push((k, IST_RELEASE, 0.0));
+            }
+        }
+        out
     }
 
     /// SetKeyboardState: everything at zero except the bytes of Num Lock, Caps Lock and Scroll Lock.
@@ -415,7 +437,14 @@ impl Vm {
         self.win_sync_windows_mouse();
         for e in effects {
             match e {
-                Effect::Event(k, a, val) => self.input_event(k, a, val),
+                Effect::Event(k, a, val) => {
+                    match a {
+                        IST_PRESS => self.win_input.passed[usize::from(k)] = true,
+                        IST_RELEASE => self.win_input.passed[usize::from(k)] = false,
+                        _ => {}
+                    }
+                    self.input_event(k, a, val);
+                }
                 Effect::Reset => self.reset_input(),
             }
         }

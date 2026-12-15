@@ -759,7 +759,12 @@ impl Vm {
             "PSX2BootstrapDemoGetGamePlayTimeout" => Value::Float(240.0),
             // AActor::execResetInputs: UInput::ResetInput of each viewport.
             "ResetInputs" => {
-                self.reset_all_inputs();
+                // Lockstep co-op: this machine's own in-game menu resets nothing of the game; its
+                // player's input is reset by every machine when the menu opens or closes
+                // (lockstep_local_menu.rs).
+                if !self.lockstep_local_scope() {
+                    self.reset_all_inputs();
+                }
                 Value::Void
             }
             // AActor::execGetNextInt: Num-th registry object with MetaClass ClassName.

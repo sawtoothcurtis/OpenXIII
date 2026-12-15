@@ -1,10 +1,20 @@
 impl crate::App {
     fn set_lockstep_notice(&mut self, why: &str) {
+        self.viewer.lobby_session = None;
         self.viewer.lockstep_notice = Some(lockstep_reason(why));
+        self.lobby_stopped();
     }
 
     /// Once a frame: a reason waiting to be told (`lockstep_fail`), shown once the menus allow it.
     pub(crate) fn lockstep_notice_frame(&mut self) {
+        if let Some(r) = self.viewer.lobby_return.clone() {
+            if let Some(g) = self.game.as_mut() {
+                if g.vm.lockstep_back_to_lobby(r.host, r.join) {
+                    eprintln!("lobby: back to the host's lobby after the game ({})", if r.host { "hosting" } else { "joining" });
+                    self.viewer.lobby_return = None;
+                }
+            }
+        }
         if self.viewer.lockstep_back_to_coop {
             if let Some(g) = self.game.as_mut() {
                 if g.vm.lockstep_reopen_coop_page() {
@@ -12,9 +22,9 @@ impl crate::App {
                 }
             }
         }
-        let Some(reason) = self.viewer.lockstep_notice else { return };
+        let Some((reason, args)) = self.viewer.lockstep_notice.as_ref() else { return };
         if let Some(g) = self.game.as_mut() {
-            if g.vm.lockstep_show_notice(reason) {
+            if g.vm.lockstep_show_notice(*reason, args) {
                 self.viewer.lockstep_notice = None;
             }
         }
@@ -27,6 +37,8 @@ impl crate::App {
         let waiting = self.lockstep.as_ref().is_some_and(|r| r.waiting > 0.25);
         // A difference between the two games is a tool for us, not a message for the players.
         let differ = crate::lockstep_play::differ_shown() && self.lockstep.as_ref().is_some_and(|r| r.reported);
+        // The guest of a lobby waiting for the host's answer.
+        let meeting = meeting.or_else(|| (self.lobby_watching() && self.viewer.lobby.screen.is_none()).then_some((true, (0, 0))));
         let Some(g) = self.game.as_mut() else { return Vec::new() };
         // This machine's own language (in a session the game's texts are the host's).
         let lang = g.vm.session.local_text_language.clone().unwrap_or_else(|| g.vm.text_language().to_string());
@@ -70,8 +82,14 @@ impl crate::App {
     }
 
     fn note_departing_player(&mut self, by: Option<usize>, local: Option<usize>) {
+        // A game that came from the lobby: both players go back to the host's lobby, still
+        // together, whoever left it (the host chooses the next game, the guest watches).
+        if let Some(r) = self.viewer.lobby_session.take() {
+            self.viewer.lobby_return = Some(r);
+            return;
+        }
         if by.is_some() && local.is_some() && by != local {
-            self.viewer.lockstep_notice = Some(openxiii_vm::added_text::Text::LockstepOtherLeft);
+            self.viewer.lockstep_notice = Some((openxiii_vm::added_text::Text::LockstepOtherLeft, Vec::new()));
         }
         // This player's own choice: back on the Co-op page, without a message, as after a
         // split-screen game (local_play.rs, reopen_coop_after_split_screen).
@@ -111,18 +129,37 @@ fn sign_box(g: &mut game::Game, line: &str, w: f32, y0: f32, scale: f32) -> (Vec
     (out, y0 + bh)
 }
 
-/// The on-screen reason for the session's own reasons (Meeting, lockstep_travel, lockstep_steps).
-fn lockstep_reason(why: &str) -> openxiii_vm::added_text::Text {
+/// The on-screen reason for the session's own reasons (Meeting, lockstep_travel, lockstep_steps),
+/// with the names it gives (a level and its mod, the mods that differ).
+fn lockstep_reason(why: &str) -> (openxiii_vm::added_text::Text, Vec<String>) {
     use openxiii_vm::added_text::Text;
     let w = why.to_ascii_lowercase();
-    if w.contains("no guest came") {
+    // "other level: <map> (mod <folder>)" (lockstep_play.rs, other_level).
+    if let Some((map, folder)) = why.split_once("other level: ").and_then(|(_, r)| r.split_once(" (mod ")) {
+        return (Text::LockstepOtherLevel, vec![map.to_string(), folder.trim_end_matches(')').to_string()]);
+    }
+    let text = if w.contains("no guest came") {
         Text::LockstepNoGuest
     } else if w.contains("does not answer") {
         Text::LockstepNoHost
     } else if w.contains("other game version") {
         Text::LockstepOtherVersion
     } else if w.contains("other game files") {
-        Text::LockstepOtherFiles
+        // The parts the host found different ("differ: code, sounds, mods; mods: a, b; …"): one
+        // alone is named, and the mods by their folders.
+        let field = |key: &str| -> Vec<String> { why.split_once(key).and_then(|(_, r)| r.split(';').next()).map(|l| l.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default() };
+        let differ = field("differ: ");
+        let mods = field("; mods: ");
+        match differ.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["version"] => Text::LockstepOtherVersion,
+            ["code"] => Text::LockstepOtherCode,
+            ["sounds"] => Text::LockstepOtherSounds,
+            ["mods"] if !mods.is_empty() => return (Text::LockstepOtherModsNamed, vec![mods.join(", ")]),
+            ["mods"] => Text::LockstepOtherMods,
+            _ => Text::LockstepOtherFiles,
+        }
+    } else if w.contains(openxiii_vm::lockstep_texts::TEXTS_DIFFER) {
+        Text::LockstepOtherTexts
     } else if w.contains("map") {
         Text::LockstepOtherMap
     } else if w.contains("language") {
@@ -139,7 +176,8 @@ fn lockstep_reason(why: &str) -> openxiii_vm::added_text::Text {
         Text::LockstepLinkLost
     } else {
         Text::LockstepFailed
-    }
+    };
+    (text, Vec::new())
 }
 
 fn character_selection_travel(url: &mut openxiii_vm::travel::Url) -> bool {
@@ -176,5 +214,24 @@ fn list_coop_host(meeting: &mut Meeting, vm: &mut Vm, map: &str) {
 /// This build and the checksum of its game files and mods, as a host's meeting compares them
 /// (the Join page's list of the games found on the network).
 pub(crate) fn own_game(game: &std::path::Path) -> (String, u64) {
-    (BUILD_ID.to_string(), data_checksum(game, &mods_in_use()))
+    (BUILD_ID.to_string(), DataParts::read(game, &mods_in_use(game).common).checksum())
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use openxiii_vm::added_text::Text;
+
+    /// The reasons that name things give their names to the message: a level and its mod, the
+    /// mods that differ.
+    #[test]
+    fn reasons_with_names() {
+        let (t, a) = super::lockstep_reason("other level: bar01 (mod barfight)");
+        assert_eq!((t, a), (Text::LockstepOtherLevel, vec!["bar01".to_string(), "barfight".to_string()]));
+        let (t, a) = super::lockstep_reason("refused by the host: other game files or mods (differ: mods; mods: blaster, shared; host x, guest y)");
+        assert_eq!((t, a), (Text::LockstepOtherModsNamed, vec!["blaster, shared".to_string()]));
+        assert_eq!(super::lockstep_reason("refused by the host: other game files or mods (differ: sounds; host x, guest y)").0, Text::LockstepOtherSounds);
+        assert_eq!(super::lockstep_reason("refused by the host: the game's texts are modified on one machine: the English texts differ in what the game reads (speakers, number of lines, empty texts)").0, Text::LockstepOtherTexts);
+        assert_eq!(super::lockstep_reason("refused by the host: other game files or mods (differ: code, mods; mods: a; host x, guest y)").0, Text::LockstepOtherFiles);
+        assert_eq!(super::lockstep_reason("the host's map is not the same as this one").0, Text::LockstepOtherMap);
+    }
 }

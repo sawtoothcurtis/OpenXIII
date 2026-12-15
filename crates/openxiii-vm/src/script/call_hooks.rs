@@ -40,10 +40,11 @@ core_hooks! {
         Ps2DoorLock General ["Trigger", "CanUseLockPick", "TryPickLock", "CheckPickLock", "CancelPickLock", "TryInteractWithDoor", "TryInteractWithTrigger", "UseMe", "PlayerTrigger", "StartDialogue", "EndOfVoice", "MustBeStop", "PlayStrVoice", "WarnIfAVoiceIsAlreadyRunning", "Landed"];
     }
     GAME {
+        LockstepMenu General ["ShowTheMenu"];
         Versus General ["Paint", "Created", "InitViewportId", "DrawViewPortSeparator"];
         LocalCoop General [];
         CoopEnemies Coop ["Died", "GeneratedPawn"];
-        CoopAnswer Coop ["EndGame", "RestartPlayer", "SetPause", "OpenMenu", "FindPlayerController"];
+        CoopAnswer Coop ["EndGame", "RestartPlayer", "SetPause", "OpenMenu", "FindPlayerController", "SearchPawn"];
         CoopTravel Coop ["ProcessServerTravel", "DoTravel"];
         CoopAi Coop ["NotifyKilled", "SeePlayer", "DamageAttitudeTo", "HearNoise"];
         CoopEndMessage Coop ["LocalizedMessage"];
@@ -65,7 +66,7 @@ core_hooks! {
         CoopFocus Coop ["Trigger"];
         CoopStoryMachine Coop ["Trigger", "Touch", "BeginBeginFlash"];
         CoopFlash Coop ["SaveInventoryForFlash", "RestoreInventoryAfterFlash"];
-        CoopActing Coop ["Touch", "UnTouch", "Trigger", "UnTrigger", "Bump", "UsedBy", "Used"];
+        CoopActing Coop ["Touch", "UnTouch", "Trigger", "UnTrigger", "Bump", "UsedBy", "Used", "Timer"];
         CoopImposed Coop [];
         CoopGift Coop ["GiveSomething"];
     }
@@ -196,6 +197,23 @@ impl Vm {
                 Hook::Ps2DoorLock => {
                     if let Some(r) = self.ps2_door_lock_call(f, this, &args) {
                         return r;
+                    }
+                }
+                // Lockstep co-op: a player's in-game menu opens on their own machine only
+                // (lockstep_local_menu.rs).
+                Hook::LockstepMenu => {
+                    if self.lockstep.is_some() {
+                        match self.lockstep_show_the_menu(f, &args) {
+                            Some(crate::lockstep_local_menu::ShowMenu::Elsewhere) => return Ok((Value::Void, vec![None; args.len()])),
+                            Some(crate::lockstep_local_menu::ShowMenu::Here) => {
+                                let swapped = self.lockstep_local_begin();
+                                let r = self.call_inner(f, this, args);
+                                self.lockstep_local_end(swapped);
+                                self.lockstep_menu_shown();
+                                return r;
+                            }
+                            None => {}
+                        }
                     }
                 }
                 Hook::Versus => {
@@ -359,7 +377,7 @@ impl Vm {
                     }
                 }
                 Hook::CoopActing => {
-                    acting = self.coop_acting_begin(f, &args);
+                    acting = self.coop_acting_begin(f, this, &args);
                 }
                 Hook::CoopImposed => {
                     let acting = acting.take();

@@ -63,7 +63,7 @@ pub struct InputSystem {
     /// Commands of each alias (at most 40, in User.ini order).
     aliases: Vec<Vec<Cmd>>,
     /// +0xEB0: pressed keys.
-    down: Vec<bool>,
+    pub(crate) down: Vec<bool>,
     /// Events received since the last frame: (key, action, value).
     pub(crate) queue: Vec<(u8, u8, f32)>,
     /// Input properties (CPF_Input) of the controller: axes (floats) and buttons (bytes).
@@ -406,7 +406,12 @@ impl Vm {
         // the window's events (input_sys), those of the other local players are separate.
         let primary = self.engine.client.viewports.first().copied();
         let slot = self.viewport_slot_of(pc);
-        if slot.is_some() && primary.is_some() && slot != primary {
+        // The UInput in use is this controller's (another viewport's, for the time of its keys or
+        // its Tick): rebuilt in place, not added a second time to the others (where the old one,
+        // put back after its keys, would be found first).
+        if self.input_sys.as_ref().is_some_and(|s| s.pc == pc) {
+            self.input_sys = Some(Box::new(sys));
+        } else if slot.is_some() && primary.is_some() && slot != primary {
             self.other_inputs.retain(|s| s.pc != pc);
             self.other_inputs.push(Box::new(sys));
         } else {

@@ -101,6 +101,15 @@ impl Bindings {
         &self.alias_order
     }
 
+    /// Key `key` bound to `command` (an empty command clears it), as SET Input does.
+    pub fn set_key(&mut self, key: &str, command: &str) {
+        if command.trim().is_empty() {
+            self.keys.remove(&key.to_lowercase());
+        } else {
+            self.keys.insert(key.to_lowercase(), command.trim().to_string());
+        }
+    }
+
     pub fn command(&self, key: &str) -> Option<&str> {
         self.keys.get(&key.to_lowercase()).map(|s| s.as_str())
     }

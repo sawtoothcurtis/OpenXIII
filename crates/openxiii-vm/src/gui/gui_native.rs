@@ -38,6 +38,14 @@ impl Vm {
     /// The window's size (as `viewport_size_x_y`): in local split screen the viewport is the
     /// player's view drawn last, not the screen the display settings are about.
     pub(crate) fn window_size_x_y(&self) -> (i32, i32) {
+        // Lockstep co-op: a player's Video page reads that player's window (the viewport may be
+        // the other player's, drawn or simulated last).
+        if let Some(size) = self.video_page_window() {
+            return size;
+        }
+        if let Some(m) = self.video_page_machine() {
+            return (m.window.0 as i32, m.window.1 as i32);
+        }
         if self.local_split() && self.engine.client.window_open {
             self.client_size
         } else {
@@ -338,18 +346,13 @@ impl Vm {
             "IsThereACheckpoint" if !self.ps2_map_name.is_empty() => Value::Bool(!self.script_caller_is("XIIIMenuInGame", "BeforePaint")),
             "IsThereACheckpoint" => Value::Bool(self.engine.save.as_ref().is_some_and(|d| d.is_there_a_checkpoint())),
             "LoadAtCheckpoint" => {
-                // Mods build, PlayStation 2 map (opened alone, without a checkpoint of its
-                // own): Retry opens the map again from its start.
-                if !self.ps2_map_name.is_empty() {
-                    self.engine_set_client_travel(self.ps2_map_name.clone(), 0, false);
+                let from_start = if supplied.first() == Some(&true) { args[0].as_int() } else { 0 };
+                // Lockstep co-op: from this machine's own in-game menu (Retry), with its player's
+                // next command (lockstep_local_menu.rs).
+                if self.lockstep_menu_defer(format!("checkpoint {from_start}")) {
                     return Some(Value::Bool(true));
                 }
-                let from_start = if supplied.first() == Some(&true) { args[0].as_int() } else { 0 };
-                let ok = match self.save_device() {
-                    Some(d) if d.is_there_a_checkpoint() => d.launch_from_checkpoint(from_start, 3),
-                    _ => false,
-                };
-                Value::Bool(ok)
+                Value::Bool(self.load_at_checkpoint(from_start))
             }
             // execGetDefaultDescription: USaveGameDevice::GetDefaultDescription
             // (+0x54), description of the map's starting point.
@@ -381,6 +384,7 @@ impl Vm {
             "RebootToDashboardFromScripts" => Value::Void,
             // execResetKeyboard: UObject::ResetConfig of the class of the viewport's Input
             // (Engine.Input section taken from DefUser.ini), bindings read again.
+            "ResetKeyboard" if self.lockstep_menu_defer("resetkeys".into()) => Value::Void,
             "ResetKeyboard" => {
                 // The backend represents UViewport by the objects of the real producer
                 // viewport_object. A remote UPlayer does not pass IsA(UViewport).
@@ -404,6 +408,21 @@ impl Vm {
             }
             _ => return None,
         })
+    }
+
+    /// UGUIController::execLoadAtCheckpoint: the last checkpoint loaded again
+    /// (`from_start`: the map's start).
+    pub(crate) fn load_at_checkpoint(&mut self, from_start: i32) -> bool {
+        // Mods build, PlayStation 2 map (opened alone, without a checkpoint of its own): Retry
+        // opens the map again from its start.
+        if !self.ps2_map_name.is_empty() {
+            self.engine_set_client_travel(self.ps2_map_name.clone(), 0, false);
+            return true;
+        }
+        match self.save_device() {
+            Some(d) if d.is_there_a_checkpoint() => d.launch_from_checkpoint(from_start, 3),
+            _ => false,
+        }
     }
 
     /// UGUIStyles::Draw: image of the state (normal, stretched or scaled).

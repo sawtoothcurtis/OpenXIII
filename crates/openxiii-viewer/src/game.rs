@@ -219,7 +219,7 @@ impl Game {
         vm.local_play_map_start(&url.map);
         // --local-players N: players on this screen for the multiplayer games (split_versus.rs).
         vm.apply_startup_local_players(startup.local_players);
-        let split = vm.local_play().split_screen();
+        let split = vm.local_play().split_screen() || lobby_two_pages(&vm, url);
         if split {
             // Not on the menu's own map: one view there, as in the solo game.
             if url.map.to_ascii_lowercase().starts_with("mapmenu") {
@@ -389,6 +389,7 @@ impl Game {
             .vm
             .render_views
             .iter()
+            .filter(|(&id, _)| !self.vm.lockstep_target_unseen(id))
             .map(|(id, views)| {
                 let views = views
                     .iter()
@@ -808,8 +809,13 @@ impl Game {
     fn drawn_meshes(&self) -> Vec<(ObjId, String, bool)> {
         let hide_bodies = false;
         let player_body = |a: ObjId| self.vm.objects[a].is_some() && self.vm.is_a(a, "XIIIPlayerPawn");
+        // A player's inventory item no view has drawn yet stays out, as in `characters_signature_with`.
+        let drawn = self.drawn_once();
         self.vm.actors.iter().filter_map(|&a| {
             self.vm.objects[a].as_ref()?;
+            if (!drawn.get(a).copied().unwrap_or(false) || stowed_items_never_listed()) && self.stowed_item(a) {
+                return None;
+            }
             if hide_bodies
                 && (player_body(a)
                     || ["Owner", "Base"].iter().any(|p| self.vm.prop(a, p).as_object().is_some_and(|o| self.vm.objects.get(o).is_some_and(|x| x.is_some()) && player_body(o))))
@@ -958,8 +964,16 @@ impl Game {
         // The other actors no longer need to look up both tables in every view.
         const MOVER: u8 = 1;
         const DISPLACED: u8 = 2;
+        // Drawn by a view of the level at least once (see `stowed_item`).
+        const DRAWN: u8 = 4;
+        self.note_drawn(&mut list.drawn_once, list.every_item);
         list.membership.clear();
         list.membership.resize(objects, 0);
+        for (bits, &d) in list.membership.iter_mut().zip(&list.drawn_once) {
+            if d {
+                *bits |= DRAWN;
+            }
+        }
         for &id in self.vm.movers.keys() {
             if let Some(bits) = list.membership.get_mut(id) { *bits |= MOVER; }
         }
@@ -989,6 +1003,13 @@ impl Game {
                 stamp.generation = generation;
                 stamp.membership = membership;
                 let mesh = self.drawn_mesh(a, membership & MOVER != 0, membership & DISPLACED != 0);
+                // A player's inventory item no view has drawn yet (the weapons and items in the
+                // pockets) takes no room in the list: listed the frame a view first draws it,
+                // before that frame's vertices are made, so that every picture stays the same.
+                let stowed = mesh.is_some() && (membership & DRAWN == 0 || stowed_items_never_listed()) && self.stowed_item(a);
+                list.stowed_changed |= stowed != stamp.stowed;
+                stamp.stowed = stowed;
+                let mesh = mesh.filter(|_| !stowed);
                 // An unrelated write (LastRenderTime, for example) requires neither
                 // a path copy nor a new model lookup.
                 let mut available = |name: &str| {
@@ -1607,6 +1628,42 @@ impl Game {
     /// Character list of the frame given to the renderer: kept (`characters_to_day`),
     /// extended at the end (`characters_add`, only the new vertices uploaded) or rebuilt.
     pub fn list_characters(&mut self, r: &mut crate::renderer::Renderer, library: &mut openxiii_package::library::Library, chars: &mut Option<Characters>, moved: &Ens<ObjId>) {
+        self.list_characters_now(r, library, chars, moved);
+        let (vertices, indices) = self.stowed_room(library);
+        r.reserve_dynamic(vertices, indices);
+    }
+
+    /// Split screen and the character screen make the list before their views are drawn (and several
+    /// views are): every item is listed. A single view, drawn first, lists them as it draws them.
+    /// A level played in lockstep co-op keeps its rule until it closes: its last frames, the
+    /// session over, would otherwise list both players' pockets just before the menus load.
+    pub fn list_every_item(&self, every: bool) {
+        let list = &mut self.caches.borrow_mut().characters_list;
+        list.every_item = every && !list.lockstep;
+    }
+
+    /// This level is played in lockstep co-op (see `list_every_item`).
+    pub fn list_lockstep(&self) {
+        self.caches.borrow_mut().characters_list.lockstep = true;
+    }
+
+    /// Lockstep co-op: what this machine's frame shows (`output`, kept from its step; the VM holds
+    /// the last player's view) counts as drawn, with the item `player` has in hand or takes out.
+    pub fn note_shown(&self, output: Option<&openxiii_vm::client::ViewOutput>, player: Option<ObjId>) {
+        let mut caches = self.caches.borrow_mut();
+        let drawn_once = &mut caches.characters_list.drawn_once;
+        drawn_once.resize(self.vm.objects.len(), false);
+        let alive = |a: &ObjId| self.vm.objects.get(*a).is_some_and(|o| o.is_some());
+        let pawn = player.filter(alive).and_then(|p| self.vm.prop(p, "Pawn").as_object()).filter(alive);
+        let in_hand = pawn.into_iter().flat_map(|p| ["Weapon", "PendingWeapon", "SelectedItem"].into_iter().filter_map(move |n| self.vm.prop(p, n).as_object()));
+        for a in output.into_iter().flat_map(|o| o.drawn()).chain(in_hand) {
+            if let Some(d) = drawn_once.get_mut(a) {
+                *d = true;
+            }
+        }
+    }
+
+    fn list_characters_now(&mut self, r: &mut crate::renderer::Renderer, library: &mut openxiii_package::library::Library, chars: &mut Option<Characters>, moved: &Ens<ObjId>) {
         // Prolonged arms: the co-op players' arms are made on the level's first tick, after its
         // loading; theirs prepared as soon as they exist (the loading picture stays up over those
         // first frames).
@@ -1930,7 +1987,7 @@ impl Game {
     /// one, without NextLink, next to the winch). HookLink.Tick places them in front of that
     /// player's camera every frame (PlayerCalcView, about 10 units ahead). Another player's
     /// grapple, seen from outside, is not among them.
-    fn hooked_grapple(&self) -> (Vec<ObjId>, Vec<ObjId>) {
+    pub(crate) fn hooked_grapple(&self) -> (Vec<ObjId>, Vec<ObjId>) {
         let alive = |o: ObjId| self.vm.objects.get(o).is_some_and(|x| x.is_some());
         let object = |o: ObjId, name: &str| self.vm.propr(o, name).as_object().filter(|&x| alive(x));
         let (mut fixtures, mut links) = (Vec::new(), Vec::new());
@@ -2190,6 +2247,22 @@ impl Game {
     pub fn scene_light_leaves(&self, chars: &Characters) -> crate::lights_scene::Views {
         crate::lights_scene::convert_kept(&self.vm, |a| chars.ranks.get(&a).map(|&(first, _)| first),
             &self.baked_names, &mut self.names_lights.borrow_mut(), &mut self.caches.borrow_mut().lights_list, chars.signature())
+    }
+
+    /// Split screen: the light lists `scene_light_leaves` keeps become view `slot`'s own (the
+    /// views would otherwise replace each other's every frame).
+    pub fn use_view_lights(&mut self, slot: u8) {
+        let c = self.caches.get_mut();
+        if slot == c.lights_slot {
+            return;
+        }
+        let (previous, next) = (usize::from(c.lights_slot), usize::from(slot));
+        if c.lights_other.len() <= previous.max(next) {
+            c.lights_other.resize_with(previous.max(next) + 1, Default::default);
+        }
+        c.lights_other[previous] = std::mem::take(&mut c.lights_list);
+        c.lights_list = std::mem::take(&mut c.lights_other[next]);
+        c.lights_slot = slot;
     }
 
     /// In a view, the actor's first draw provides its matrix (scene before Canvas).
@@ -2738,6 +2811,9 @@ struct CacheCaches {
     states_vignette: Vec<Option<((ObjId, ObjId, u64, u64), bool)>>,
     /// Light lists of the previous frame's views (`scene_light_leaves`).
     lights_list: crate::lights_scene::KeptLightCache,
+    /// Split screen: view `lights_list` belongs to, and the other views' lists (`use_view_lights`).
+    lights_slot: u8,
+    lights_other: Vec<crate::lights_scene::KeptLightCache>,
     /// Actors of `vignette_baked` and the set of their names.
     vignette_ids: Vec<ObjId>,
     vignette: std::rc::Rc<std::collections::HashSet<String>>,
@@ -2840,6 +2916,20 @@ struct PlacementCache {
 struct CharacterList {
     actors: Vec<ActorStamp>,
     membership: Vec<u8>,
+    /// Actors a view of the level has drawn (scene, DrawActor or render texture): a player's
+    /// inventory item is listed from its first drawing on (`Game::stowed_item`).
+    drawn_once: Vec<bool>,
+    /// Every item listed, drawn or not (`Game::list_every_item`).
+    every_item: bool,
+    /// The level was played in lockstep co-op (`Game::list_lockstep`).
+    lockstep: bool,
+    /// An item became stowed or was drawn since `Game::stowed_room` last counted them.
+    stowed_changed: bool,
+    /// Players whose items get room (`Game::stowed_room`), and the frame the first one was seen.
+    shown: Vec<ObjId>,
+    shown_from: Option<u64>,
+    /// Vertices and indices of the stowed items of the players shown here.
+    stowed_room: (usize, usize),
     order: Vec<ObjId>,
     version: u64,
     model_count: usize,
@@ -2854,6 +2944,8 @@ struct CharacterList {
 
 #[derive(Default)]
 struct ActorStamp {
+    /// A player's inventory item left out of the list, never drawn yet (`Game::stowed_item`).
+    stowed: bool,
     generation: u64,
     model_count: usize,
     membership: u8,
@@ -2907,6 +2999,10 @@ fn arms_of(vm: &Vm, a: ObjId) -> Option<String> {
 /// Number of indices of all batches of a model (space the rank takes in the index array).
 fn model_indices(m: &Model) -> usize {
     m.batches().iter().map(|(_, local)| local.len()).sum()
+}
+
+pub(crate) fn stowed_items_never_listed() -> bool {
+    false
 }
 
 /// By default, it is hidden at its rank then made visible again at the same rank (order of a rebuild),
@@ -2976,6 +3072,91 @@ pub fn dbg_time() -> f32 {
     START.get().map_or_else(|| f32::from_bits(TIME_CAPTURE.load(std::sync::atomic::Ordering::Relaxed)), |d| d.elapsed().as_secs_f32())
 }
 
+impl Game {
+    /// A player's inventory item (Inventory owned by a player pawn): the first-person weapons and
+    /// items with the players' prolonged arms, up to 40,000 vertices each, of which the view draws
+    /// only the one in hand.
+    fn stowed_item(&self, a: ObjId) -> bool {
+        self.vm.is_a(a, "Inventory") && self.vm.prop(a, "Owner").as_object().is_some_and(|o| self.vm.objects.get(o).is_some_and(|x| x.is_some()) && self.vm.is_a(o, "XIIIPlayerPawn"))
+    }
+
+    /// Vertices and indices of the items in the pockets of the players this machine shows (one of
+    /// their items has been drawn here as play began; in network co-op the other player's are not), their
+    /// models loaded: what the list will take when they are drawn (`Renderer::reserve_dynamic`).
+    fn stowed_room(&self, library: &mut openxiii_package::library::Library) -> (usize, usize) {
+        let items: Vec<ObjId> = {
+            let mut caches = self.caches.borrow_mut();
+            let list = &mut caches.characters_list;
+            if !std::mem::take(&mut list.stowed_changed) {
+                return list.stowed_room;
+            }
+            let owner = |a: ObjId| self.vm.prop(a, "Owner").as_object();
+            let alive = |a: ObjId| self.vm.objects.get(a).is_some_and(|o| o.is_some());
+            let now = self.vm.engine_frames as u64;
+            let drawn: Vec<ObjId> = list.order.iter().copied().filter(|&a| alive(a) && list.drawn_once.get(a) == Some(&true) && self.stowed_item(a)).filter_map(owner).collect();
+            // The players shown since play began (two seconds at 60 frames a second, for split screen).
+            // One shown later (a cinematic from the other player's view, the session's end) gets no
+            // room: making it would copy the whole list for items hardly ever drawn here.
+            if list.shown_from.is_none() && !drawn.is_empty() {
+                list.shown_from = Some(now);
+            }
+            if list.shown_from.is_some_and(|from| now < from + 120) {
+                for o in drawn {
+                    if !list.shown.contains(&o) {
+                        list.shown.push(o);
+                    }
+                }
+            }
+            let shown = &list.shown;
+            list.actors.iter().enumerate().filter(|(a, s)| s.stowed && alive(*a)).map(|(a, _)| a).filter(|&a| owner(a).is_some_and(|o| shown.contains(&o))).collect()
+        };
+        let mut room = (0, 0);
+        for a in items {
+            let Some((mesh, false)) = self.drawn_mesh(a, false, false) else { continue };
+            let key = mesh.to_lowercase();
+            let known = self.models.borrow().get(&key).cloned();
+            let model = known.unwrap_or_else(|| {
+                let model = load_character(library, mesh).map(Model::Skeletal).map(std::rc::Rc::new);
+                self.models.borrow_mut().insert(key, model.clone());
+                model
+            });
+            if let Some(m) = model {
+                room.0 += m.vertex_count();
+                room.1 += m.batches().iter().map(|(_, i)| i.len()).sum::<usize>();
+            }
+            // The model it shows in its player's hands, seen by the others (240 to 700 vertices),
+            // is listed when it is taken out too.
+            room.0 += 1_000;
+            room.1 += 4_000;
+        }
+        self.caches.borrow_mut().characters_list.stowed_room = room;
+        room
+    }
+
+    /// Actors a view of the level has drawn so far, this frame's drawings included.
+    fn note_drawn(&self, drawn_once: &mut Vec<bool>, every: bool) {
+        drawn_once.resize(self.vm.objects.len(), false);
+        if every {
+            drawn_once.fill(true);
+            return;
+        }
+        for &a in self.vm.rendered.iter().chain(&self.vm.canvas_rendered).chain(&self.vm.target_rendered) {
+            if let Some(d) = drawn_once.get_mut(a) {
+                *d = true;
+            }
+        }
+    }
+
+    /// `note_drawn` of the character list's record, copied.
+    fn drawn_once(&self) -> Vec<bool> {
+        let mut caches = self.caches.borrow_mut();
+        let list = &mut caches.characters_list;
+        self.note_drawn(&mut list.drawn_once, list.every_item);
+        list.drawn_once.clone()
+    }
+
+}
+
 fn dbg_class(vm: &Vm, a: ObjId, rank: Option<usize>) -> String {
     let class_value = vm.objects.get(a).and_then(|o| o.as_ref()).and_then(|o| vm.classes.get(o.class)).map_or("?", |c| c.name.as_str());
     match rank {
@@ -3019,9 +3200,6 @@ thread_local! {
     static SESSION_FIRST_PERSON: std::cell::RefCell<(Option<openxiii_assets::arm_extension::Settings>, std::collections::HashMap<String, std::rc::Rc<Model>>)> = std::cell::RefCell::new((None, std::collections::HashMap::new()));
 }
 
-/// Packages holding the game's first-person meshes (the hands with each weapon or held thing).
-const FIRST_PERSON_PACKAGES: [&str; 2] = ["XIIIArmes", "XIIIDeco"];
-
 impl Game {
     /// Prolonged arms: the co-op players' arms, made on the level's first tick after its
     /// loading, prepared as soon as they exist.
@@ -3032,10 +3210,11 @@ impl Game {
     }
 
     /// Improved build, wide display (display_format::active): the first-person arms prolonged
-    /// past their cut (arm_extension.rs). Every first-person model the game has
-    /// (FIRST_PERSON_PACKAGES, what the level references, and the co-op players' versions of
-    /// them) is made before the level's first frame, behind the loading screen, rather than the
-    /// first frame it is drawn in; made once per session and shared by the next levels. Otherwise
+    /// past their cut (arm_extension.rs). The first-person models the level references (the
+    /// players' equipment among them) and the co-op players' versions of them are made before
+    /// the level's first frame, behind the loading screen; any other one the first frame it is
+    /// drawn in (load_character, a few ms on a phone), rather than all the game's 49 ahead (about
+    /// 50 MB kept on a phone). Made once per session and shared by the next levels. Otherwise
     /// (faithful build, Graphics: Original) nothing changes and the models stay as the game has
     /// them. Called after each level's `Game::new`.
     pub fn prepare_first_person_models(&self, library: &mut openxiii_package::library::Library) {
@@ -3044,16 +3223,6 @@ impl Game {
         let Some(settings) = wanted else { return };
         let t = std::time::Instant::now();
         let mut meshes: Vec<String> = self.precache_roots().into_iter().filter(|r| !r.starts_with(['@', '#']) && openxiii_assets::arm_extension::first_person_mesh(r)).collect();
-        for package in FIRST_PERSON_PACKAGES {
-            let Some(loaded) = library.get(package) else { continue };
-            let p = &loaded.package;
-            meshes.extend(
-                (0..p.exports.len())
-                    .filter(|&i| p.export_class(i) == "SkeletalMesh")
-                    .map(|i| format!("{package}.{}", p.object_path(openxiii_package::ObjectRef::Export(i))))
-                    .filter(|m| openxiii_assets::arm_extension::first_person_mesh(m)),
-            );
-        }
         let mut seen = std::collections::HashSet::new();
         meshes.retain(|m| seen.insert(m.to_lowercase()));
         let coop: Vec<String> = meshes.iter().flat_map(|m| players_arms_meshes(&self.vm, m)).collect();

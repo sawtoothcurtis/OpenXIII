@@ -97,6 +97,11 @@ impl ConfigFile {
         f
     }
 
+    /// Every section, in file order, with its pairs.
+    pub(crate) fn sections(&self) -> impl Iterator<Item = (&String, &Vec<(String, String)>)> {
+        self.sections.iter().map(|(n, s)| (n, s))
+    }
+
     pub(crate) fn section(&self, name: &str) -> Option<&Vec<(String, String)>> {
         self.sections.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| s)
     }

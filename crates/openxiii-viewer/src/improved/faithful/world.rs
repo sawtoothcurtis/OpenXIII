@@ -1,5 +1,9 @@
 fn set_character_screen_url(_vm: &mut Vm, _url: &openxiii_vm::travel::Url) {}
 
+fn lobby_two_pages(_vm: &Vm, _url: &openxiii_vm::travel::Url) -> bool {
+    false
+}
+
 fn character_camera(_vm: &Vm, actor: Option<ObjId>, _location: &mut [f32; 3], _rotation: &mut [i32; 3]) -> Option<ObjId> {
     actor
 }

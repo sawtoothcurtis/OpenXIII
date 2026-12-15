@@ -47,7 +47,7 @@ fn plage01(game: &Path, path: &Path, text: &str) -> (Vm, ObjId) {
 }
 
 fn said(vm: &Vm, what: &str) -> usize {
-    vm.mod_messages.iter().filter(|m| m.contains(what) && !m.starts_with("warning")).count()
+    vm.mod_messages.iter().filter(|m| m.contains(what) && !m.starts_with("warning") && !m.starts_with("sound bank")).count()
 }
 
 fn put(vm: &mut Vm, pawn: ObjId, at: [f32; 3]) {

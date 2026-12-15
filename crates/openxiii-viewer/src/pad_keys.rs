@@ -67,12 +67,16 @@ impl super::App {
     /// WM_CHAR for the characters TranslateMessage would produce.
     pub(crate) fn key_windows(&mut self, vk: u8, pressed: bool) {
         // A co-op meeting's waiting sign: the gamepad's back (B, Start) and Android's back give
-        // it up, as Escape does (lockstep_play.rs).
-        if vk == 0x1B && pressed && self.lockstep_meet_cancel() {
+        // it up, as Escape does (lockstep_play.rs); an open chat line takes the key first.
+        if vk == 0x1B && pressed && self.lobby_chat_line().is_none() && self.lockstep_meet_cancel() {
             return;
         }
         // A session step waiting for the other machine: the Wait / Quit choice (lockstep_play.rs).
         if self.lockstep_gone_key(vk, pressed) {
+            return;
+        }
+        // Network co-op lobby: the guest watching the host's menus, the open chat line.
+        if self.lobby_key(vk, pressed, false, None) {
             return;
         }
         let Some(g) = &mut self.game else { return };
@@ -100,6 +104,9 @@ impl super::App {
     }
 
     pub(crate) fn button_mouse(&mut self, b: u8, pressed: bool) {
+        if pressed && self.lobby_watching() {
+            return;
+        }
         let Some(g) = &mut self.game else { return };
         g.vm.win_input.active = true;
         g.vm.win_input.push_mouse(12 + u32::from(b), if pressed { 0x80 } else { 0 });
@@ -177,9 +184,10 @@ impl super::App {
     /// (main.rs): the menu behind gets nothing, and buttons held when it closes stay ignored until
     /// released.
     pub(crate) fn gamepad(&mut self, pad: Option<([f32; 6], u32)>, menu: bool) {
-        // A co-op meeting's waiting sign (its menus closed): the gamepad as in the menus, its B
-        // and Start Escape (`key_windows` gives the meeting up).
-        let menu = menu || self.lockstep_meeting.is_some();
+        // A co-op meeting's waiting sign, or a lobby guest watching its host's menus (its own
+        // menus closed): the gamepad as in the menus, its B and Start Escape (`key_windows` gives
+        // them up; the game's layout made B its crouch key, and only Android's back left).
+        let menu = pad_as_in_menus(menu, self.lockstep_meeting.is_some(), self.lobby_watching());
         let (axes, raw_value) = pad.unwrap_or(([0.0; 6], 0));
         let page_reads_pad = self.page_reads_gamepad();
         if page_reads_pad {
@@ -505,6 +513,26 @@ mod menu_release_tests {
         assert_eq!(ignores, 0, "pressed again in game: the crouch button");
         // Negative control: a button pressed in game, no menu involved, is never ignored.
         assert_eq!(ignored_after_menu(false, false, B_A | B_B, 0), 0);
+    }
+}
+
+/// The gamepad reads as in the menus (d-pad arrows, A Enter, B and Start Escape) over a menu,
+/// a co-op meeting's waiting sign, or a lobby guest's wait for its host.
+fn pad_as_in_menus(menu: bool, meeting: bool, lobby_watching: bool) -> bool {
+    menu || meeting || lobby_watching
+}
+
+#[cfg(test)]
+mod pad_as_in_menus_tests {
+    /// The lobby guest's "connecting to the host" sign had the game's layout: B crouched, and
+    /// nothing but Android's back left it.
+    #[test]
+    fn waiting_signs_read_the_pad_as_menus() {
+        assert!(super::pad_as_in_menus(false, false, true), "lobby guest waiting: B is Escape");
+        assert!(super::pad_as_in_menus(false, true, false), "meeting's waiting sign");
+        assert!(super::pad_as_in_menus(true, false, false));
+        // Negative control: in game, the game's layout (B crouches).
+        assert!(!super::pad_as_in_menus(false, false, false));
     }
 }
 

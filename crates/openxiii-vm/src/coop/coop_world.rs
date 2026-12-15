@@ -52,6 +52,9 @@ const APART: f32 = 2000.0;
 /// Events an actor receives because of another actor.
 const EVENTS: [&str; 7] = ["Touch", "UnTouch", "Trigger", "UnTrigger", "Bump", "UsedBy", "Used"];
 
+/// SeenTrigger.Timer: drawn less than this long ago (Actor.PlayerCanSeeMe in solo).
+const SEEN_TIME: f64 = 1.0;
+
 impl Vm {
     fn coop_map_info(&self) -> Option<ObjId> {
         let game = self.level.and_then(|l| self.prop(l, "Game").as_object())?;
@@ -60,11 +63,14 @@ impl Vm {
 
     /// Start of a script event: when a player other than the story player caused it, MapInfo's
     /// player becomes that one. Returns what to put back.
-    pub(crate) fn coop_acting_begin(&mut self, f: FuncId, args: &[Option<Value>]) -> Option<Acting> {
+    pub(crate) fn coop_acting_begin(&mut self, f: FuncId, this: ObjId, args: &[Option<Value>]) -> Option<Acting> {
         if self.coop.acting || self.coop.players.len() < 2 {
             return None;
         }
         let name = self.functions[f].name.as_str();
+        if name.eq_ignore_ascii_case("Timer") {
+            return self.coop_timer_begin(this);
+        }
         if !EVENTS.iter().any(|e| name.eq_ignore_ascii_case(e)) {
             return None;
         }
@@ -106,6 +112,80 @@ impl Vm {
         self.set_prop(map_info, "XIIIController", Value::Object(Some(pc)));
         self.coop.acting = true;
         Some(saved)
+    }
+
+    /// SeenTrigger.Timer fires when a player drew it in the last second (PlayerCanSeeMe) and
+    /// LastRenderDist is under MinimalDistance. LastRenderDist is the last view's that drew it:
+    /// with both players looking at it, a far player's view drawn after a near one's hid the
+    /// near player. LastRenderDist becomes the nearest view's among those that drew it within
+    /// that second (`coop_seen_drawn`).
+    fn coop_timer_begin(&mut self, this: ObjId) -> Option<Acting> {
+        if self.is_a(this, "SeenTrigger") {
+            self.coop_seen_distance(this);
+        }
+        None
+    }
+
+    /// After a co-op view was drawn (client.rs): when it drew each of the map's SeenTriggers,
+    /// and from how far (LastRenderDist, as its render just set it).
+    /// AController::SeePawn flips the watcher's bLOSflag at each look, and on every other look
+    /// LineOfSightTo also tries the top of the pawn (80 % of its height) when its feet are
+    /// hidden. In co-op each player's ShowSelf flips the same flag: with two players a guard
+    /// looked at one player always with the same parity, never at their top (Base01: guards
+    /// over a low wall never saw player 1, as they saw player 2 or the solo player). Each
+    /// (watcher, player's pawn) pair keeps its own flag, as in solo. None: not a co-op player.
+    pub(crate) fn coop_los_flag(&self, watcher: ObjId, pawn: ObjId) -> Option<bool> {
+        if self.coop.players.len() < 2 {
+            return None;
+        }
+        if !self.coop.players.iter().any(|&pc| self.prop(pc, "Pawn").as_object() == Some(pawn)) {
+            return None;
+        }
+        Some(self.coop.los_flags.iter().find(|e| e.0 == watcher && e.1 == pawn).map_or_else(|| self.prop(watcher, "bLOSflag").as_bool(), |e| e.2))
+    }
+
+    pub(crate) fn coop_set_los_flag(&mut self, watcher: ObjId, pawn: ObjId, flag: bool) {
+        match self.coop.los_flags.iter_mut().find(|e| e.0 == watcher && e.1 == pawn) {
+            Some(e) => e.2 = flag,
+            None => self.coop.los_flags.push((watcher, pawn, flag)),
+        }
+    }
+
+    pub(crate) fn coop_seen_drawn(&mut self, slot: u8) {
+        if self.coop.players.len() < 2 || self.render_preview {
+            return;
+        }
+        let Some(level) = self.level else { return };
+        if self.coop.seen_list.as_ref().is_none_or(|(l, _)| *l != level) {
+            let list = self.actors.iter().copied().filter(|&a| self.coop_object_alive(a) && self.is_a(a, "SeenTrigger")).collect();
+            self.coop.seen_list = Some((level, list));
+            self.coop.seen_views.clear();
+        }
+        let list = self.coop.seen_list.as_ref().map(|(_, l)| l.clone()).unwrap_or_default();
+        for t in list {
+            if !self.rendered.contains(&t) || !self.coop_object_alive(t) {
+                continue;
+            }
+            let dist = self.prop(t, "LastRenderDist").as_float();
+            let now = self.level_time;
+            match self.coop.seen_views.iter_mut().find(|e| e.0 == t && e.1 == slot) {
+                Some(e) => {
+                    e.2 = now;
+                    e.3 = dist;
+                }
+                None => self.coop.seen_views.push((t, slot, now, dist)),
+            }
+        }
+    }
+
+    /// Before SeenTrigger.Timer: LastRenderDist the nearest of the views that drew it within
+    /// the last second (see `coop_timer_begin`).
+    fn coop_seen_distance(&mut self, this: ObjId) {
+        let now = self.level_time;
+        let nearest = self.coop.seen_views.iter().filter(|e| e.0 == this && now >= e.2 && now - e.2 < SEEN_TIME).map(|e| e.3).fold(None, |m: Option<f32>, d| Some(m.map_or(d, |m| m.min(d))));
+        if let Some(d) = nearest {
+            self.set_prop(this, "LastRenderDist", Value::Float(d));
+        }
     }
 
     /// End of that event: the story player again, unless the script itself changed MapInfo's

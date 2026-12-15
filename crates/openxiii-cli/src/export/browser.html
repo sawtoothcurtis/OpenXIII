@@ -28,6 +28,10 @@
   #animbar input[type=range] { flex: 1; }
   #animlist { position: absolute; right: 8px; top: 8px; bottom: 8px; width: 260px; overflow: auto; background: #24272bee; border: 1px solid #444; padding: 6px; display: none; }
   #animlist label { display: block; white-space: nowrap; }
+  #animsearch { width: 100%; margin: 6px 0; padding: 4px; background: #2a2d31; color: #ddd; border: 1px solid #555; }
+  #animcount { color: #888; font-size: 12px; margin-bottom: 4px; }
+  #gizmo { position: absolute; left: 8px; top: 8px; width: 96px; height: 96px; pointer-events: none; }
+  .axislabel { position: absolute; font-weight: bold; pointer-events: none; transform: translate(-50%, -50%); text-shadow: 0 0 3px #000; }
 </style>
 </head>
 <body>
@@ -37,12 +41,15 @@
   <input id="filter" placeholder="Filter the names">
   <input id="openpath" placeholder="Open a file or folder (paste its path, Enter)" title="A modded map, another copy of the game, a prototype build (its .umd archive or its Xbox or PS2 disc image)...">
   <ul id="models"></ul>
-  <div class="note">Up and Down arrows: previous and next model. Left drag: turn. Right drag: move. Wheel: zoom.<br>The models belong to Ubisoft: personal projects and mods only.</div>
+  <div class="note">Up and Down arrows: previous and next model. Left drag: turn. Right drag: move. Wheel: zoom. Double click: centre.<br>The models belong to Ubisoft: personal projects and mods only.</div>
 </div>
 <div id="main">
   <div id="bar">
     <label><input type="checkbox" id="textures" checked> Textures</label>
     <label><input type="checkbox" id="wire"> Wireframe</label>
+    <select id="viewdir" title="Point of view (the side views are orthographic, as in XIIIEd)"><option value="persp">Perspective</option><option value="top">Top (X-Y)</option><option value="front">Front (X-Z)</option><option value="side">Side (Y-Z)</option></select>
+    <label title="X red, Y green, Z blue, through the model's origin, and a grid on the X-Y plane"><input type="checkbox" id="axes" checked> Axes + grid</label>
+    <select id="axisnames" title="Name the axes as XIIIEd does (the game's own axes) or as Blender shows them after importing an export of this tool"><option value="unreal">XIIIEd axes</option><option value="blender">Blender axes</option></select>
     <span>|</span>
     <select id="format"><option value="obj">OBJ</option><option value="glb">GLB</option><option value="gltf">glTF</option><option value="fbx">FBX</option><option value="bvh">BVH (skeleton + motion)</option><option value="psk">PSK + PSA (Unreal, ActorX)</option><option value="ase">ASE (XIIIEd static mesh import)</option></select>
     <select id="units" title="Size of the exported models"><option value="metres">Real size (metres)</option><option value="unreal">Game units (for XIIIEd)</option></select>
@@ -60,8 +67,8 @@
     <span id="frame"></span>
     <button id="pick">Animations to export</button>
   </div>
-  <div id="view"><canvas id="c"></canvas><div id="info"></div>
-    <div id="animlist"><button id="allanims">All</button> <button id="noanims">None</button><div id="animchecks"></div></div>
+  <div id="view"><canvas id="c"></canvas><canvas id="gizmo"></canvas><div id="labels"></div><div id="info"></div>
+    <div id="animlist"><input id="animsearch" placeholder="Search the animations"><button id="allanims" title="Tick every animation shown">All</button> <button id="noanims" title="Untick every animation shown">None</button><div id="animcount"></div><div id="animchecks"></div></div>
   </div>
 </div>
 <script>
@@ -177,6 +184,16 @@ const prog = gl.createProgram();
 gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
 gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
 gl.linkProgram(prog);
+// Coloured lines: the axes and the grid.
+const lineProg = gl.createProgram();
+gl.attachShader(lineProg, shader(gl.VERTEX_SHADER, `#version 300 es
+in vec3 p; in vec3 c; uniform mat4 mvp; out vec3 vc;
+void main() { vc = c; gl_Position = mvp * vec4(p, 1.0); }`));
+gl.attachShader(lineProg, shader(gl.FRAGMENT_SHADER, `#version 300 es
+precision mediump float; in vec3 vc; out vec4 o;
+void main() { o = vec4(vc, 1.0); }`));
+gl.linkProgram(lineProg);
+const lineLoc = { p: gl.getAttribLocation(lineProg, "p"), c: gl.getAttribLocation(lineProg, "c"), mvp: gl.getUniformLocation(lineProg, "mvp") };
 const loc = { p: gl.getAttribLocation(prog, "p"), n: gl.getAttribLocation(prog, "n"), t: gl.getAttribLocation(prog, "t"),
   mvp: gl.getUniformLocation(prog, "mvp"), mode: gl.getUniformLocation(prog, "mode"), cut: gl.getUniformLocation(prog, "cut") };
 
@@ -190,7 +207,8 @@ async function show(m) {
   if (!r.ok) { $("info").textContent = "Cannot read this model: " + await r.text(); return; }
   if (current !== m) return;
   scene = await parseGlb(await r.arrayBuffer());
-  pan = [0, 0, 0]; dist = scene.radius * 2.6; yaw = 0.6; pitch = 0.35;
+  buildGuides();
+  pan = [0, 0, 0]; dist = scene.radius * 2.6; viewAngles();
   $("info").textContent = `${m.name}: ${scene.vertices} vertices, ${scene.triangles} triangles, ${scene.parts.length} material(s)`;
   draw();
   loadAnimations(m);
@@ -208,6 +226,8 @@ async function loadAnimations(m) {
   $("anim").innerHTML = `<option value="">(reference pose)</option>` + anims.map((a, i) => `<option value="${i}">${a.name} (${a.frames} frames)</option>`).join("");
   // Ticked at first: the character's own animations (the other sets are "Set.Name").
   $("animchecks").innerHTML = anims.map(a => `<label><input type="checkbox" value="${a.name}"${a.name.includes(".") ? "" : " checked"}> ${a.name}</label>`).join("");
+  $("animsearch").value = "";
+  searchAnimations();
   $("pick").textContent = `Animations to export (${anims.length})`;
   let walk = anims.findIndex(a => /^(run|walk|marche)$/i.test(a.name));
   if (walk < 0) walk = anims.findIndex(a => /^(run|walk|marche)/i.test(a.name));
@@ -242,8 +262,33 @@ $("anim").onchange = pickAnimation;
 $("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; if (playing && clip) startTime = performance.now() - lastFrame / clip.rate * 1000; };
 $("time").oninput = () => { playing = false; $("play").textContent = "Play"; showFrame(+$("time").value); };
 $("pick").onclick = () => { const l = $("animlist"); l.style.display = l.style.display === "block" ? "none" : "block"; };
-$("allanims").onclick = () => document.querySelectorAll("#animchecks input").forEach(c => c.checked = true);
-$("noanims").onclick = () => document.querySelectorAll("#animchecks input").forEach(c => c.checked = false);
+// Search box of the export list: shows the animations whose name holds every word typed;
+// All and None act on the animations shown, the hidden ones keep their ticks.
+function searchAnimations() {
+  const words = $("animsearch").value.toLowerCase().split(/\s+/).filter(w => w);
+  let shown = 0;
+  for (const l of $("animchecks").children) {
+    const name = l.querySelector("input").value.toLowerCase();
+    const on = words.every(w => name.includes(w));
+    l.style.display = on ? "" : "none";
+    if (on) shown++;
+  }
+  countAnimations(shown);
+}
+function countAnimations(shown) {
+  const boxes = [...document.querySelectorAll("#animchecks input")];
+  if (shown === undefined) shown = boxes.filter(c => c.parentElement.style.display !== "none").length;
+  const ticked = boxes.filter(c => c.checked).length;
+  $("animcount").textContent = `${shown} shown of ${boxes.length}, ${ticked} ticked for export`;
+}
+function tickShown(on) {
+  for (const c of document.querySelectorAll("#animchecks input")) if (c.parentElement.style.display !== "none") c.checked = on;
+  countAnimations();
+}
+$("animsearch").oninput = searchAnimations;
+$("animchecks").onchange = () => countAnimations();
+$("allanims").onclick = () => tickShown(true);
+$("noanims").onclick = () => tickShown(false);
 
 async function parseGlb(buf) {
   const dv = new DataView(buf);
@@ -299,19 +344,101 @@ async function parseGlb(buf) {
 }
 
 function mat4mul(a, b) { const o = new Float32Array(16); for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k]; o[i * 4 + j] = s; } return o; }
+// The viewer's space is the glTF one: (x, y, z) = the game's (X, Z, Y), Z up in the game.
 function camera() {
   const w = canvas.clientWidth, h = canvas.clientHeight;
-  const f = 1 / Math.tan(0.4), near = scene.radius / 100, far = scene.radius * 50 + dist;
-  const proj = new Float32Array([f * h / w, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]);
+  const ortho = $("viewdir").value !== "persp";
+  const f = 1 / Math.tan(0.4), far = scene.radius * 50 + dist + guideSize * 4, near = ortho ? -far : scene.radius / 100;
+  const proj = ortho
+    ? new Float32Array([f * h / w / dist, 0, 0, 0, 0, f / dist, 0, 0, 0, 0, -2 / (far - near), 0, 0, 0, -(far + near) / (far - near), 1])
+    : new Float32Array([f * h / w, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]);
   const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
   const c = scene.center.map((v, i) => v + pan[i]);
   const eye = [c[0] + dist * cp * sy, c[1] + dist * sp, c[2] + dist * cp * cy];
-  const z = [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]].map(v => v / dist);
-  const x = [z[2], 0, -z[0]]; const xl = Math.hypot(...x); x.forEach((v, i) => x[i] = v / xl);
+  const z = [cp * sy, sp, cp * cy];
+  const x = [cy, 0, -sy];
   const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
   const viewM = new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
-  return { mvp: mat4mul(proj, viewM), x, y };
+  return { mvp: mat4mul(proj, viewM), x, y, z };
+}
+
+// ---- Axes and grid, as in XIIIEd: X red, Y green, Z blue through the origin, grid on X-Y ----
+let guides = null, guideSize = 0, guideStep = 0;
+const game = v => [v[0], v[2], v[1]]; // game (X, Y, Z) -> viewer space
+function buildGuides() {
+  if (guides) { gl.deleteVertexArray(guides.vao); gl.deleteBuffer(guides.buffer); }
+  const reach = Math.hypot(...scene.center) + scene.radius;
+  guideStep = Math.pow(2, Math.round(Math.log2(Math.max(scene.radius / 4, 1e-3))));
+  const n = Math.min(64, Math.max(4, Math.ceil(reach * 1.25 / guideStep)));
+  guideSize = n * guideStep;
+  const data = [];
+  const line = (a, b, c) => data.push(...game(a), ...c, ...game(b), ...c);
+  for (let i = -n; i <= n; i++) {
+    if (i === 0) continue;
+    const c = i % 8 === 0 ? [0.36, 0.38, 0.42] : [0.25, 0.26, 0.29];
+    line([i * guideStep, -guideSize, 0], [i * guideStep, guideSize, 0], c);
+    line([-guideSize, i * guideStep, 0], [guideSize, i * guideStep, 0], c);
+  }
+  const colours = [[0.95, 0.3, 0.3], [0.35, 0.85, 0.35], [0.35, 0.55, 1.0]];
+  for (let a = 0; a < 3; a++) {
+    const tip = [0, 0, 0]; tip[a] = guideSize;
+    const back = [0, 0, 0]; back[a] = -guideSize;
+    line([0, 0, 0], tip, colours[a]);
+    line([0, 0, 0], back, colours[a].map(v => v * 0.4));
+  }
+  guides = { vao: gl.createVertexArray(), buffer: gl.createBuffer(), count: data.length / 6 };
+  gl.bindVertexArray(guides.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, guides.buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(lineLoc.p); gl.vertexAttribPointer(lineLoc.p, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(lineLoc.c); gl.vertexAttribPointer(lineLoc.c, 3, gl.FLOAT, false, 24, 12);
+  gl.bindVertexArray(null);
+}
+// Axis names: Blender shows the exports of this tool with its Y the other way (Blender Y = -game Y).
+function axisNames() {
+  const blender = $("axisnames").value === "blender";
+  return [{ name: "X", dir: [1, 0, 0], colour: "#f25050" }, { name: "Y", dir: [0, blender ? -1 : 1, 0], colour: "#5ad85a" }, { name: "Z", dir: [0, 0, 1], colour: "#5a8cff" }];
+}
+function drawGuides(cam) {
+  const labels = $("labels"), g = $("gizmo"), ctx = g.getContext("2d");
+  labels.innerHTML = "";
+  const dpr = window.devicePixelRatio || 1;
+  if (g.width !== Math.round(96 * dpr)) { g.width = g.height = Math.round(96 * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, 96, 96);
+  if (!scene || !$("axes").checked) return;
+  gl.useProgram(lineProg);
+  gl.uniformMatrix4fv(lineLoc.mvp, false, cam.mvp);
+  gl.bindVertexArray(guides.vao);
+  gl.drawArrays(gl.LINES, 0, guides.count);
+  gl.bindVertexArray(null);
+  const w = canvas.clientWidth, h = canvas.clientHeight, m = cam.mvp;
+  const axes = axisNames();
+  for (const a of axes) {
+    const p = game(a.dir.map(v => v * guideSize * 1.04));
+    const cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+    if (cw <= 0) continue;
+    const sx = (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) / cw, sy = (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) / cw;
+    if (Math.abs(sx) > 1 || Math.abs(sy) > 1) continue;
+    const d = document.createElement("div");
+    d.className = "axislabel"; d.textContent = a.name; d.style.color = a.colour;
+    d.style.left = `${(sx + 1) / 2 * w}px`; d.style.top = `${(1 - sy) / 2 * h}px`;
+    labels.appendChild(d);
+  }
+  // Corner compass: where each axis points on screen, the nearest drawn last.
+  const ends = axes.map(a => { const v = game(a.dir); return { ...a, sx: v[0] * cam.x[0] + v[1] * cam.x[1] + v[2] * cam.x[2], sy: v[0] * cam.y[0] + v[1] * cam.y[1] + v[2] * cam.y[2], depth: v[0] * cam.z[0] + v[1] * cam.z[1] + v[2] * cam.z[2] }; });
+  ends.sort((a, b) => a.depth - b.depth);
+  ctx.fillStyle = "#24272bcc"; ctx.beginPath(); ctx.arc(48, 48, 46, 0, Math.PI * 2); ctx.fill();
+  ctx.lineWidth = 3; ctx.lineCap = "round"; ctx.font = "bold 13px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const e of ends) {
+    const x = 48 + e.sx * 30, y = 48 - e.sy * 30;
+    ctx.strokeStyle = ctx.fillStyle = e.colour;
+    ctx.globalAlpha = e.depth < -0.2 ? 0.55 : 1;
+    ctx.beginPath(); ctx.moveTo(48, 48); ctx.lineTo(x, y); ctx.stroke();
+    ctx.fillText(e.name, 48 + e.sx * 40, 48 - e.sy * 40);
+  }
+  ctx.globalAlpha = 1;
 }
 
 function draw() {
@@ -321,10 +448,12 @@ function draw() {
   gl.viewport(0, 0, w, h);
   gl.clearColor(0.16, 0.17, 0.19, 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  if (!scene) return;
+  if (!scene) { drawGuides(null); return; }
   gl.enable(gl.DEPTH_TEST);
+  const cam = camera();
+  drawGuides(cam);
   gl.useProgram(prog);
-  gl.uniformMatrix4fv(loc.mvp, false, camera().mvp);
+  gl.uniformMatrix4fv(loc.mvp, false, cam.mvp);
   gl.bindVertexArray(scene.vao);
   const textures = $("textures").checked;
   for (const part of scene.parts) {
@@ -353,13 +482,24 @@ window.onmousemove = e => {
   if (!drag || !scene) return;
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   drag.x = e.clientX; drag.y = e.clientY;
-  if (drag.b === 0) { yaw -= dx * 0.01; pitch = Math.max(-1.5, Math.min(1.5, pitch + dy * 0.01)); }
+  if (drag.b === 0) { if ($("viewdir").value !== "persp") { $("viewdir").value = "persp"; pitch = Math.max(-1.5, Math.min(1.5, pitch)); } yaw -= dx * 0.01; pitch = Math.max(-1.5, Math.min(1.5, pitch + dy * 0.01)); }
   else { const { x, y } = camera(); const s = dist * 0.0015; for (let i = 0; i < 3; i++) pan[i] += (-x[i] * dx + y[i] * dy) * s; }
   draw();
 };
 canvas.onwheel = e => { if (!scene) return; e.preventDefault(); dist *= Math.exp(e.deltaY * 0.001); draw(); };
 canvas.ondblclick = () => { if (scene) { pan = [0, 0, 0]; dist = scene.radius * 2.6; draw(); } };
 $("textures").onchange = draw;
+$("axes").onchange = draw;
+$("axisnames").onchange = draw;
+// Top: X right, Y down (looking down Z). Front: X right, Z up. Side: Y right, Z up.
+function viewAngles() {
+  const v = $("viewdir").value;
+  if (v === "top") { yaw = 0; pitch = Math.PI / 2; }
+  else if (v === "front") { yaw = 0; pitch = 0; }
+  else if (v === "side") { yaw = -Math.PI / 2; pitch = 0; }
+  else { yaw = 0.6; pitch = 0.35; }
+}
+$("viewdir").onchange = () => { viewAngles(); draw(); };
 $("wire").onchange = draw;
 window.onresize = draw;
 if (!gl) document.body.innerHTML = "<p style='padding:20px'>This web browser cannot show 3D (WebGL 2). The export still works with oxiii export.</p>";

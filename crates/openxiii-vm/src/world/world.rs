@@ -879,6 +879,9 @@ impl Vm {
     }
 
     pub fn set_prop(&mut self, obj: ObjId, name: &str, value: Value) {
+        if self.predict.is_some() {
+            self.predict_keep(obj);
+        }
         if name == "Location" {
         }
         if let Ok(slot) = self.prop_slot(obj, name) {
@@ -971,6 +974,10 @@ impl Vm {
 
     fn event_prepared(&mut self, obj: ObjId, name: &str, args: impl FnOnce() -> Vec<Value>, tick: crate::tick::IdleEvent) {
         use crate::tick::IdleEvent;
+        // A prediction of this machine's player (lockstep_predict.rs) tells the game nothing.
+        if self.predict.is_some() {
+            return;
+        }
         crate::tally::inc(crate::tally::EVENTS);
         // Event without a function (like ProcessEvent when FindFunction finds nothing): nothing
         // happens, whatever the result of the checks below, which only read.
@@ -2169,7 +2176,16 @@ impl Vm {
         // The loop body runs for each contact in the list, of the requested class or
         // not (without a match, the jump goes straight to the body); without a match,
         // Actor, HitLoc and HitNorm keep their value (Void element).
-        let hits = self.multi_line_check(end, start, extent, true, trace_type | 0x9f, Some(this));
+        let mut hits = self.multi_line_check(end, start, extent, true, trace_type | 0x9f, Some(this));
+        // Co-op: the players' bodies, without collision, are still found by the interaction.
+        for (t, body, place, normal) in self.coop_body_trace_hits(this, end, start) {
+            let at = hits.iter().position(|h| h.time > t).unwrap_or(hits.len());
+            let mut h = crate::physics::CheckResult::new(t);
+            h.actor = Some(body);
+            h.location = place;
+            h.normal = normal;
+            hits.insert(at, h);
+        }
         let mut items = Vec::new();
         for mut h in hits {
             if !h.actor.is_some_and(|o| self.objects[o].is_some() && matches_class(self, o)) {

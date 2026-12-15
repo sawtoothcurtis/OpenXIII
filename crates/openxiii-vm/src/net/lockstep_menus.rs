@@ -43,6 +43,7 @@ impl Vm {
         if open {
             return;
         }
+        self.keep_pages_left();
         for &o in &roots {
             if self.current_state(o).is_some_and(|(_, s)| s.name.eq_ignore_ascii_case("UWindows")) {
                 let _ = self.call_named(o, "GotoState", vec![Value::Name("None".into())]);
@@ -58,6 +59,23 @@ impl Vm {
     /// (the co-op character screen): the menus' root window is checked (`lockstep_menu_back`).
     pub fn lockstep_menu_back_wanted(&mut self) {
         self.coop.menu_back_wanted = true;
+    }
+
+    /// A network page of the menus is left for the menus (the co-op character screen, the lobby):
+    /// they come back on the pages left for it. Its start closes the pages twice (the Co-op page,
+    /// then the travel), and the second CloseAll keeps an empty list over the first one's.
+    pub(crate) fn network_page_left(&mut self) {
+        self.coop.menu_back_wanted = true;
+        self.keep_pages_left();
+    }
+
+    /// The last pages kept, when the kept list is empty.
+    fn keep_pages_left(&mut self) {
+        if self.saved_menu_stack_now().is_none() {
+            if let Some(pages) = self.remembered_menus.pages.clone() {
+                self.give_saved_menu_stack(&pages);
+            }
+        }
     }
 
     /// The menu pages XIIIRootWindow.CloseAll kept when the menu map was left

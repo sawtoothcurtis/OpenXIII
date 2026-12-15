@@ -1,6 +1,7 @@
 //! "OpenXIII v<version>" under the menu, small and grey: an addition of both builds, on two of the
 //! original's pages only: the profile page shown at launch (XIIIMenuSelectProfile) and the main
-//! menu (XIIIMenu, without its New game video).
+//! menu (XIIIMenu, without its New game video), and under the "really quit?" question these two
+//! pages open (XIIIMsgBoxQuitGame), so that the text stays until the game is left.
 //!
 //! It hangs from the menu's help bar, the same on both pages, aligned with its left edge, in the
 //! units of the menu's page: it keeps the same size and place beside the menu on every resolution
@@ -33,11 +34,12 @@ fn place(w: f32, h: f32, tw: f32, th: f32) -> Option<([f32; 2], f32)> {
 }
 
 impl Vm {
-    /// One of the signed pages is in front (a box opened over it takes its place).
+    /// One of the signed pages is in front, or their question before quitting the game (any other
+    /// box opened over them takes their place).
     fn signed_page_in_front(&self) -> bool {
         let page = self.gui_local().and_then(|c| self.propr(c, "ActivePage").as_object());
         let live = page.filter(|&p| self.objects.get(p).is_some_and(|x| x.is_some()));
-        self.menu_main().is_some() || live.is_some_and(|p| self.is_a(p, "XIIIMenuSelectProfile"))
+        self.menu_main().is_some() || live.is_some_and(|p| self.is_a(p, "XIIIMenuSelectProfile") || self.is_a(p, "XIIIMsgBoxQuitGame"))
     }
 
     /// After the menus of the whole window are drawn. `frame`: their frame, None when they are

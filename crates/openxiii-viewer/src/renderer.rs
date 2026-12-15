@@ -716,6 +716,11 @@ static CREATION_PARALLEL: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// other thread may create pipelines or present (set in open_adapter).
 static OPENGL_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the device opened is OpenGL (ES), whose shaders lack some queries (d3d::for_opengl).
+pub(crate) fn opengl_device() -> bool {
+    OPENGL_DEVICE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Target {
     /// Views already rendered (only those of a new Update call are rendered).
     rendered: Vec<TargetView>,
@@ -2039,6 +2044,19 @@ impl Drop for Renderer {
     }
 }
 
+/// What `set_bsp_visible` and `prepare_view` keep from one frame to the next for one view (fields
+/// of the same meaning in `Renderer`).
+#[derive(Default)]
+struct ViewScenery {
+    masked: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    kept: (Vec<u32>, Vec<u32>),
+    mirror: (Vec<u32>, Vec<u32>),
+    compact: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    visible: Option<SceneryVisible>,
+    /// The main view's section order (`Renderer::job_lists[0]`).
+    jobs: JobList,
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -2165,6 +2183,8 @@ pub struct Renderer {
     /// The map's lights at the head of `lights`; the level's dynamic lights follow.
     model_lights: usize,
     dynamic: Option<Dynamic>,
+    /// Room kept for the actors known but not listed (`reserve_dynamic`).
+    list_room: ListRoom,
     /// For each animated actor: what USkeletalMeshInstance::Render needs for cartoon
     /// rendering (DrawCartoonSM), and the UPrimitive+0x28 bytes of each mesh.
     cartoon: Vec<Option<openxiii_assets::cartoon::CharacterCartoon>>,
@@ -2273,6 +2293,10 @@ pub struct Renderer {
     world_compact: Option<(wgpu::Buffer, wgpu::Buffer)>,
     // The static geometry's ranges and owners belong to this Renderer.
     last_bsp_visibility: Option<SceneryVisible>,
+    /// Split screen: view the five fields above and `job_lists[0]` belong to, and those of the other views
+    /// (`use_view_scenery`).
+    view_scenery_slot: u8,
+    view_scenery: Vec<ViewScenery>,
     /// D3DDrv's eight 256 × 256 shadow targets: colour and depth.
     shadow_targets: Vec<(wgpu::TextureView, wgpu::TextureView)>,
     /// A shadow target could not be made (out of video memory): no more are tried.
@@ -2394,6 +2418,11 @@ pub struct Renderer {
     /// Local split screen: widest aspect ratio used for the height of the first-person projection
     /// (the whole window's, see `window_aspect`).
     pub overlay_aspect_cap: Option<f32>,
+    /// Lockstep co-op, one player's view over the whole window: the factor its scene's angle is
+    /// widened by (`fov` being the player's own FovAngle), the split-screen angle the game's
+    /// visibility used (coop::split_view_fov), in place of Hor+. First-person models leave it
+    /// out, as Hor+ in solo.
+    pub scene_widen: Option<f32>,
     /// Lockstep co-op: the camera the first-person models (bDelayDisplay) are drawn with, when it
     /// is not the scene's. The scripts place them in front of the simulated camera, while the
     /// scene's camera also turns with the mouse moves not simulated yet (instant look): drawn with
@@ -2427,6 +2456,8 @@ pub struct Renderer {
     pub hold_capture: bool,
     /// Frames drawn while the surface is held are drawn off screen (render_to_surface).
     pub warming: bool,
+    /// Set once the graphics card has finished the last hidden frame (`hidden_frame`).
+    hidden_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The next frame is drawn off screen and not presented (faithful build, the warm-up frame
     /// after a travel, like the original's precache frame).
     pub hide_next_frame: bool,
@@ -2844,6 +2875,7 @@ fn geometry_kept(device: &wgpu::Device, queue: &wgpu::Queue, old: Option<Geometr
             let size = (content.len() as u64 * 3 / 2).max(64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
             // Never past the device's largest buffer (Direct3D 11: 128 MiB), the room to grow included.
             let size = size.min(device.limits().max_buffer_size / wgpu::COPY_BUFFER_ALIGNMENT * wgpu::COPY_BUFFER_ALIGNMENT).max((content.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
+            crate::mem_report::gpu_buffer(label, size);
             let b = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
             if !content.is_empty() {
                 write_value(queue, &b, 0, content);
@@ -2868,11 +2900,12 @@ const PARTICLE_INDEX_BYTES: u64 = 128 << 10;
 
 /// Empty vertex and index buffers of the given sizes, filled later by `geometry_kept`.
 fn dynamic_geometry(device: &wgpu::Device, label: &str, vertex_bytes: u64, index_bytes: u64) -> Geometry {
-    let buffer = |size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let buffer = |size: u64, usage: wgpu::BufferUsages| { crate::mem_report::gpu_buffer(label, size); device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }) };
     Geometry { vertex_buffer: buffer(vertex_bytes, wgpu::BufferUsages::VERTEX), index_buffer: buffer(index_bytes, wgpu::BufferUsages::INDEX), batches: Vec::new() }
 }
 
 fn geometry(device: &wgpu::Device, vertices: &[SceneVertex], indices: &[u32], batches: Vec<SceneBatch>, label: &str) -> Geometry {
+    crate::mem_report::gpu_buffer(label, std::mem::size_of_val(vertices) as u64 + std::mem::size_of_val(indices) as u64);
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
         contents: if vertices.is_empty() { &[0u8; 44] } else { bytemuck::cast_slice(vertices) },
@@ -3096,9 +3129,34 @@ impl Renderer {
 
     pub async fn new_windowed(window: Arc<Window>, world: &World, library: &mut Library) -> Result<Self, String> {
         // WGPU_BACKEND (dx12, vulkan, gl) and WGPU_ADAPTER_NAME choose the API and the adapter.
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())));
-        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
-        let (adapter, device, queue) = open_adapter(&instance, Some(&surface), true).await?;
+        let descriptor = || wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone()));
+        // Android: a window takes one API only, and a Vulkan surface made first keeps OpenGL ES out
+        // of it. Vulkan is tried alone first; when it has no device that shows in the window (many
+        // Android 8 to 13 phones), its surface is let go and OpenGL ES is tried alone.
+        let mut tries = vec![descriptor().backends];
+        if cfg!(target_os = "android") && tries[0].contains(wgpu::Backends::VULKAN | wgpu::Backends::GL) {
+            tries = vec![wgpu::Backends::VULKAN, wgpu::Backends::GL];
+            // OXIII_RENDERER=gl asks OpenGL ES first.
+            if openxiii_package::env::var("OXIII_RENDERER").is_ok_and(|r| r.trim().eq_ignore_ascii_case("gl")) {
+                tries.reverse();
+            }
+        }
+        let mut opened = Err(String::new());
+        for (i, backends) in tries.iter().enumerate() {
+            let mut d = descriptor();
+            d.backends = *backends;
+            let instance = wgpu::Instance::new(d);
+            let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+            match open_adapter(&instance, Some(&surface), true).await {
+                Ok(r) => {
+                    opened = Ok((instance, surface, r));
+                    break;
+                }
+                Err(e) if i + 1 < tries.len() => println!("render: {backends:?} not usable ({e}), next API"),
+                Err(e) => opened = Err(e),
+            }
+        }
+        let (instance, surface, (adapter, device, queue)) = opened?;
         #[cfg(target_os = "android")]
         println!("render: {:?} ({})", adapter.get_info().backend, adapter.get_info().name);
         let size = window.inner_size();
@@ -3426,7 +3484,7 @@ impl Renderer {
             Hud { pipeline, modulate_pipeline, alpha_pipeline, shader, layout, msaa: None, targets: Default::default() }
         };
         let impact_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("impacts"), source: wgpu::ShaderSource::Wgsl(d3d::IMPACT_SHADER.into()),
+            label: Some("impacts"), source: wgpu::ShaderSource::Wgsl(d3d::for_opengl(d3d::IMPACT_SHADER.into())),
         });
         // Canvas and particle buffers made at load with room for any frame, so that they never
         // grow (a new buffer) while playing: the original fills fixed dynamic buffers.
@@ -3524,6 +3582,7 @@ impl Renderer {
             lights: world.lights.clone(),
             model_lights: world.lights.len(),
             dynamic: None,
+            list_room: ListRoom::default(),
             cartoon: Vec::new(),
             scene_light_views: Default::default(),
             scene_light_passes: Default::default(),
@@ -3579,6 +3638,8 @@ impl Renderer {
             world_masked_mirror: (Vec::new(), Vec::new()),
             world_compact: None,
             last_bsp_visibility: None,
+            view_scenery_slot: 0,
+            view_scenery: Vec::new(),
             shadow_targets,
             shadow_targets_full: false,
             shadow_size: SHADOW_TARGET_SIZE,
@@ -3650,6 +3711,7 @@ impl Renderer {
             in_panel: false,
             in_camera_view: false,
             overlay_aspect_cap: None,
+            scene_widen: None,
             overlay_camera: None,
             eye_view: std::cell::Cell::new(false),
             delayed_eye_box: std::cell::Cell::new(None),
@@ -3662,6 +3724,7 @@ impl Renderer {
             only_post_render: false,
             hold_capture: false,
             warming: false,
+            hidden_done: None,
             hide_next_frame: false,
             draw_hidden: false,
             hidden_target: None,
@@ -3733,8 +3796,10 @@ impl Renderer {
         owners: &[usize],
         library: &mut Library,
     ) {
-        for jobs in &mut self.job_lists { jobs.view = None; }
+        for jobs in self.job_lists.iter_mut().chain(self.view_scenery.iter_mut().map(|v| &mut v.jobs)) { jobs.view = None; }
         let _ = library;
+        // The room of the list in place (another level's, after a travel); `reserve_dynamic` follows.
+        self.list_room = ListRoom::default();
         if frame.vertex_count == 0 || indices.is_empty() {
             self.dynamic = None;
             return;
@@ -3779,6 +3844,7 @@ impl Renderer {
                 let size = if crate::game::characters_revived() { contents.len() as u64 * 3 } else { contents.len() as u64 * 3 / 2 }.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
                 // Never past the device's largest buffer (Direct3D 11: 128 MiB), the room to grow included.
                 let size = size.min(self.device.limits().max_buffer_size / wgpu::COPY_BUFFER_ALIGNMENT * wgpu::COPY_BUFFER_ALIGNMENT).max((contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
+                crate::mem_report::gpu_buffer(label, size);
                 let b =self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
                 write_value(&self.queue, &b, 0, contents);
                 b
@@ -3825,7 +3891,28 @@ impl Renderer {
         });
         if crate::game::characters_revived() {
             if let Some(d) = &mut self.dynamic {
-                prepare_target(&self.device, &self.queue, d, frame.vertex_count);
+                prepare_target(&self.device, &self.queue, d, frame.vertex_count, self.list_room.vertices, false);
+            }
+        }
+    }
+
+    /// Room in the character list's buffers and mirrors for actors the game knows and has not listed
+    /// yet (`Game::stowed_room`): made at once when they are known, so that drawing one of them
+    /// for the first time (a weapon taken in hand) enlarges nothing.
+    pub fn reserve_dynamic(&mut self, vertices: usize, indices: usize) {
+        self.list_room = ListRoom { vertices, indices };
+        let Some(d) = self.dynamic.as_mut().filter(|d| !d.target_active) else { return };
+        if vertices == 0 {
+            return;
+        }
+        let listed = d.updates.uploaded.len();
+        let listed_indices = d.geometry.batches.iter().map(|b| (b.first_index + b.index_count) as usize).max().unwrap_or(0);
+        let size = std::mem::size_of::<SceneVertex>();
+        grow_dynamic(&self.device, &self.queue, d, (listed * size) as u64, (listed_indices * std::mem::size_of::<u32>()) as u64, self.list_room, true);
+        prepare_target(&self.device, &self.queue, d, listed, vertices, true);
+        for v in [&mut d.updates.uploaded, &mut d.updates.staging] {
+            if v.capacity() < listed + vertices {
+                v.reserve_exact(listed / 4 + vertices);
             }
         }
     }
@@ -3850,8 +3937,8 @@ impl Renderer {
         let size = std::mem::size_of::<SceneVertex>();
         let vertex_bytes = (frame.vertex_count * size) as u64;
         let index_bytes = std::mem::size_of_val(indices) as u64;
-        grow_dynamic(&self.device, &self.queue, d, vertex_bytes, index_bytes);
-        prepare_target(&self.device, &self.queue, d, frame.vertex_count);
+        grow_dynamic(&self.device, &self.queue, d, vertex_bytes, index_bytes, self.list_room, false);
+        prepare_target(&self.device, &self.queue, d, frame.vertex_count, self.list_room.vertices, false);
         if vertex_bytes > d.geometry.vertex_buffer.size() || vertex_bytes > d.shadow_vertices.size() || index_bytes > d.geometry.index_buffer.size() {
             if crate::game::dbg_reason() {
                 refusal_extend(format!("relayout: buffers too small: vertices {} B for {} B, indices {} B for {} B", vertex_bytes, d.geometry.vertex_buffer.size(), index_bytes, d.geometry.index_buffer.size()));
@@ -3884,7 +3971,7 @@ impl Renderer {
         }
         let kept_value = resumed.iter().filter(|r| r.is_some()).count();
         let t1 = std::time::Instant::now();
-        for jobs in &mut self.job_lists { jobs.view = None; }
+        for jobs in self.job_lists.iter_mut().chain(self.view_scenery.iter_mut().map(|v| &mut v.jobs)) { jobs.view = None; }
         let mut gpu = vec![SceneVertex::from(&Vertex::default()); frame.vertex_count - before_value];
         for (first, mesh) in frame.visible_meshes() {
             if first < before_value {
@@ -3906,6 +3993,10 @@ impl Renderer {
         }
         let t3 = std::time::Instant::now();
         let u = &mut d.updates;
+        // A quarter of room, not the Vec's doubling: the list's mirror and work copy are tens of
+        // MB once every weapon of both players is listed (a phone was closed for its memory).
+        reserve_list(&mut u.uploaded, frame.vertex_count, self.list_room.vertices);
+        reserve_list(&mut u.staging, frame.vertex_count, self.list_room.vertices);
         u.uploaded.extend_from_slice(&gpu);
         u.staging.resize(frame.vertex_count, SceneVertex::from(&Vertex::default()));
         u.dirty.resize(frame.vertex_count.div_ceil(VERTICES_PER_PAGE), false);
@@ -3990,8 +4081,8 @@ impl Renderer {
         let vertex_bytes = (frame.vertex_count * size) as u64;
         let index_bytes = std::mem::size_of_val(indices) as u64;
         if crate::game::characters_revived() {
-            grow_dynamic(&self.device, &self.queue, d, vertex_bytes, index_bytes);
-            prepare_target(&self.device, &self.queue, d, frame.vertex_count);
+            grow_dynamic(&self.device, &self.queue, d, vertex_bytes, index_bytes, self.list_room, false);
+            prepare_target(&self.device, &self.queue, d, frame.vertex_count, self.list_room.vertices, false);
         }
         let t1 = std::time::Instant::now();
         if vertex_bytes > d.geometry.vertex_buffer.size() || vertex_bytes > d.shadow_vertices.size() || index_bytes > d.geometry.index_buffer.size() {
@@ -4000,7 +4091,7 @@ impl Renderer {
             }
             return false;
         }
-        for jobs in &mut self.job_lists { jobs.view = None; }
+        for jobs in self.job_lists.iter_mut().chain(self.view_scenery.iter_mut().map(|v| &mut v.jobs)) { jobs.view = None; }
         let t2 = std::time::Instant::now();
         let mut gpu = vec![SceneVertex::from(&Vertex::default()); frame.vertex_count - before_value];
         for (first, mesh) in frame.visible_meshes() {
@@ -4026,6 +4117,10 @@ impl Renderer {
         // Mirror: what the buffer now contains, every page compared on the next call.
         let u = &mut d.updates;
         let t3 = std::time::Instant::now();
+        // A quarter of room, not the Vec's doubling: the list's mirror and work copy are tens of
+        // MB once every weapon of both players is listed (a phone was closed for its memory).
+        reserve_list(&mut u.uploaded, frame.vertex_count, self.list_room.vertices);
+        reserve_list(&mut u.staging, frame.vertex_count, self.list_room.vertices);
         u.uploaded.extend_from_slice(&gpu);
         u.staging.resize(frame.vertex_count, SceneVertex::from(&Vertex::default()));
         u.dirty.resize(frame.vertex_count.div_ceil(VERTICES_PER_PAGE), false);
@@ -4065,7 +4160,7 @@ impl Renderer {
     /// StaticMeshes of map actors with a changed mesh (their original batches are hidden by
     /// `set_hidden_owners`); None: none.
     pub fn set_replaced(&mut self, world: Option<&World>) {
-        for jobs in &mut self.job_lists { jobs.view = None; }
+        for jobs in self.job_lists.iter_mut().chain(self.view_scenery.iter_mut().map(|v| &mut v.jobs)) { jobs.view = None; }
         // Buffers of the previous call rewritten if they are enough (called almost every frame in
         // combat: two new buffers each time).
         let prior = self.replaced.take().map(|(g, _)| g).or_else(|| self.replaced_spare.take());
@@ -4238,6 +4333,52 @@ impl Renderer {
     pub fn end_hidden_frames(&mut self) {
         self.draw_hidden = false;
         self.hidden_target = None;
+    }
+
+    /// The frames drawn while `warming` are over: their target is given back.
+    pub fn end_warming(&mut self) {
+        self.warming = false;
+        self.hidden_target = None;
+    }
+
+    /// The target of a frame drawn and not shown, one for them all, once the graphics card has
+    /// finished the previous one: nothing presents these frames, so nothing else holds them back.
+    /// Each used to have its own target, made at every frame while a network co-op guest waited for
+    /// its host behind the loading picture (about 1 MB a second on an integrated graphics card).
+    fn hidden_frame(&mut self) -> wgpu::Texture {
+        let unpaced = false;
+        if let Some(done) = self.hidden_done.take().filter(|_| !unpaced) {
+            let started = std::time::Instant::now();
+            while !done.load(std::sync::atomic::Ordering::Acquire) && started.elapsed() < std::time::Duration::from_secs(2) {
+                // Polled without blocking: another thread may be presenting the loading picture.
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let size = (self.width.max(1), self.height.max(1));
+        if let Some((texture, _)) = self.hidden_target.as_ref().filter(|(_, s)| *s == size && !unpaced) {
+            return texture.clone();
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hidden frame"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.hidden_target = Some((texture.clone(), size));
+        texture
+    }
+
+    /// The hidden frame just drawn was given to the graphics card (see `hidden_frame`).
+    fn hidden_frame_sent(&mut self) {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        self.queue.on_submitted_work_done(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        self.hidden_done = Some(done);
     }
 
     pub fn wait_idle_sharing(&self, limit: std::time::Duration) {
@@ -4845,6 +4986,35 @@ impl Renderer {
         self.weather = Some((geometry_value, d.texture.clone(), d.mask, count));
     }
 
+    /// Split screen: the scenery and the section order kept become view `slot`'s own. With a single
+    /// copy, each player's view replaced the other's: both were built and uploaded again every
+    /// frame, even when neither had changed.
+    pub fn use_view_scenery(&mut self, slot: u8) {
+        if slot == self.view_scenery_slot {
+            return;
+        }
+        let (previous, next) = (usize::from(self.view_scenery_slot), usize::from(slot));
+        if self.view_scenery.len() <= previous.max(next) {
+            self.view_scenery.resize_with(previous.max(next) + 1, ViewScenery::default);
+        }
+        self.view_scenery[previous] = ViewScenery {
+            masked: self.world_masked.take(),
+            kept: std::mem::take(&mut self.world_masked_kept),
+            mirror: std::mem::take(&mut self.world_masked_mirror),
+            compact: self.world_compact.take(),
+            visible: self.last_bsp_visibility.take(),
+            jobs: std::mem::take(&mut self.job_lists[0]),
+        };
+        let v = std::mem::take(&mut self.view_scenery[next]);
+        self.world_masked = v.masked;
+        self.world_masked_kept = v.kept;
+        self.world_masked_mirror = v.mirror;
+        self.world_compact = v.compact;
+        self.last_bsp_visibility = v.visible;
+        self.job_lists[0] = v.jobs;
+        self.view_scenery_slot = slot;
+    }
+
     /// Map scenery culled by the engine's visibility (zones, portals, far
     /// plane at the end of GetViewFrustum's fog): only the BSP nodes kept by the
     /// player's view (`Game::bsp_visible`) are drawn; None: all the scenery.
@@ -5246,10 +5416,11 @@ impl Renderer {
         }
         let count = d.updates.uploaded.len();
         if target && d.inactive_vertices.as_ref().is_none_or(|(_, u)| u.uploaded.len() < count) {
-            // Same margin as set_dynamic for actor appearances. The initial content
+            // A quarter of room, as prepare_target. The initial content
             // guaranteed to be zero by wgpu serves as the mirror: no separate initialisation transfer.
             // Never past the device's largest buffer (Direct3D 11: 128 MiB).
-            let capacity = (count + count / 2).min(self.device.limits().max_buffer_size as usize / std::mem::size_of::<SceneVertex>()).max(count);
+            let capacity = (count + count / 4).min(self.device.limits().max_buffer_size as usize / std::mem::size_of::<SceneVertex>()).max(count);
+            crate::mem_report::gpu_buffer("animated vertices of the render textures (active)", (capacity * std::mem::size_of::<SceneVertex>()) as u64);
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("animated vertices of the render textures"),
                 size: (capacity * std::mem::size_of::<SceneVertex>()) as u64,
@@ -5630,7 +5801,11 @@ impl Renderer {
         if self.in_panel || self.in_camera_view {
             return None;
         }
-        let hor = if self.overlay_aspect_cap.is_some() { None } else { openxiii_vm::display_format::hor_plus(self.width, self.height, self.session_graphics) };
+        let hor = match (self.overlay_aspect_cap, self.scene_widen) {
+            (Some(_), _) => None,
+            (None, Some(k)) => Some(k).filter(|&k| k > 1.0),
+            (None, None) => openxiii_vm::display_format::hor_plus(self.width, self.height, self.session_graphics),
+        };
         match (hor, self.world_widen) {
             (Some(k), Some(u)) => Some(k * u),
             (k, u) => k.or(u),
@@ -6686,6 +6861,10 @@ impl Renderer {
         let mut t_prep = std::time::Instant::now();
         let main_value = target.is_none();
         let view = d3d_view(camera);
+        // The first-person models are drawn with their own camera when the frame gives one
+        // (`overlay_camera`): whatever is computed from the eye for them starts from it.
+        let overlay_camera = first_person_eye(self.overlay_camera.as_ref().filter(|_| main_value), camera);
+        let overlay_view = d3d_view(&overlay_camera);
         self.uniforms.clear();
         self.uniform_sources.clear();
         self.passes_written = 0;
@@ -7060,7 +7239,13 @@ impl Renderer {
         // StaticMeshes drawn by / DrawCartoonStatic.
         let aspect = self.width as f32 / self.height as f32;
         // Viewport->Actor->FovAngle (horizontal): the game's, or the free camera's.
-        let fov_x = match self.fov {
+        // A network co-op view (`scene_widen`): the split-screen angle, as a split-screen view.
+        let own_fov = match (self.fov, self.scene_widen) {
+            (Some(f), Some(k)) if !self.in_panel && !self.in_camera_view => Some(2.0 * ((f.to_radians() * 0.5).tan() * k).atan().to_degrees()),
+            (f, _) => f,
+        };
+        let fov_x = match own_fov {
+            Some(f) if self.scene_widen.is_some() => f,
             Some(f) if self.view_widen().is_some() => openxiii_vm::display_format::widen_fov(f, (self.width, self.height), self.session_graphics),
             Some(f) => f,
             None => 2.0 * ((self.fov_y(aspect) / 2.0).tan() * aspect).atan().to_degrees(),
@@ -7072,7 +7257,7 @@ impl Renderer {
         // drawn smaller by a wider view keep the outline the original gives them relative to their
         // size (a widened tangent thickened it until faces lost their eyes), and first-person
         // models are drawn with the game's own angle whatever that choice is.
-        let tan_half_fov = outline_tan_half(self.fov, fov_x);
+        let tan_half_fov = outline_tan_half(own_fov, fov_x);
         let actors = std::mem::take(&mut self.actors);
         let jobs: Vec<_> = actors.iter().flat_map(|actor| self.light_passes_for_name(actor.owner.as_deref()).iter().copied().map(move |p| (actor, p))).collect();
         for (actor, light_pass) in jobs {
@@ -7402,7 +7587,7 @@ impl Renderer {
                         let material = self.materials.sine_material(library, &material).unwrap_or(material);
                         let mat = (!material.is_empty()).then_some(material.as_str());
                         let lighting = Lighting { lighting: true, color_vertex: false, lightmap: false, lighting_only: false };
-                        let result = self.materials.set_material(library, mat, lighting, self.frame, view);
+                        let result = self.materials.set_material(library, mat, lighting, self.frame, if lot.delayed != 0 { overlay_view } else { view });
                         // The meshes' positions are already in world space;
                         // their passes enable neither a local transform nor a GPU outline.
                         if particle_clip.as_ref().is_some_and(|clip| particle_outside_view(lot.bounds.as_ref(), lot.delayed, self.push_outside_sky, clip)) {
@@ -7540,7 +7725,11 @@ impl Renderer {
                 if overlay != 0 && openxiii_assets::mod_meshes::get(&c.mesh).is_some() {
                     at = first_person_weapon.unwrap_or(at);
                 }
-                let d = [0, 1, 2].map(|k| at[k] - camera.position[k]);
+                // A lockstep co-op frame is drawn ahead of the step these models were placed at:
+                // measured from the drawn camera, the faster the player walked the thicker the
+                // outline grew, over the whole weapon.
+                let eye = if overlay != 0 { overlay_camera.position } else { camera.position };
+                let d = [0, 1, 2].map(|k| at[k] - eye[k]);
                 let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 // Thickness divided by the actor's scale then restored by its transform: in world
                 // space (characters), the thickness is the table's; a StaticMesh actor is drawn in
@@ -7569,8 +7758,9 @@ impl Renderer {
             let own_zone = true;
             let actor_zone = self.prop_lights.get(owner).and_then(Option::as_ref).and_then(|p| p.zone).or(u8::try_from(zone).ok());
             let state = DrawState { zone: actor_zone.filter(|_| own_zone && overlay == 0), ..Default::default() };
-            self.push_cartoon(library, view, &desc, &sections, (Which::Dynamic, overlay), cull, draw_matrix, local_positions, &state);
-            self.push_character_projectors(library, view, owner, &sections, overlay);
+            let eye_view = if overlay != 0 { overlay_view } else { view };
+            self.push_cartoon(library, eye_view, &desc, &sections, (Which::Dynamic, overlay), cull, draw_matrix, local_positions, &state);
+            self.push_character_projectors(library, eye_view, owner, &sections, overlay);
         }
         self.push_near_framed = false;
         self.push_hook_rope = false;
@@ -9054,6 +9244,14 @@ impl FilterTileBuffers {
 }
 
 impl Renderer {
+    /// The graphics memory of this device's textures and buffers (mem_report.rs); None when the
+    /// backend does not count it.
+    pub fn gpu_memory(&self) -> Option<crate::mem_report::Gpu> {
+        let c = self.device.get_internal_counters();
+        let g = crate::mem_report::Gpu { textures: c.hal.texture_memory.read() as i64, buffers: c.hal.buffer_memory.read() as i64, counts: [c.hal.textures.read() as i64, c.hal.buffers.read() as i64, c.hal.bind_groups.read() as i64] };
+        (g.textures > 0 || g.buffers > 0).then_some(g)
+    }
+
     /// Canvas primitives of the frame (FCanvasUtil): vertices passed in screen coordinates
     /// (Direct3D 8 pixel x shifted by half a pixel by the Canvas projection = pixel x edge
     /// here), consecutive batches with the same material and type.
@@ -9342,40 +9540,17 @@ impl Renderer {
             return Ok(());
         }
         if self.draw_hidden {
-            let size = (self.width.max(1), self.height.max(1));
-            if self.hidden_target.as_ref().is_none_or(|(_, s)| *s != size) {
-                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("settling frame"),
-                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.color_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                self.hidden_target = Some((texture, size));
-            }
-            let view = self.hidden_target.as_ref().map(|(t, _)| t.create_view(&wgpu::TextureViewDescriptor::default()));
-            if let Some(view) = view {
-                self.draw(&view, camera, library);
-            }
+            let view = self.hidden_frame().create_view(&wgpu::TextureViewDescriptor::default());
+            self.draw(&view, camera, library);
+            self.hidden_frame_sent();
             return Ok(());
         }
         if self.surface.is_none() && self.warming {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("warm-up frame"),
-                size: wgpu::Extent3d { width: self.width.max(1), height: self.height.max(1), depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
+            let texture = self.hidden_frame();
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             self.draw(&view, camera, library);
             self.capture_hold(&texture);
+            self.hidden_frame_sent();
             return Ok(());
         }
         let Some((surface, _)) = &self.surface else {
@@ -9462,16 +9637,7 @@ impl Renderer {
     /// level's textures, pipelines and targets behind the loading picture.
     pub fn begin_frame(&mut self) -> Result<Option<(Option<wgpu::SurfaceTexture>, wgpu::TextureView)>, String> {
         if self.surface.is_none() && self.warming {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("warm-up frame"),
-                size: wgpu::Extent3d { width: self.width.max(1), height: self.height.max(1), depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
+            let texture = self.hidden_frame();
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             self.clear_target(&view);
             return Ok(Some((None, view)));
@@ -9509,8 +9675,10 @@ impl Renderer {
 
     /// Presents the frame from `begin_frame` (a warm-up frame is only submitted).
     pub fn present(&mut self, frame: Option<wgpu::SurfaceTexture>) {
+        crate::pipeline_cache::save_during_play();
         let Some(frame) = frame else {
             self.queue.submit([]);
+            self.hidden_frame_sent();
             return;
         };
         let target = self.frame_target(&frame.texture).clone();
@@ -9654,6 +9822,10 @@ impl Renderer {
         hold.stop.store(true, std::sync::atomic::Ordering::Release);
         match hold.thread.join() {
             Ok(HoldEnd { surface, config, presents, longest, longest_end, painted }) => {
+                // The window as the resizes during the hold left it: they could not reach the
+                // surface the thread held, nor the box it painted with.
+                let window = self.frame_box.window;
+                let configured = (config.width, config.height);
                 self.surface = Some((surface, config));
                 let anim = painted.map(|(anim, frame_box, gamma_renderer)| {
                     self.frame_box = frame_box;
@@ -9662,6 +9834,14 @@ impl Renderer {
                     }
                     anim
                 });
+                if hold_resized(configured, self.frame_box.window, window) {
+                    // A window resized during the load (a display mode applied as the level
+                    // came in): the surface and the box follow it, as the depth already did;
+                    // the next frame's colour and depth otherwise had different sizes.
+                    diag(&format!("load: the window became {} x {} during the load; surface {} x {} configured again", window.0, window.1, configured.0, configured.1));
+                    self.frame_box.window = (0, 0);
+                    self.resize(window.0, window.1);
+                }
                 diag(&format!("load: the loading picture shown again {presents} times, longest gap {} ms", longest.as_millis()));
                 let _ = longest_end;
                 anim
@@ -10384,6 +10564,11 @@ pub fn diag(line: &str) {
     eprintln!("{line}");
 }
 
+/// The camera the first-person models are measured from: the one they are drawn with.
+fn first_person_eye(overlay: Option<&Camera>, scene: &Camera) -> Camera {
+    *overlay.filter(|_| true).unwrap_or(scene)
+}
+
 /// Tangent of the horizontal half angle the cartoon outline thickness is computed from
 /// (and its 0.8 boost threshold): the game's FovAngle when there is one, whatever
 /// `fov_x` (the angle the view is drawn with, widened by Hor+ on a screen wider than 4:3) is;
@@ -10476,24 +10661,48 @@ pub fn reason_extend() -> String {
     REASON_EXTEND.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
+/// Room for `len` items in a list mirror: a quarter more than asked when it must grow (the
+/// Vec's own doubling kept twice the list).
+fn reserve_list<T>(v: &mut Vec<T>, len: usize, room: usize) {
+    if v.capacity() < len {
+        v.reserve_exact(len + len / 4 + room - v.len());
+    }
+}
+
+/// Room kept in the character list's buffers for actors known but not listed yet (the weapons in
+/// the players' pockets, `Renderer::reserve_dynamic`): vertices and indices.
+#[derive(Clone, Copy, Default)]
+struct ListRoom {
+    vertices: usize,
+    indices: usize,
+}
+
 /// Character list buffers too small for `vertices_list` / `index` bytes: replaced by
-/// buffers one and a half times larger, whose start is the (GPU-side) copy of the
+/// buffers a quarter larger (plus `room`), whose start is the (GPU-side) copy of the
 /// old ones, pending writes included (submitted before the copy). The bytes stay those
 /// of the list in place; only the new end is written afterwards by the caller. Without COPY_SRC
 /// (buffer from another path): nothing, the caller rebuilds the list.
-fn grow_dynamic(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, vertices_list: u64, index: u64) {
+fn grow_dynamic(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, vertices_list: u64, index: u64, room: ListRoom, with_room: bool) {
+    let room_vertices = (room.vertices * std::mem::size_of::<SceneVertex>()) as u64;
+    let room_indices = (room.indices * std::mem::size_of::<u32>()) as u64;
+    let max = device.limits().max_buffer_size / wgpu::COPY_BUFFER_ALIGNMENT * wgpu::COPY_BUFFER_ALIGNMENT;
+    // `with_room`: the room must be there too; otherwise the list alone (its room is being used up).
+    let wanted = |n: u64, room: u64| if with_room { (n + room).min(max).max(n) } else { n };
+    let (wanted_vertices, wanted_indices) = (wanted(vertices_list, room_vertices), wanted(index, room_indices));
     let too_small = |b: &wgpu::Buffer, n: u64| n > b.size() && b.usage().contains(wgpu::BufferUsages::COPY_SRC);
-    if !too_small(&d.geometry.vertex_buffer, vertices_list) && !too_small(&d.shadow_vertices, vertices_list) && !too_small(&d.geometry.index_buffer, index) {
+    if !too_small(&d.geometry.vertex_buffer, wanted_vertices) && !too_small(&d.shadow_vertices, wanted_vertices) && !too_small(&d.geometry.index_buffer, wanted_indices) {
         return;
     }
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("character list enlarged") });
-    let mut grow = |b: &mut wgpu::Buffer, n: u64, label: &str| {
-        if !too_small(b, n) {
+    let mut grow = |b: &mut wgpu::Buffer, n: u64, wanted: u64, room: u64, label: &str| {
+        if !too_small(b, wanted) {
             return;
         }
-        // Never past the device's largest buffer (Direct3D 11: 128 MiB).
-        let max = device.limits().max_buffer_size / wgpu::COPY_BUFFER_ALIGNMENT * wgpu::COPY_BUFFER_ALIGNMENT;
-        let size_value = (n * 2).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).min(max).max(n.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
+        // A quarter of room for the next actors (twice the list cost a phone hundreds of MB once
+        // every weapon of both players was listed). Never past the device's largest buffer
+        // (Direct3D 11: 128 MiB).
+        let size_value = (n + n / 4 + room).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).min(max).max(n.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
+        crate::mem_report::gpu_buffer(label, size_value);
         let fresh_value = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size_value, usage: b.usage(), mapped_at_creation: false });
         enc.copy_buffer_to_buffer(b, 0, &fresh_value, 0, b.size());
         if crate::game::dbg_reason() {
@@ -10501,9 +10710,9 @@ fn grow_dynamic(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, ver
         }
         *b = fresh_value;
     };
-    grow(&mut d.geometry.vertex_buffer, vertices_list, "animated");
-    grow(&mut d.shadow_vertices, vertices_list, "shadow silhouettes");
-    grow(&mut d.geometry.index_buffer, index, "animated (indices)");
+    grow(&mut d.geometry.vertex_buffer, vertices_list, wanted_vertices, room_vertices, "animated");
+    grow(&mut d.shadow_vertices, vertices_list, wanted_vertices, room_vertices, "shadow silhouettes");
+    grow(&mut d.geometry.index_buffer, index, wanted_indices, room_indices, "animated (indices)");
     submit_value(queue, [enc.finish()]);
 }
 
@@ -10514,18 +10723,38 @@ fn grow_dynamic(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, ver
 /// buffer (several MB). Same bytes at the end: collapsed vertex everywhere, except the
 /// meshes of the view uploaded by `update_dynamic`. Too small: enlarged on the GPU (copy
 /// of the content, new end filled with the collapsed vertex). Nothing while the view is active.
-fn prepare_target(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, vertices_list: usize) {
-    if d.target_active || d.inactive_vertices.as_ref().is_some_and(|(_, u)| u.uploaded.len() >= vertices_list) {
+///
+/// `room` (vertices of the actors known but not listed yet) is only in the buffer's size and the
+/// mirror's reserve: the mirror is filled as the list grows into it, in place.
+fn prepare_target(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, vertices_list: usize, room: usize, with_room: bool) {
+    let size = std::mem::size_of::<SceneVertex>();
+    let most = device.limits().max_buffer_size as usize / size;
+    let wanted = if with_room { (vertices_list + room).min(most).max(vertices_list) } else { vertices_list };
+    let fits = |b: &wgpu::Buffer| b.size() as usize / size >= wanted;
+    if d.target_active || d.inactive_vertices.as_ref().is_some_and(|(b, u)| u.uploaded.len() >= vertices_list && fits(b)) {
         return;
     }
-    let size = std::mem::size_of::<SceneVertex>();
     let overwrites = SceneVertex::from(&Vertex::default());
-    // Same margin as the list buffers (set_dynamic, three times).
-    // Never past the device's largest buffer (Direct3D 11: 128 MiB).
-    let capacity = (vertices_list * 3).min(device.limits().max_buffer_size as usize / size).max(vertices_list);
+    if let Some((buffer, u)) = d.inactive_vertices.as_mut().filter(|(b, _)| fits(b)) {
+        let from = u.uploaded.len();
+        let len = (vertices_list + vertices_list / 8).min(buffer.size() as usize / size);
+        u.uploaded.resize(len, overwrites);
+        u.staging.resize(len, overwrites);
+        u.dirty.resize(len.div_ceil(VERTICES_PER_PAGE), false);
+        write_value(queue, buffer, (from * size) as u64, bytemuck::cast_slice(&u.uploaded[from..]));
+        return;
+    }
+    // A quarter more than the list, as use_target_vertices makes it (its mirror and work copy are as long
+    // as the buffer: three times the list cost tens of MB on a phone for room the list grows into
+    // later, when this is prepared again). Never past the device's largest buffer (Direct3D 11:
+    // 128 MiB).
+    let kept = d.inactive_vertices.as_ref().map_or(0, |(_, u)| u.uploaded.len());
+    let capacity = (vertices_list + vertices_list / 4).min(most).max(vertices_list).max(kept);
+    let buffer_len = (capacity + room).min(most).max(capacity);
+    crate::mem_report::gpu_buffer("animated vertices of the render textures (prepared)", (buffer_len * size) as u64);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("animated vertices of the render textures"),
-        size: (capacity * size) as u64,
+        size: (buffer_len * size) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
@@ -10536,8 +10765,12 @@ fn prepare_target(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, v
             let n = u.uploaded.len();
             enc.copy_buffer_to_buffer(&old, 0, &buffer, 0, (n * size) as u64);
             submit_value(queue, [enc.finish()]);
-            u.uploaded.resize(capacity, overwrites);
-            u.staging.resize(capacity, overwrites);
+            for v in [&mut u.uploaded, &mut u.staging] {
+                if v.capacity() < buffer_len {
+                    v.reserve_exact(buffer_len - v.len());
+                }
+                v.resize(capacity, overwrites);
+            }
             u.dirty.resize(capacity.div_ceil(VERTICES_PER_PAGE), false);
             (n, u)
         }
@@ -10545,11 +10778,17 @@ fn prepare_target(device: &wgpu::Device, queue: &wgpu::Queue, d: &mut Dynamic, v
             let mut u = VertexUpdates::new(vec![overwrites; capacity]);
             // The mirror is exact (collapsed vertex everywhere): no comparison of every page.
             u.fresh = false;
+            for v in [&mut u.uploaded, &mut u.staging] {
+                v.reserve_exact(buffer_len - v.len());
+            }
             (0, u)
         }
     };
-    let tail_part = vec![overwrites; capacity - start_value];
-    write_value(queue, &buffer, (start_value * size) as u64, bytemuck::cast_slice(&tail_part));
+    let capacity = updates.uploaded.len();
+    if start_value < capacity {
+        let tail_part = vec![overwrites; capacity - start_value];
+        write_value(queue, &buffer, (start_value * size) as u64, bytemuck::cast_slice(&tail_part));
+    }
     if crate::game::dbg_reason() {
         diag(&format!("list reason t={:.3} render texture buffer prepared: {capacity} vertices ({} copied on the GPU, {} written)", crate::game::dbg_time(), start_value, capacity - start_value));
     }
@@ -10737,3 +10976,53 @@ mod vsync_tests {
 
 register_viewer_layer!("rendering");
 register_viewer_layer!("loading_paint");
+
+/// After a load's hold: true when the window's size changed while the thread held the surface
+/// (`configured` its size then, `painted` the window of the box it returns), so both must be
+/// brought to `window` again. A zero size (a minimised window) is left alone.
+fn hold_resized(configured: (u32, u32), painted: (u32, u32), window: (u32, u32)) -> bool {
+    window.0 > 0 && window.1 > 0 && (configured != window || painted != window)
+}
+
+#[cfg(test)]
+mod hold_resize_tests {
+    use super::hold_resized;
+
+    #[test]
+    fn a_resize_during_the_hold_is_followed() {
+        // Surface at 1920 x 1200 when the load began, window 1280 x 960 after it.
+        assert!(hold_resized((1920, 1200), (1920, 1200), (1280, 960)));
+        // The box painted by the thread kept the old window though the surface matches.
+        assert!(hold_resized((1280, 960), (1920, 1200), (1280, 960)));
+        // No change, or a minimised window: nothing to do.
+        assert!(!hold_resized((1280, 960), (1280, 960), (1280, 960)));
+        assert!(!hold_resized((1920, 1200), (1920, 1200), (0, 0)));
+    }
+}
+
+#[cfg(test)]
+mod first_person_eye_test {
+    use super::{first_person_eye, Camera};
+
+    /// A lockstep co-op frame drawn 70 units ahead of the step: the first-person models are
+    /// measured from the step's camera they stand in front of, so their outline is as thick
+    /// walking as standing. From the drawn camera (negative control) it grows many times over.
+    #[test]
+    fn the_outline_does_not_grow_with_the_speed() {
+        let step = Camera { position: [100.0, 200.0, 50.0], yaw: 30.0, pitch: 0.0, roll: 0.0 };
+        let drawn = Camera { position: [160.6, 235.0, 50.0], ..step };
+        let weapon = [108.0, 203.0, 47.0];
+        let width = |eye: Camera| {
+            let mut desc = openxiii_assets::cartoon::CartoonDesc { outline: true, outline_factor: 1.0, ..Default::default() };
+            let d = [0, 1, 2].map(|k| weapon[k] - eye.position[k]);
+            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] as f32).sqrt();
+            openxiii_assets::cartoon::outline_width(&mut desc, dist, 1.0, None, 1.0);
+            desc.outline_width
+        };
+        let still = width(step);
+        assert_eq!(width(first_person_eye(Some(&step), &drawn)).to_bits(), still.to_bits());
+        assert!(width(drawn) > 3.0 * still, "negative control: {} against {still}", width(drawn));
+        // No camera of their own (solo, split screen): the scene's.
+        assert_eq!(first_person_eye(None, &drawn), drawn);
+    }
+}

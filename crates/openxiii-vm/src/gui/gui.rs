@@ -419,7 +419,12 @@ impl Vm {
     /// MenuStack), with its cursor (MouseX, MouseY) and MenuMouseSens. The finger brings the cursor there through
     /// mouse movements, like DirectInput's mouse. `cache`: controller found earlier.
     pub fn cursor_menu(&self, cache: Option<ObjId>) -> Option<(ObjId, i32, i32, f32)> {
-        let unlocked = |o: ObjId| self.alive(o) && self.is_a(o, "GUIController") && !self.objects_of(o, "MenuStack").is_empty();
+        // The co-op character screen shows each player's menu at once: the cursor is on the one of
+        // this machine's first player, who has the mouse.
+        let own = if edition::character_screen_open(self) { self.local_viewport() } else { None };
+        let unlocked = |o: ObjId| {
+            self.alive(o) && self.is_a(o, "GUIController") && !self.objects_of(o, "MenuStack").is_empty() && own.is_none_or(|v| self.gof(o, "ViewportOwner") == Some(v))
+        };
         let ctrl = cache.filter(|&o| unlocked(o)).or_else(|| (0..self.objects.len()).find(|&o| self.objects[o].is_some() && unlocked(o)))?;
         Some((ctrl, self.gint(ctrl, "MouseX"), self.gint(ctrl, "MouseY"), self.gfl(ctrl, "MenuMouseSens")))
     }
@@ -445,6 +450,40 @@ impl Vm {
             o = self.gof(c, "FocusedControl");
         }
         None
+    }
+
+    /// XIIIEditCtrl.BeforePaint trims the shown text one character at a time while it is wider
+    /// than `(WinWidth*640 - FirstBoxWidth)*fRatioX - 48`; when that width is not positive (the
+    /// first frame of a page, before its own BeforePaint gave its ratio to the box, or a box whose
+    /// first part takes the whole width at a large ratio), even the empty text is "wider", and the
+    /// loop ends only at the runaway limit (a million turns: a frame of a second or more). The
+    /// call then runs with bLimitedByBoxWidth (its branch without the loop), the text shown whole,
+    /// typing allowed as the other branch allows it. The value to give back to
+    /// `edit_box_unending_end`; None for a box whose width is positive.
+    pub(crate) fn edit_box_unending_begin(&mut self, this: ObjId) -> Option<bool> {
+        if !self.is_a(this, "XIIIEditCtrl") || self.gbool(this, "bLimitedByBoxWidth") {
+            return None;
+        }
+        let r = self.gfl(this, "fRatioX");
+        let w = self.gfl(this, "WinWidth") * 640.0;
+        let first = if self.gbool(this, "bCalculateSize") { (w * r - 16.0 * r) / 2.0 } else { self.gfl(this, "FirstBoxWidth") };
+        if (w - first) * r - 48.0 > 0.0 {
+            return None;
+        }
+        self.set_prop(this, "bLimitedByBoxWidth", Value::Bool(true));
+        Some(false)
+    }
+
+    pub(crate) fn edit_box_unending_end(&mut self, this: ObjId, kept: bool) {
+        if !self.alive(this) {
+            return;
+        }
+        self.set_prop(this, "bLimitedByBoxWidth", Value::Bool(kept));
+        let len = self.propr(this, "TextStr").as_name().chars().count() as i32;
+        let max = self.propr(this, "MaxWidth").as_int();
+        self.set_prop(this, "bAllowTypeIn", Value::Bool(len < max));
+        self.set_prop(this, "bLTrimmed", Value::Bool(false));
+        self.set_prop(this, "bRTrimmed", Value::Bool(false));
     }
 
     pub(crate) fn gui_kind(&self, o: ObjId) -> GuiKind {
@@ -1321,6 +1360,13 @@ impl Vm {
         MenuScreen { frame, size, canvas: (w as f32, h as f32) }
     }
 
+    /// The rectangle (x, y, width, height) of the view that shows the menu of controller `ctrl`.
+    fn view_rect_of_menu(&self, ctrl: ObjId) -> Option<[i32; 4]> {
+        let view = self.gof(ctrl, "ViewportOwner")?;
+        let slot = self.objects.get(view)?.as_ref()?.name.strip_prefix("WindowsViewport")?.parse::<u8>().ok()?;
+        Some(self.engine.client.last_viewport_rect(slot as usize))
+    }
+
     /// `menu_screen` for the menu of controller `ctrl` on a `w` × `h` window. A split-screen
     /// player's menu is drawn in the frame of its own view (`split_menu_frame`), not on the whole
     /// window: a finger is put on that page through the view's rectangle and its frame (on a phone
@@ -1328,10 +1374,15 @@ impl Vm {
     pub fn menu_screen_of(&self, ctrl: ObjId, w: u32, h: u32) -> MenuScreen {
         let canvas = (w as f32, h as f32);
         let split = self.split_screen_menus().then(|| self.menu_layout.split_frames.iter().find(|e| e.0 == ctrl)).flatten();
-        let slot = self.gof(ctrl, "ViewportOwner").and_then(|v| self.objects.get(v)?.as_ref()?.name.strip_prefix("WindowsViewport")?.parse::<u8>().ok());
-        let (Some(&(_, frame, clip)), Some(slot)) = (split, slot) else { return self.menu_screen(w, h) };
-        let rect = self.engine.client.last_viewport_rect(slot as usize);
+        let Some(rect) = self.view_rect_of_menu(ctrl) else { return self.menu_screen(w, h) };
         let client = (self.viewport.0.max(1) as f32, self.viewport.1.max(1) as f32);
+        // The co-op character screen is laid out in its view's own pixels, without a frame; that
+        // view is the right half of the window on the machine of a lobby's guest.
+        let own_pixels = (edition::character_screen_open(self) && rect[2] > 0 && rect[3] > 0).then(|| view_in_its_pixels(rect));
+        // Its views are drawn one after the other, each with its own size as the canvas
+        // (`viewport`): their rectangles are in the window's pixels.
+        let client = if own_pixels.is_some() { canvas } else { client };
+        let Some((frame, clip)) = own_pixels.or(split.map(|&(_, frame, clip)| (frame, clip))) else { return self.menu_screen(w, h) };
         let frame = split_frame_on_window(frame, clip, rect, client, canvas);
         MenuScreen { frame: Some(frame), size: (frame.virtual_size.0.max(1) as u32, frame.virtual_size.1.max(1) as u32), canvas }
     }
@@ -1455,6 +1506,12 @@ impl Vm {
             // unscaled 4:3 frame, scaled back for a split-screen menu).
             let (wx, wy) = (self.gfl(player, "WindowsMouseX"), self.gfl(player, "WindowsMouseY"));
             let (x, y) = match frame {
+                // The co-op character screen: the page is in its view's pixels, on the right half
+                // of the window on the machine of a lobby's guest.
+                None if edition::character_screen_open(self) => {
+                    let [vx, vy, ..] = self.view_rect_of_menu(ctrl).unwrap_or_default();
+                    (ftol(wx) - vx, ftol(wy) - vy)
+                }
                 None => (ftol(wx), ftol(wy)),
                 Some(f) if f.scale == 1.0 => (ftol(wx) - f.x as i32, ftol(wy) - f.y as i32),
                 Some(f) => {
@@ -2032,6 +2089,11 @@ fn menu_tap_on_a_page_not_laid_out_yet_clicks() {
     assert!(!menu_tap_clicks(Some(1722), None, Some(1726), None, true));
 }
 
+/// The frame and the canvas of a page laid out in the pixels of the view at `rect`.
+fn view_in_its_pixels(rect: [i32; 4]) -> (MenuFrame, (f32, f32)) {
+    (MenuFrame { bicubic: false, x: 0.0, y: 0.0, scale: 1.0, virtual_size: (rect[2], rect[3]) }, (rect[2] as f32, rect[3] as f32))
+}
+
 /// A split-screen menu's `frame` (on its view's `clip`-sized canvas) moved onto the window: the
 /// view's rectangle `rect` (x, y, width, height on the `client`-sized screen) placed on the
 /// `window`-sized window.
@@ -2041,6 +2103,20 @@ fn split_frame_on_window(frame: MenuFrame, clip: (f32, f32), rect: [i32; 4], cli
     let (sx, sy) = (window.0 / client.0, window.1 / client.1);
     let k = if clip.0 > 0.0 { rw / clip.0 } else { 1.0 };
     MenuFrame { x: (rx + frame.x * k) * sx, y: (ry + frame.y * k) * sy, scale: frame.scale * k * sx, ..frame }
+}
+
+#[cfg(test)]
+#[test]
+fn character_screen_finger_on_the_right_half() {
+    // A phone's 800 × 600 game image shown on 1440 × 1080: the guest's page is the right half.
+    let rect = [400, 0, 400, 600];
+    let (frame, clip) = view_in_its_pixels(rect);
+    let page = |rect, window: (f32, f32), p| MenuScreen { frame: Some(split_frame_on_window(frame, clip, rect, (800.0, 600.0), window)), size: (400, 600), canvas: window }.to_page(p);
+    assert_eq!(page(rect, (800.0, 600.0), (498.0, 309.0)), (98.0, 309.0));
+    let (x, y) = page(rect, (1440.0, 1080.0), (720.0 + 98.0 * 1.8, 309.0 * 1.8));
+    assert!((x - 98.0).abs() < 1e-3 && (y - 309.0).abs() < 1e-3, "{x} {y}");
+    // The host's page, on the left.
+    assert_eq!(page([0, 0, 400, 600], (800.0, 600.0), (98.0, 309.0)), (98.0, 309.0));
 }
 
 #[cfg(test)]

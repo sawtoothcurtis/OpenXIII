@@ -41,6 +41,16 @@ fn around(c: V, r: f32) -> Bx {
     ([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r])
 }
 
+/// An effect's leaves and what they depend on: its box, the game's own leaves, and the zone it
+/// is kept to (bVisibleOnlyOwnZone).
+#[derive(Debug, Clone)]
+pub(crate) struct KeptLeaves {
+    bounds: Bx,
+    own_zone: Option<i32>,
+    game: Vec<i32>,
+    leaves: Vec<i32>,
+}
+
 impl Vm {
     /// Affected actor: an Emitter (except BeamEmitter, whose beams are drawn separately) or a
     /// sprite.
@@ -83,12 +93,16 @@ impl Vm {
         out
     }
 
-    /// Before each scene: corrected boxes and leaves of the affected movable actors.
+    /// Before each scene: corrected boxes and leaves of the affected movable actors. A step of
+    /// a network session makes several scenes (each player's view, each player's comic panel):
+    /// the walk of the level for an effect whose box did not change since the last one is not
+    /// done again.
     pub(crate) fn effects_angle_prepare(&mut self) {
         self.display.effects.clear();
         if !active_value(self.engine.client.session_graphics) {
             return;
         }
+        let mut kept = std::mem::take(&mut self.display.effect_leaves);
         for i in self.display.num_static..self.display.entries.len() {
             let Some(a) = self.display.entries[i].actor else { continue };
             if !self.alive(a) || !self.effect_angle(a) {
@@ -102,22 +116,33 @@ impl Vm {
             let leaves = if game_leaves.is_empty() {
                 game_leaves
             } else {
-                let Some(model) = self.level_bsp.as_ref() else { return };
-                let mut leaves = model.box_leaves(lo, hi);
-                if self.pb(a, "bVisibleOnlyOwnZone") {
-                    let zone = self.region_zone_number(a);
-                    let zones = &self.level_bsp.as_ref().unwrap().leaf_zones;
-                    leaves.retain(|&l| zones.get(l as usize).copied() == Some(zone));
+                if self.level_bsp.is_none() {
+                    return;
                 }
-                for l in game_leaves {
-                    if !leaves.contains(&l) {
-                        leaves.push(l);
-                    }
-                }
+                let own_zone = self.pb(a, "bVisibleOnlyOwnZone").then(|| self.region_zone_number(a));
+                let same = kept.remove(&a).filter(|k| k.bounds == (lo, hi) && k.own_zone == own_zone && k.game == game_leaves);
+                let k = same.unwrap_or_else(|| KeptLeaves { bounds: (lo, hi), own_zone, leaves: self.effect_leaves(lo, hi, own_zone, &game_leaves), game: game_leaves });
+                let leaves = k.leaves.clone();
+                self.display.effect_leaves.insert(a, k);
                 leaves
             };
             self.display.effects.insert(a, ((lo, hi), leaves));
         }
+    }
+
+    /// Leaves of the box `lo`-`hi` (of `own_zone` only when given), then the game's own.
+    fn effect_leaves(&self, lo: V, hi: V, own_zone: Option<i32>, game: &[i32]) -> Vec<i32> {
+        let Some(model) = self.level_bsp.as_ref() else { return Vec::new() };
+        let mut leaves = model.box_leaves(lo, hi);
+        if let Some(zone) = own_zone {
+            leaves.retain(|&l| model.leaf_zones.get(l as usize).copied() == Some(zone));
+        }
+        for &l in game {
+            if !leaves.contains(&l) {
+                leaves.push(l);
+            }
+        }
+        leaves
     }
 }
 

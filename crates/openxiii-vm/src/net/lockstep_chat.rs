@@ -64,6 +64,31 @@ impl ChatLine {
         self.cur = self.top;
     }
 
+    /// Console.KeyEvent for ConsoleKey: the line opens empty. `skip`: the key types a character,
+    /// not the line's.
+    pub fn open_console(&mut self, skip: bool) {
+        self.open(false);
+        self.typed.clear();
+        self.skip_next = skip;
+    }
+
+    /// The phone's keyboard: the line opens with "Say ", every character being the player's.
+    pub fn open_from_panel(&mut self) {
+        self.open(false);
+        self.skip_next = false;
+    }
+
+    /// The line dropped (Android's Back).
+    pub fn drop_line(&mut self) {
+        self.typed.clear();
+        self.close();
+    }
+
+    /// The last lines sent, as Console keeps them: History, HistoryTop, HistoryBot (-1: none).
+    pub fn recent(&self) -> (&[String], i32, i32) {
+        (&self.history, self.top as i32, self.bot.map_or(-1, |b| b as i32))
+    }
+
     fn close(&mut self) {
         self.open = false;
     }
@@ -193,6 +218,20 @@ impl Vm {
         self.propr(master, "Console").as_object().filter(|&c| self.objects.get(c).is_some_and(|o| o.is_some()))
     }
 
+    /// The phone's "Open console" in a session: this machine's chat line opens, when the player's
+    /// keys are the game's.
+    pub fn lockstep_chat_open(&mut self) -> bool {
+        let Some(rank) = self.lockstep.as_ref().and_then(|l| l.local_rank) else { return false };
+        let Some(pc) = self.coop.players.get(rank).copied().filter(|&p| self.alive(p)) else { return false };
+        if !self.lockstep_chat_may_open(pc) {
+            return false;
+        }
+        if let Some(l) = self.lockstep.as_mut().filter(|l| !l.chat.open) {
+            l.chat.open_from_panel();
+        }
+        true
+    }
+
     /// This machine's player `pc` gives its keys to the game's bindings now: no menu, no
     /// message box, no console line of the simulation has the input.
     fn lockstep_chat_may_open(&self, pc: ObjId) -> bool {
@@ -218,7 +257,14 @@ impl Vm {
                 line.key_event(key, action)
             } else if action == IST_PRESS && !crate::player_input::is_mouse_device(key) {
                 let binding = self.lockstep.as_ref().and_then(|l| l.profiles.get(rank)?.as_ref()?.bindings.command(Self::key_name(i32::from(key))).map(str::to_string));
+                let console_key = self.lockstep_console().map_or(0, |c| self.propr(c, "ConsoleKey").as_byte());
                 match binding.as_deref().and_then(talk_binding) {
+                    // The console's key: its line is this machine's too, never typed in the
+                    // shared console (the other player would see it typed).
+                    None if key == console_key && key != 0 && self.lockstep_chat_may_open(pc) => {
+                        line.open_console(!(0x70..=0x87).contains(&key));
+                        ChatEffect::Taken
+                    }
                     Some(team) if self.lockstep_chat_may_open(pc) => {
                         line.open(team);
                         ChatEffect::Taken
@@ -269,7 +315,17 @@ impl Vm {
         }
         if !taken {
             self.log.push(format!("Log: lockstep chat: \"{line}\" not taken"));
+        } else if let Some(r) = rank {
+            self.log.push(format!("Log: lockstep chat: player {} said a line", r + 1));
         }
+    }
+
+    /// This machine's open line is drawn in the view of `viewer`: the one its window shows, and
+    /// no other (the HUD is made with the view at each step, the frames present what it drew).
+    pub(crate) fn lockstep_chat_seen_in(&self, viewer: Option<ObjId>) -> bool {
+        let Some(l) = self.lockstep.as_ref().filter(|l| l.chat.open) else { return false };
+        let shown = l.shown_rank.or(l.local_rank).and_then(|r| self.coop.players.get(r)).copied();
+        viewer.is_some() && shown == viewer && !self.view_state_only
     }
 
     /// This machine's open line drawn on its own view by the console's code: the console is put

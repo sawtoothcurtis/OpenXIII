@@ -32,7 +32,8 @@ openxiii-assets = { path = "../openxiii-assets" }
 openxiii-vm = { path = "../openxiii-vm" }
 openxiii-hx = { path = "../openxiii-hx" }
 openxiii-mods = { path = "../openxiii-mods", optional = true }
-wgpu = "30"
+# "counters": the graphics memory of textures and buffers in the "memory:" log lines.
+wgpu = { version = "30", features = ["counters"] }
 winit = "0.30"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }

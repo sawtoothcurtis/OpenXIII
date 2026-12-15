@@ -243,11 +243,20 @@ impl Vm {
                     // one was asked).
                     let root = self.propr(this, "myRoot").as_object();
                     let from_pause = self.improved.video_menu.from_pause;
+                    // Lockstep co-op: the size the page's SETRES asks for, which the page made
+                    // again at once shows until that player's window has it (video_page_window).
+                    let chosen = self.video_menu_res_shown().filter(|_| self.lockstep.is_some() && self.improved.video_menu.res_kept.is_none());
                     let r = self.call_inner(f, this, args);
+                    if let Some((w, h)) = chosen.filter(|_| r.is_ok()) {
+                        self.video_page_window_asked((w as i32, h as i32));
+                    }
                     self.improved.video_menu.keep_sizes = false;
                     let closed = self.gui_local().and_then(|c| self.propr(c, "ActivePage").as_object()) != Some(this);
                     if let Some(root) = root.filter(|_| closed && r.is_ok()) {
-                        let wait = if self.pending_resize.is_some() || self.pending_display_mode.is_some() { 3 } else { 0 };
+                        // Lockstep co-op: at once, at this step on every machine (only the page's
+                        // player's own machine has a display change waiting).
+                        let display_change = self.pending_resize.is_some() || self.pending_display_mode.is_some();
+                        let wait = if display_change && self.lockstep.is_none() { 3 } else { 0 };
                         self.improved.video_menu.reopen = Some((root, from_pause, wait));
                         self.video_page_reopen_step();
                     }
@@ -483,6 +492,13 @@ impl Vm {
         self.improved.video_menu.after = old.get(at + 1..).unwrap_or(&[]).to_vec();
         self.video_menu_layout();
         self.video_menu_show();
+        crate::video_settings::journal(&format!(
+            "Video page made: window {w}x{h}, {} resolutions ({} original), shown {:?}, other player's: {}",
+            self.improved.video_menu.res_all.len(),
+            self.improved.video_menu.res_original.len(),
+            self.video_menu_res_shown(),
+            self.video_page_machine().is_some()
+        ));
     }
 
     /// The page's lines, laid out: Brightness, Gamma, Contrast, Graphics, Display, Resolution,
@@ -803,6 +819,12 @@ impl Vm {
     /// the display mode it asks for (Original has no borderless mode).
     fn video_menu_apply_graphics(&mut self) {
         if self.video_page_foreign() {
+            // What that player's machine writes, known here at the same step.
+            let m = self.improved.video_menu.clone();
+            self.video_page_machine_written(m.graphics_mode, m.custom.filter(|_| m.custom_changed), None, [None; 2]);
+            self.improved.video_menu.custom_changed = false;
+            let written = self.video_settings_now();
+            self.improved.video_menu.shown_settings = Some(written);
             return;
         }
         let m = self.improved.video_menu.clone();
@@ -930,6 +952,7 @@ impl Vm {
         // Lockstep co-op: the Video page of the other machine's player (made here too, as every
         // player's menus are) changes that machine's display settings, not this one's.
         if self.improved.video_menu.page.and_then(|p| self.page_owner(p)).is_some_and(|pc| self.lockstep_foreign(pc)) {
+            self.video_menu_apply_foreign();
             return;
         }
         let m = self.improved.video_menu.clone();
@@ -937,7 +960,7 @@ impl Vm {
             return;
         }
         let mode = self.video_menu_mode_shown();
-        crate::video_settings::journal(&format!("Video page: Enter, Graphics {:?}, display {mode:?}", m.graphics_mode));
+        crate::video_settings::journal(&format!("Video page: Enter, Graphics {:?}, display {mode:?}, resolution {:?}", m.graphics_mode, self.video_menu_res_shown()));
         // Borderless (its Resolution line greyed): the page's SETRES keeps the saved sizes.
         self.improved.video_menu.keep_sizes = m.res_kept.is_some();
         // The window's mode now, and the line's value when the page was shown.
@@ -981,6 +1004,54 @@ impl Vm {
         }
         self.improved.video_menu.custom_changed = false;
         self.video_menu_shown_now();
+    }
+}
+
+impl Vm {
+    /// Enter on the Video page of the other machine's player: what that machine writes (Graphics,
+    /// Custom's values, display mode, V-sync), taken as that player's settings at the same step
+    /// on this machine, and the page's own state as that machine leaves it.
+    fn video_menu_apply_foreign(&mut self) {
+        let m = self.improved.video_menu.clone();
+        if m.page.is_none() {
+            return;
+        }
+        self.improved.video_menu.keep_sizes = m.res_kept.is_some();
+        let shown = self.menu_fullscreen_mode();
+        let mode = self.video_menu_mode_shown().filter(|&x| x != shown && m.clamped.0.is_none());
+        let graphics_changed = self.video_menu_graphics_changed();
+        let vsync_changed = graphics_changed || self.combo_index(m.vsync) != m.shown_vsync;
+        let mut vsync = [None; 2];
+        if let Some(c) = m.vsync.filter(|_| vsync_changed) {
+            let mut choices = m.vsync_choices;
+            choices[usize::from(m.graphics_mode.improved())] = Some(VsyncMode::from_index(self.propr(c, "Index").as_int()));
+            vsync = choices;
+        }
+        let custom = m.custom.filter(|_| m.custom_changed && graphics_changed);
+        self.video_page_machine_written(m.graphics_mode, custom, mode, vsync);
+        self.improved.video_menu.custom_changed = false;
+        self.video_menu_shown_now();
+    }
+
+    /// The display settings of the other machine's player whose page is running, as their
+    /// machine writes them now.
+    fn video_page_machine_written(&mut self, graphics: GraphicsMode, custom: Option<Enhancements>, mode: Option<FullscreenMode>, vsync: [Option<VsyncMode>; 2]) {
+        let Some(rank) = self.lockstep.as_ref().and_then(|l| l.page_rank) else { return };
+        let Some(mut s) = self.video_page_machine().cloned() else { return };
+        s.graphics = GraphicsMode::ALL.iter().position(|&g| g == graphics).unwrap_or(0) as u8;
+        if let Some(c) = custom {
+            s.custom = Some(c.pack());
+        }
+        if let Some(mode) = mode {
+            s.borderless = mode == FullscreenMode::Borderless;
+            s.fullscreen = mode.is_fullscreen();
+        }
+        for (i, v) in vsync.into_iter().enumerate() {
+            if let Some(v) = v {
+                s.vsync[i] = v.index() as u8;
+            }
+        }
+        self.lockstep_set_machine(rank, s);
     }
 }
 

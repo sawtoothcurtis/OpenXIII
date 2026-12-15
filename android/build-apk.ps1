@@ -11,7 +11,8 @@
 # read from <tools>\build-apk.local.properties when that file exists (key=value lines: keystore,
 # keystore.password, key.alias, key.password). That file stays on your
 # machine; never commit it.
-# FFmpeg for the cutscenes: <tools>\ffmpeg\<abi>\libffmpeg.so (android/ffmpeg/build-ffmpeg-android.cmd);
+# FFmpeg for the cutscenes: <tools>\ffmpeg\<abi>\libffmpeg.so, or OXIII_FFMPEG_DIR\<abi>
+# (android/ffmpeg/build-ffmpeg-android.cmd);
 # when it is bundled, its LGPL license and source notice go into the APK (assets/licenses/ffmpeg).
 # Output: android\output\OpenXIII-0.1.apk
 $ErrorActionPreference = 'Stop'
@@ -54,6 +55,12 @@ Set-Item "env:CC_$t" (Join-Path $llvm "$triple$api-clang.cmd")
 Set-Item "env:CXX_$t" (Join-Path $llvm "$triple$api-clang++.cmd")
 Set-Item "env:AR_$t" (Join-Path $llvm 'llvm-ar.exe')
 Set-Item "env:CARGO_TARGET_$($t.ToUpper())_LINKER" (Join-Path $llvm "$triple$api-clang.cmd")
+# 16 KB pages: phones with Android 15 or later may use 16 KB memory pages, where a library whose
+# segments are only 4 KB aligned does not load. Aligned on 16 KB, it loads with 4 KB and 16 KB pages.
+$pageFlag = '-C link-arg=-Wl,-z,max-page-size=16384'
+$rustflags = "CARGO_TARGET_$($t.ToUpper())_RUSTFLAGS"
+$current = [Environment]::GetEnvironmentVariable($rustflags)
+if ($current -notmatch 'max-page-size') { Set-Item "env:$rustflags" (("$current $pageFlag").Trim()) }
 
 # 1. Game library (libopenxiii.so)
 Push-Location $repo
@@ -81,7 +88,8 @@ Copy-Item (Join-Path $target "$triple\release\libopenxiii.so") $jni -Force
 # and where to get its sources ship inside the APK with it.
 $notices = Join-Path $PSScriptRoot 'app\src\main\assets\licenses'
 if (Test-Path $notices) { Remove-Item $notices -Recurse -Force }
-$ffmpegDir = Join-Path $tools "ffmpeg\$abi"
+$ffmpegRoot = if ($env:OXIII_FFMPEG_DIR) { $env:OXIII_FFMPEG_DIR } else { Join-Path $tools 'ffmpeg' }
+$ffmpegDir = Join-Path $ffmpegRoot $abi
 $ffmpeg = Join-Path $ffmpegDir 'libffmpeg.so'
 if (Test-Path $ffmpeg) {
     $license = Join-Path $ffmpegDir 'COPYING.LGPLv2.1'
@@ -115,6 +123,15 @@ if ((EnvOr 'OXIII_IMPROVED') -eq '1') {
 $readelf = Join-Path $llvm 'llvm-readelf.exe'
 if ((& $readelf -d (Join-Path $jni 'libopenxiii.so')) -match 'libc\+\+_shared') {
     Copy-Item (Join-Path $ndk "toolchains\llvm\prebuilt\windows-x86_64\sysroot\usr\lib\$triple\libc++_shared.so") $jni -Force
+}
+# Every native file must have 16 KB aligned segments (see the 16 KB pages above). The game library
+# is built so here; an FFmpeg built before android/ffmpeg/build-ffmpeg-android.sh aligned it is
+# only reported: the APK then plays no cutscene on 16 KB phones.
+foreach ($so in Get-ChildItem $jni -Filter '*.so') {
+    $small = (& $readelf -lW $so.FullName) -match '^\s*LOAD\s' | Where-Object { [Convert]::ToInt64(($_ -split '\s+')[-1], 16) -lt 0x4000 }
+    if (-not $small) { continue }
+    if ($so.Name -eq 'libopenxiii.so') { throw "$($so.Name) is not 16 KB aligned" }
+    Write-Warning "$($so.Name) is not 16 KB aligned: rebuild it with android/ffmpeg/build-ffmpeg-android.cmd"
 }
 
 # 2. APK (the Classic app unless improved: android/app/build.gradle)

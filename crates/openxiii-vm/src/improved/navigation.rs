@@ -110,12 +110,11 @@ pub(crate) fn ladder_swim_accel(vm: &Vm, a: ObjId, accel: [f32; 3]) -> [f32; 3] 
 /// Improved build: the top of a ladder. When the climber pushes up near the ladder volume's top
 /// or a ledge stops them (Plage01's second pontoon ladder held the player under the deck for
 /// good, PRock01a's dropped them back on the ladder again and again), they carry on to the first
-/// floor found in front of the ladder, within two and a half heights above them and no more than
-/// one height above the ladder volume's top (a floor the ladder leads to, not a storey above a
-/// ceiling): up at the ladder's speed to the floor's height, then forward onto it at the same
-/// speed, one step a frame like the climb itself, so the view never jumps or drops
-/// (`ladder_exit_continue`, leaving the volume on the way included). Letting go of the forward
-/// key stops it; with no floor, nothing changes.
+/// floor the ladder leads to (`ladder_floor`), within two and a half heights above them: up at
+/// the ladder's speed to the floor's height, then forward onto it at the same speed, one step a
+/// frame like the climb itself, so the view never jumps or drops (`ladder_exit_continue`,
+/// leaving the volume on the way included). Letting go of the forward key stops it, except
+/// inside the ledge, which is always cleared; with no floor, nothing changes.
 pub(crate) fn ladder_top(vm: &mut Vm, a: ObjId, dt: f32, start: [f32; 3]) {
     use crate::physics::PHYS_LADDER;
     use crate::NativeField as Field;
@@ -151,7 +150,18 @@ pub(crate) fn ladder_top(vm: &mut Vm, a: ObjId, dt: f32, start: [f32; 3]) {
 pub(crate) fn ladder_exit_continue(vm: &mut Vm, a: ObjId, dt: f32) -> bool {
     use crate::NativeField as Field;
     let Some(exit) = vm.ladder_exits.remove(&a) else { return false };
-    if (vm.level_time - exit.2).abs() >= 0.5 || vm.native_prop(a, Field::Acceleration).as_vector() == [0.0; 3] {
+    if (vm.level_time - exit.2).abs() >= 0.5 || !ladder_assist(player_pawn(vm, a)) {
+        return false;
+    }
+    let loc = vm.native_prop(a, Field::Location).as_vector();
+    // Moved elsewhere meanwhile (a teleport, a cinematic): the exit is over.
+    let (h, r) = (vm.native_prop(a, Field::CollisionHeight).as_float(), vm.native_prop(a, Field::CollisionRadius).as_float());
+    let (dx, dy) = (exit.1[0] - loc[0], exit.1[1] - loc[1]);
+    if (dx * dx + dy * dy).sqrt() > 4.0 * r + 8.0 || !(-8.0..=2.5 * h + 8.0).contains(&(exit.1[2] - loc[2])) {
+        return false;
+    }
+    // Keys released: the climber stops, but never inside the ledge being cleared.
+    if vm.native_prop(a, Field::Acceleration).as_vector() == [0.0; 3] && ladder_place_free(vm, a, loc) {
         return false;
     }
     ladder_exit_step(vm, a, exit.0, exit.1, dt);
@@ -184,25 +194,72 @@ fn ladder_exit_step(vm: &mut Vm, a: ObjId, ladder: ObjId, target: [f32; 3], dt: 
 }
 
 /// The floor in front of a ladder that stops a climber at `loc`: where their cylinder rests on
-/// it (a little above, so it falls back on it), if there is one.
+/// it (a little above, so it falls back on it), if there is one. Only the floor at the ladder's
+/// top counts: its height is within one body (two half heights) below the ladder volume's top and
+/// half a body above it. At the foot of a ladder or halfway up, a pipe, a frame or the inside of
+/// a wall in front of the climber is not a way off. The climber must also fit there, with an open
+/// way to it (`ladder_way_open`).
 fn ladder_floor(vm: &Vm, a: ObjId, ladder: ObjId, loc: [f32; 3], look: [f32; 3]) -> Option<[f32; 3]> {
     use crate::physics::CheckResult;
     use crate::NativeField as Field;
     let (h, r) = (vm.native_prop(a, Field::CollisionHeight).as_float(), vm.native_prop(a, Field::CollisionRadius).as_float());
-    // Only a floor the ladder volume reaches: never through a ceiling to a storey above it.
     let (_, ladder_max) = vm.brush_box(ladder)?;
     let top = loc[2] + 2.5 * h;
     for d in [r + 4.0, 2.0 * r + 4.0, 3.0 * r + 4.0] {
         let (x, y) = (loc[0] + look[0] * d, loc[1] + look[1] * d);
         let mut hit = CheckResult::new(1.0);
         vm.single_line_check(&mut hit, Some(a), [x, y, loc[2]], [x, y, top], 0xdf, [r, r, h]);
-        if hit.time <= 0.0 || hit.time >= 1.0 || hit.normal[2] < 0.7 || hit.location[2] < loc[2] + 8.0 || hit.location[2] - h > ladder_max[2] + h {
+        let above = hit.location[2] - h - ladder_max[2];
+        if hit.time <= 0.0 || hit.time >= 1.0 || hit.normal[2] < 0.7 || hit.location[2] < loc[2] + 8.0 || above > h {
             continue;
         }
-        return Some([hit.location[0], hit.location[1], hit.location[2] + 2.0]);
+        let target = [hit.location[0], hit.location[1], hit.location[2] + 2.0];
+        if above < -2.0 * h || !ladder_place_free(vm, a, target) || !ladder_way_open(vm, a, loc, target) {
+            continue;
+        }
+        return Some(target);
     }
     None
 }
+
+/// Whether a climber at `loc` can be taken to `target`, up then across. Never through a mover (a
+/// closed hatch). The ledge above them is passed through when they fit above it and all the way
+/// across; a frame or rails around the ladder's top that the cylinder alone catches are passed
+/// when the opening is clear at every height of the body, and on the way up.
+fn ladder_way_open(vm: &Vm, a: ObjId, loc: [f32; 3], target: [f32; 3]) -> bool {
+    use crate::physics::CheckResult;
+    use crate::NativeField as Field;
+    let (h, r) = (vm.native_prop(a, Field::CollisionHeight).as_float(), vm.native_prop(a, Field::CollisionRadius).as_float());
+    let over = [loc[0], loc[1], target[2]];
+    let clear = |from: [f32; 3], to: [f32; 3], extent: [f32; 3]| vm.single_line_check(&mut CheckResult::new(1.0), Some(a), to, from, 0xdf, extent);
+    let fits = ladder_place_free(vm, a, over) && clear(over, target, [r - 1.0, r - 1.0, h - 1.0]);
+    let opening = || {
+        clear(loc, over, [0.0; 3])
+            && [-0.9, -0.5, 0.0, 0.5, 0.9].iter().all(|k| {
+                let z = target[2] + k * h;
+                clear([over[0], over[1], z], [target[0], target[1], z], [0.0; 3])
+            })
+    };
+    if !fits && !opening() {
+        return false;
+    }
+    let half = (over[2] - loc[2]) / 2.0;
+    let way_up = vm.multi_point_check([loc[0], loc[1], loc[2] + half], [r - 1.0, r - 1.0, h + half], 0xdf, false, true);
+    !way_up.iter().any(|c| c.actor.is_some_and(|o| vm.is_a(o, "Mover")))
+}
+
+/// Whether the climber's cylinder, a unit slimmer all round, is clear of the world and of any
+/// other actor that blocks it at `place`.
+fn ladder_place_free(vm: &Vm, a: ObjId, place: [f32; 3]) -> bool {
+    use crate::physics::CheckResult;
+    use crate::NativeField as Field;
+    let (h, r) = (vm.native_prop(a, Field::CollisionHeight).as_float() - 1.0, vm.native_prop(a, Field::CollisionRadius).as_float() - 1.0);
+    // The actors' point check uses the flags of the last trace: a short one, with the climb's.
+    let mut hit = CheckResult::new(1.0);
+    vm.single_line_check(&mut hit, Some(a), place, [place[0], place[1], place[2] + 0.5], 0xdf, [r, r, h]);
+    vm.multi_point_check(place, [r, r, h], 0xdf, true, true).iter().all(|c| c.actor.is_some_and(|o| o == a || vm.is_a(o, "Volume")))
+}
+
 /// Whether the ladder help applies to a pawn: the players' pawns.
 pub(crate) fn ladder_assist(player: bool) -> bool {
     player

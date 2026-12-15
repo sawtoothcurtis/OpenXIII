@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="keep_alive_channel">Partie en arrière-plan</string>
+    <string name="keep_alive_text">Partie gardée en mémoire. Touchez pour revenir.</string>
+</resources>

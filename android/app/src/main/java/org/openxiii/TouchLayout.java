@@ -62,7 +62,12 @@ public final class TouchLayout {
         WEAPON_NEXT("Weapon +", Type.WHEEL, 1,   52,  0.79f, 0.12f, true),
         MENU(      "Menu",     Type.KEY,   0x1B, 48,  0.06f, 0.11f, true),
         ENTER(     "Enter",    Type.KEY,   0x0D, 52,  0.94f, 0.12f, false),
-        WALK(      "Walk",     Type.KEY,   0xA0, 52,  0.06f, 0.45f, false);
+        WALK(      "Walk",     Type.KEY,   0xA0, 52,  0.06f, 0.45f, false),
+        // Multiplayer only (drawn while NativeInput.multiplayer() says so, always in edit mode):
+        // Scores shows the scoreboard, a second tap hides it (HUD.ShowScores, not F1); T opens the
+        // chat line (Talk), typed on the phone's keyboard (TextKeyboard).
+        SCORES(    "Scores",   Type.KEY,   0x70, 48,  0.635f, 0.12f, true),
+        CHAT(      "Chat",     Type.KEY,   0x54, 48,  0.57f, 0.12f, true);
 
         public final String label;
         public final Type type;
@@ -83,6 +88,11 @@ public final class TouchLayout {
 
         public boolean isStick() {
             return type == Type.STICK;
+        }
+
+        /** Only meaningful in a multiplayer game. */
+        public boolean multiplayerOnly() {
+            return this == SCORES || this == CHAT;
         }
     }
 
@@ -172,6 +182,7 @@ public final class TouchLayout {
             o.put("slideAim", buttonsAim);
             o.put("tapFire", tapFire);
             o.put("touchMode", touchMode);
+            o.put("mpButtons", true);
             JSONArray a = new JSONArray();
             for (Control c : controls) {
                 JSONObject j = new JSONObject();
@@ -220,6 +231,13 @@ public final class TouchLayout {
                         clamp((float) j.getDouble("y"), 0f, 1f),
                         clamp((float) j.getDouble("scale"), MIN_SCALE, MAX_SCALE)));
             }
+            // Saved before the multiplayer buttons existed: added once at their default places
+            // (hidden later by the player, they stay hidden).
+            if (!o.optBoolean("mpButtons", false)) {
+                for (Kind k : Kind.values()) {
+                    if (k.multiplayerOnly() && k.defShown && l.find(k) == null) l.add(k);
+                }
+            }
             return l;
         } catch (JSONException e) {
             return null;
@@ -235,6 +253,16 @@ public final class TouchLayout {
         File dir = ctx.getExternalFilesDir(null);
         if (dir == null) return null;
         dir.mkdirs();
+        return new File(dir, LAYOUT_FILE);
+    }
+
+    /**
+     * The copy in the shared OpenXIII folder (that of Mods), which every phone shows over USB.
+     * Null without access to shared storage.
+     */
+    private static File sharedFile() {
+        File dir = new File(android.os.Environment.getExternalStorageDirectory(), "OpenXIII");
+        if (!dir.isDirectory() && !dir.mkdirs()) return null;
         return new File(dir, LAYOUT_FILE);
     }
 
@@ -267,19 +295,25 @@ public final class TouchLayout {
      */
     public static TouchLayout load(Context ctx) {
         File f = layoutFile(ctx);
+        File shared = sharedFile();
         TouchLayout fromFile = fromJson(readFile(f));
+        TouchLayout fromShared = fromJson(readFile(shared));
+        // The shared copy wins when it is newer (a player who edited it by hand sees the change).
+        if (fromShared != null && (fromFile == null || shared.lastModified() > f.lastModified())) return fromShared;
         if (fromFile != null) return fromFile;
         String s = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAYOUT, null);
         TouchLayout l = s == null ? null : fromJson(s);
         if (l == null) return defaults();
         writeFile(f, l.toJson());
+        writeFile(shared, l.toJson());
         return l;
     }
 
-    /** Saves to the layout file and, as a backup, to the private preferences. */
+    /** Saves to the layout file, its shared copy and, as a backup, to the private preferences. */
     public void save(Context ctx) {
         String json = toJson();
         writeFile(layoutFile(ctx), json);
+        writeFile(sharedFile(), json);
         SharedPreferences.Editor e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
         e.putString(KEY_LAYOUT, json);
         e.apply();

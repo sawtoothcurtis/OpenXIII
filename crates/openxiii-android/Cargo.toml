@@ -35,7 +35,8 @@ openxiii-hx = { path = "../openxiii-hx" }
 openxiii-script = { path = "../openxiii-script" }
 openxiii-math = { path = "../openxiii-math" }
 openxiii-mods = { path = "../openxiii-mods", optional = true }
-wgpu = "30"
+# "counters": the graphics memory of textures and buffers in the "memory:" log lines.
+wgpu = { version = "30", features = ["counters"] }
 winit = { version = "0.30", features = ["android-game-activity"] }
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -44,10 +45,13 @@ rodio = { version = "=0.20.1", default-features = false }
 gilrs = "0.11"
 rustc-hash = "2"
 log = "0.4"
+# Same allocator as on Windows: the game creates and frees many small values every frame.
+mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }
 
 [profile.release]
 debug = "line-tables-only"
 
-# Same patched wgpu-hal as the PC (../../Cargo.toml): this package has its own workspace.
+# Same patched wgpu-hal and wgpu-core as the PC (../../Cargo.toml): this package has its own workspace.
 [patch.crates-io]
 wgpu-hal = { path = "../../vendor/wgpu-hal" }
+wgpu-core = { path = "../../vendor/wgpu-core" }

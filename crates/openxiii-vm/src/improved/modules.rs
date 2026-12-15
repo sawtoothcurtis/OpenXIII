@@ -46,6 +46,12 @@ pub mod select_level_page;
 pub mod coop_page;
 #[path = "../net/multi_join.rs"]
 pub mod multi_join;
+/// Improved build only: the network co-op lobby in the menus and on the character screen.
+#[path = "../net/lobby_hooks.rs"]
+pub mod lobby_hooks;
+/// Improved build only: the host's screen shown to its guest in the lobby.
+#[path = "../net/lockstep_lobby_screen.rs"]
+pub mod lockstep_lobby_screen;
 /// Improved build only: the co-op character screen (a paused level, a fixed camera per player).
 #[path = "../gui/character_screen.rs"]
 pub mod character_screen;

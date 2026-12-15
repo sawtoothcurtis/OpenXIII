@@ -1,7 +1,7 @@
 # Co-op: starting place of the second player, per map start or checkpoint.
 # map	portal	first_x	first_y	first_z	second_x	second_y	second_z	pitch	yaw	roll	crouched
 Plage00	PlayerStart	8960.0	2095.6	754.5	9070.1	2036.4	771.0	63745	-29289	0	0
-Plage01	teleporte_apres_lit	-655.9	-831.9	1268.0	-660.9	-1030.5	1237.8	1329	72776	0	1
+Plage01	teleporte_apres_lit	-655.9	-831.9	1268.0	-660.9	-1030.5	1269.0	1329	72776	0	0
 Banque01	PlayerStart	144.0	-828.2	113.0	213.6	-824.0	110.0	65508	179886	0	0
 Banque01	Teleporter_otage	-2622.0	5.0	1092.0	-2647.4	-63.8	1089.0	65495	196808	0	0
 Amos01	Sauvegarde1_teleporter	805.1	283.9	212.0	878.4	215.8	209.0	65274	-96271	0	0

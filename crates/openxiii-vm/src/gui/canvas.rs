@@ -450,7 +450,7 @@ impl Vm {
         ansi(text).iter().map(|&ch| ftol(char_size(&f, ch).0 as f32 + space_x)).sum::<i32>() as f32
     }
 
-    fn canvas_font(&self, c: ObjId) -> Option<String> {
+    pub(crate) fn canvas_font(&self, c: ObjId) -> Option<String> {
         Self::font_path(self.propr(c, "Font"))
     }
 
@@ -687,16 +687,30 @@ impl Vm {
         }
     }
 
+    /// A text given to a canvas native (to draw or measure): in a lockstep session, while this
+    /// machine's own player's view is drawn, in the language of this machine's copy of the game
+    /// (`lockstep_menu_text`), so it is laid out as that language's game lays it out (centred
+    /// menu lines). The game itself never reads these sizes. Outside a session: as it is.
+    fn canvas_text(&mut self, text: &Value) -> Vec<u8> {
+        let text = text.as_name();
+        if self.lockstep.is_some() {
+            if let Some(local) = self.lockstep_menu_text(&text) {
+                return ansi(&local);
+            }
+        }
+        ansi(&text)
+    }
+
     /// Text of a font at (x, y) + (OrgX, OrgY), one page cell per
     /// character in the FCanvasUtil of its page (flushed at 100 vertices, then all of them in page
     /// order); `clip`: clipping at ClipX / ClipY; `hotkey`: "&" underlines the next
     /// character. Returns the advance in pixels.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_string(&mut self, c: ObjId, font: &str, x: i32, y: i32, text: &[u8], color: [u8; 4], clip: bool, hotkey: bool) -> i32 {
-        // Lockstep co-op, this machine's player's own view: a menu text drawn in this machine's
-        // language (lockstep.rs, lockstep_menu_text). Only its letters change: the pen's advance
-        // and every size the script reads stay the session's text's, so the game stays the same
-        // on both machines. Nothing changes outside a session.
+        // Lockstep co-op, this machine's player's own view: a text the game draws itself (not
+        // given to a canvas native, `canvas_text`) in this machine's language (lockstep.rs,
+        // lockstep_menu_text). Only its letters change: the pen's advance stays the session's
+        // text's. Nothing changes outside a session.
         if self.lockstep.is_some() {
             let shown: String = text.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
             if let Some(local) = self.lockstep_menu_text(&shown) {
@@ -920,7 +934,7 @@ impl Vm {
         let _ = self.wrapped_print(c, true, Some(font), false, text);
     }
 
-    fn wrapped_print(&mut self, c: ObjId, draw: bool, font: Option<&str>, center: bool, text: &[u8]) -> (i32, i32) {
+    pub(crate) fn wrapped_print(&mut self, c: ObjId, draw: bool, font: Option<&str>, center: bool, text: &[u8]) -> (i32, i32) {
         if self.cf(c, "ClipX") < 0.0 || self.cf(c, "ClipY") < 0.0 {
             return (0, 0);
         }
@@ -1407,7 +1421,7 @@ impl Vm {
             }
             // UCanvas::execStrLen.
             "StrLen" => {
-                let text = ansi(&args[0].as_name());
+                let text = self.canvas_text(&args[0]);
                 let (sx, sy) = (ftol(self.cf(c, "CurX")), ftol(self.cf(c, "CurY")));
                 self.set_cf(c, "CurX", 0.0);
                 self.set_cf(c, "CurY", 0.0);
@@ -1428,7 +1442,7 @@ impl Vm {
                     return Some(Value::Void);
                 };
                 let (mut xl, mut yl) = (0i32, 0i32);
-                for ch in ansi(&args[0].as_name()) {
+                for ch in self.canvas_text(&args[0]) {
                     let (w, h) = char_size(&font, ch);
                     xl += w;
                     if yl < h {
@@ -1443,7 +1457,10 @@ impl Vm {
             }
             // UCanvas::execDrawText.
             "DrawText" => {
-                let text = ansi(&args[0].as_name());
+                let text = self.canvas_text(&args[0]);
+                // Lockstep co-op: an objective's text measured, this machine's drawn instead
+                // (lockstep_objectives.rs).
+                let shown = !(self.lockstep.is_some() && self.lockstep_objective_text(c, &args[0].as_name()));
                 let cr = if given(1) { args[1].as_bool() } else { true };
                 let Some(font) = self.canvas_font(c) else {
                     self.warn("DrawText: No font".to_string());
@@ -1454,7 +1471,7 @@ impl Vm {
                 let style = self.canvas_style(c);
                 if style != 0 {
                     let center = self.pb(c, "bCenter");
-                    if self.pb(c, "bTextShadow") {
+                    if shown && self.pb(c, "bTextShadow") {
                         let (ox, oy) = (self.cf(c, "CurX"), self.cf(c, "CurY"));
                         let color = self.prop(c, "DrawColor");
                         self.set_cf(c, "CurX", ox + 1.0);
@@ -1467,7 +1484,7 @@ impl Vm {
                         self.set_cf(c, "CurX", ox);
                         self.set_cf(c, "CurY", oy);
                     }
-                    (xl, yl) = self.wrapped_print(c, true, Some(&font), center, &text);
+                    (xl, yl) = self.wrapped_print(c, shown, Some(&font), center, &text);
                 }
                 let cx = self.cf(c, "CurX");
                 self.set_cf(c, "CurX", xl as f32 + cx);
@@ -1484,7 +1501,7 @@ impl Vm {
             }
             // UCanvas::execDrawTextClipped.
             "DrawTextClipped" => {
-                let text = ansi(&args[0].as_name());
+                let text = self.canvas_text(&args[0]);
                 let hotkey = given(1) && args[1].as_bool();
                 let Some(font) = self.canvas_font(c) else {
                     self.warn("DrawTextClipped: No font".to_string());
@@ -1520,12 +1537,15 @@ impl Vm {
                     return Some(Value::Void);
                 }
                 let (xl, yl) = (f(1), f(2));
+                // Lockstep co-op: an objective's box drawn for this machine's text
+                // (lockstep_objectives.rs).
+                let (dy, yl_drawn, drawn) = if self.lockstep.is_some() { self.lockstep_objective_tile(yl) } else { (0.0, yl, true) };
                 // Mods build: the tracer of a weapon held with a FirstPersonModel ends at that
                 // model's muzzle (mod_weapons.rs).
                 #[cfg(feature = "mods")]
                 let (xl, yl) = self.mod_tracer_size(c, &args[0], xl, yl);
-                if self.canvas_style(c) != 0 {
-                    let (x, y) = (self.cf(c, "CurX") + self.cf(c, "OrgX"), self.cf(c, "CurY") + self.cf(c, "OrgY"));
+                if self.canvas_style(c) != 0 && drawn {
+                    let (x, y) = (self.cf(c, "CurX") + self.cf(c, "OrgX"), self.cf(c, "CurY") + self.cf(c, "OrgY") + dy);
                     let z = self.cf(c, "Z");
                     let mat = args[0].clone();
                     // Mods build: the HUD icon of a mod's new weapon instead of its slot's tile
@@ -1539,7 +1559,7 @@ impl Vm {
                         self.set_cf(c, "CurYL", if cyl < yl { yl } else { cyl });
                         return Some(Value::Void);
                     }
-                    self.canvas_draw_tile(c, &mat, x, y, xl, yl, f(3), f(4), f(5), f(6), z, fplane(k), [0.0; 4]);
+                    self.canvas_draw_tile(c, &mat, x, y, xl, yl_drawn, f(3), f(4), f(5), f(6), z, fplane(k), [0.0; 4]);
                 }
                 let (sx, cx) = (self.cf(c, "SpaceX"), self.cf(c, "CurX"));
                 self.set_cf(c, "CurX", sx + cx + xl);
@@ -2055,11 +2075,19 @@ impl Vm {
         let saved_order = std::mem::take(&mut self.translucent_order);
         let saved_light_passes = std::mem::take(&mut self.display.scene_light_passes);
         let source_start = self.display.canvas_source_draws.len();
+        let unseen = self.lockstep_target_unseen(material);
+        let state_only = self.view_state_only;
+        let saved_state_only = std::mem::replace(&mut self.view_state_only, unseen || state_only);
         self.render_scene(&node);
+        self.view_state_only = saved_state_only;
         let secondary_light_passes = std::mem::replace(&mut self.display.scene_light_passes, saved_light_passes);
         self.translucent_order = saved_order;
         let drawn = std::mem::replace(&mut self.rendered, saved_rendered);
         self.target_rendered.extend(drawn);
+        if unseen {
+            self.display.canvas_source_draws.truncate(source_start);
+            return;
+        }
         let mut passes = secondary_light_passes;
         let sources: Vec<_> = self.display.canvas_source_draws.drain(source_start..).collect();
         if !sources.is_empty() {
@@ -2075,7 +2103,7 @@ impl Vm {
     /// viewport's player sees it in solo: otherwise the first player would be the viewer and the
     /// other player's own body would be drawn in front of their full-screen panel camera
     /// (CWndFullScreen at the player's eye). None outside split screen: the engine's rule.
-    fn split_target_viewer(&self, material: ObjId) -> Option<ObjId> {
+    pub(crate) fn split_target_viewer(&self, material: ObjId) -> Option<ObjId> {
         if !self.local_split() {
             return None;
         }

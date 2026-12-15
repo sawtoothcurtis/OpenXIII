@@ -29,9 +29,11 @@ import android.widget.TextView;
  * PC keyboard can type in it. The text typed is sent to the game as the PC's typed characters
  * (WM_CHAR, XIIIEditCtrl.InternalOnKeyType) and Backspace and Enter keys
  * (XIIIEditCtrl.InternalOnKeyEvent): the game keeps its own rules (allowed characters, length).
- * Only the menus: nothing while playing, except the game's console opened from the Edit panel
- * (TouchControls), which is typed into the same way; its line and the recent lines, to recall
- * one with a tap, are shown above the keyboard (the game draws the line under it).
+ * Only the menus: nothing while playing, except the game's console, opened from the Edit panel
+ * or as the multiplayer chat line by the Chat button (TouchControls), which is typed into the
+ * same way; its line and the recent lines, to recall one with a tap, are shown above the
+ * keyboard (the game draws the line under it). In a team game, the chat line's bar has an
+ * All / Team switch.
  */
 final class TextKeyboard extends View {
     private final InputMethodManager imm;
@@ -50,8 +52,17 @@ final class TextKeyboard extends View {
     private final TextView barLine;
     /** NativeInput.consoleHistory() the recall buttons were made from. */
     private String barHistory = "";
+    /** Chat line in a team game: says it to everyone ("Say ") or to the team ("TeamSay "). */
+    private final Button teamSwitch;
+    private static final String SAY = "Say ", TEAM_SAY = "TeamSay ";
     /** Keyboard closed by the player (Back) or by Enter: opened again by a tap. */
     private boolean dismissed;
+    /** The keyboard asked by show() has not been on screen yet (Android may ignore the request:
+     * another view or window has the typing at that moment): asked again at each poll. */
+    private boolean awaited;
+    /** Requests left for this opening. */
+    private int tries;
+    private static final int TRIES = 25;
 
     TextKeyboard(Context context) {
         super(context);
@@ -73,6 +84,17 @@ final class TextKeyboard extends View {
         barLine.setTextSize(15);
         barLine.setPadding(pad, 0, 2 * pad, 0);
         barLine.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        teamSwitch = new Button(context);
+        teamSwitch.setAllCaps(false);
+        teamSwitch.setTextSize(13);
+        teamSwitch.setMinWidth(0);
+        teamSwitch.setMinimumWidth(0);
+        teamSwitch.setPadding(Math.round(10 * density), 0, Math.round(10 * density), 0);
+        // The keyboard keeps the focus (a focused button would take the typing away).
+        teamSwitch.setFocusable(false);
+        teamSwitch.setOnClickListener(v -> switchTeam());
+        teamSwitch.setVisibility(GONE);
+        barRow.addView(teamSwitch);
         barRow.addView(barLine, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.MATCH_PARENT));
         bar = new HorizontalScrollView(context);
@@ -112,6 +134,45 @@ final class TextKeyboard extends View {
         hide();
     }
 
+    /** The All / Team switch: shown for a chat line ("Say " or "TeamSay ") in a team game. */
+    private void updateTeamSwitch(String line) {
+        boolean team = line.startsWith(TEAM_SAY);
+        int kind;
+        try {
+            kind = NativeInput.multiplayer();
+        } catch (UnsatisfiedLinkError e) {
+            kind = 0;
+        }
+        boolean shown = kind == 2 && (team || line.startsWith(SAY));
+        teamSwitch.setVisibility(shown ? VISIBLE : GONE);
+        if (shown) teamSwitch.setText(team ? "To: Team  \u21C4" : "To: All  \u21C4");
+    }
+
+    /**
+     * The switch tapped: the line said to the other side, what was typed kept. The game changes
+     * its line itself (NativeInput.chatTeam): retyped through Backspaces and characters, the
+     * line came out mixed, the two not reaching the console in the order sent.
+     */
+    private void switchTeam() {
+        if (field != CONSOLE) return;
+        String now = editable.toString();
+        String next;
+        if (now.startsWith(TEAM_SAY)) next = SAY + now.substring(TEAM_SAY.length());
+        else if (now.startsWith(SAY)) next = TEAM_SAY + now.substring(SAY.length());
+        else return;
+        NativeInput.chatTeam(next.startsWith(TEAM_SAY));
+        if (dismissed || !imeVisible()) {
+            dismissed = false;
+            show();
+        }
+        reset(next);
+        barLine.setText("> " + next + "_");
+        updateTeamSwitch(next);
+        handler.removeCallbacks(check);
+        handler.postDelayed(check, 300);
+        imm.restartInput(this);
+    }
+
     /** A recall button: its line replaces the console's, ready to be sent with Enter or edited. */
     private void recall(String line) {
         if (field != CONSOLE) return;
@@ -130,11 +191,14 @@ final class TextKeyboard extends View {
 
     /** The bar shows the game's line and a button per recent line. */
     private void updateBar() {
-        barLine.setText("> " + NativeInput.consoleText() + "_");
+        String typed = NativeInput.consoleText();
+        barLine.setText("> " + typed + "_");
+        updateTeamSwitch(typed);
         String history = NativeInput.consoleHistory();
         if (history.equals(barHistory)) return;
         barHistory = history;
-        barRow.removeViews(1, barRow.getChildCount() - 1);
+        // The team switch and the line stay; the recall buttons are made again.
+        barRow.removeViews(2, barRow.getChildCount() - 2);
         if (history.isEmpty()) return;
         float density = getResources().getDisplayMetrics().density;
         for (String line : history.split("\n")) {
@@ -156,7 +220,10 @@ final class TextKeyboard extends View {
     void poll() {
         int f = gameField();
         if (f == CONSOLE) updateBar();
-        if (f == field) return;
+        if (f == field) {
+            if (f != 0) keepShown();
+            return;
+        }
         field = f;
         dismissed = false;
         if (f == 0) {
@@ -164,6 +231,38 @@ final class TextKeyboard extends View {
         } else {
             show();
         }
+    }
+
+    /** The field is still open: the keyboard asked for and never seen is asked again; one that
+     * was on screen and left (its own button) was closed by the player. */
+    private void keepShown() {
+        if (dismissed || android.os.Build.VERSION.SDK_INT < 30) return;
+        if (imeVisible()) {
+            if (awaited && tries < TRIES) android.util.Log.i("OpenXIII", "keyboard: on screen after " + (TRIES - tries + 1) + " requests");
+            awaited = false;
+        } else if (!awaited) {
+            dismissed = true;
+        } else if (tries > 0) {
+            tries--;
+            // Given the typing anew, as if it never had it.
+            clearFocus();
+            ask();
+        }
+    }
+
+    /** The Chat button: the line opens, and its keyboard with it, whatever became of the line
+     * opened before (still open with its keyboard closed, or sent a moment ago). */
+    void openChat() {
+        NativeInput.openConsole();
+        if (field == CONSOLE) {
+            dismissed = false;
+            show();
+        }
+    }
+
+    /** The console's line has its keyboard on screen (or is about to): no Chat button. */
+    boolean consoleServed() {
+        return field == CONSOLE && !dismissed;
     }
 
     /** A finger lifted on the screen: on the text field again, the keyboard comes back. */
@@ -192,9 +291,18 @@ final class TextKeyboard extends View {
             updateBar();
             bar.setVisibility(VISIBLE);
         }
-        requestFocus();
+        awaited = true;
+        tries = TRIES;
+        ask();
+    }
+
+    private void ask() {
+        boolean focus = requestFocus();
         imm.restartInput(this);
-        imm.showSoftInput(this, 0);
+        boolean taken = imm.showSoftInput(this, 0);
+        if (!focus || !taken) {
+            android.util.Log.i("OpenXIII", "keyboard: not given (focus " + focus + ", window " + hasWindowFocus() + ", active " + imm.isActive(this) + ")");
+        }
     }
 
     private void hide() {

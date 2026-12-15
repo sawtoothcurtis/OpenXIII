@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- The game's process kept alive while the player is on the home screen (GameKeepAlive). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="false" />
@@ -52,5 +55,17 @@
             android:theme="@style/Theme.OpenXIII.Game">
             <meta-data android:name="android.app.lib_name" android:value="openxiii" />
         </activity>
+
+        <!-- Same process as the game, which it keeps alive while in the background. -->
+        <service
+            android:name=".GameKeepAlive"
+            android:process=":game"
+            android:exported="false"
+            android:stopWithTask="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a game in progress in memory while the player is on the home screen or in another app, so that coming back resumes the same game instead of restarting it." />
+        </service>
     </application>
 </manifest>

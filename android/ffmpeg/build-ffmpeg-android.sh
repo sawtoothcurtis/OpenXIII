@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds libffmpeg.so (arm64-v8a) for the OpenXIII APK: a tiny ffmpeg that only reads the game's
+# Builds libffmpeg.so (arm64-v8a, or x86_64 with OXIII_ABI=x86_64 for the emulator) for the OpenXIII APK: a tiny ffmpeg that only reads the game's
 # .bik videos (RGB565 frames, PCM audio), LGPL like the PC ffmpeg.exe (build-pc-reference.sh).
 # Uses the NDK already installed in the Android
 # tools folder and the verified sources of the work folder (ffmpeg-7.1.2, SHA-256
@@ -8,8 +8,9 @@
 # (same default as android/build-apk.ps1).
 # Work folder (sources tarball, extracted sources, build objects): OXIII_FFMPEG_WORK, default:
 # OpenXIII-build/ffmpeg-android next to the repository.
-# Output: <tools>/ffmpeg/arm64-v8a/libffmpeg.so, which android/build-apk.ps1 copies into the
-# APK on its own (jniLibs\arm64-v8a).
+# Output: <tools>/ffmpeg/<abi>/libffmpeg.so (or OXIII_FFMPEG_OUT/<abi>), which android/build-apk.ps1
+# copies into the APK on its own (jniLibs\<abi>).
+# Linked with 16 KB aligned segments: it also starts on phones with 16 KB memory pages (Android 15+).
 # --configure-only: only checks the configure step (about one minute).
 set -euo pipefail
 
@@ -18,15 +19,22 @@ WORK=${OXIII_FFMPEG_WORK:-$(dirname "$REPO")/OpenXIII-build/ffmpeg-android}
 SRC=$WORK/ffmpeg-7.1.2
 TOOLS=${OXIII_TOOLS:-$(dirname "$REPO")/OpenXIII-android-tools}
 API=26
-TRIPLE=aarch64-linux-android
+ABI=${OXIII_ABI:-arm64-v8a}
+case "$ABI" in
+    arm64-v8a) TRIPLE=aarch64-linux-android; ARCH=aarch64; ASM= ;;
+    # The x86 assembly needs nasm: the emulator build goes without it.
+    x86_64) TRIPLE=x86_64-linux-android; ARCH=x86_64; ASM=--disable-x86asm ;;
+    *) echo "Unknown OXIII_ABI: $ABI (arm64-v8a or x86_64)"; exit 1 ;;
+esac
 NDK=$(ls -d "$TOOLS"/sdk/ndk/* | sort | tail -1)
 BIN=$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin
 # MSYS2 make (the NDK's make.exe is a Windows program that does not understand configure's
 # /d/... paths). The script runs in MSYS2 UCRT64 (see the .cmd).
 MAKE=/usr/bin/make
 [ -x "$MAKE" ] || { echo "make not found: run this script through build-ffmpeg-android.cmd (MSYS2)."; exit 1; }
-BUILD_DIR=$WORK/obj-arm64
-OUT=$TOOLS/ffmpeg/arm64-v8a
+BUILD_DIR=$WORK/obj-$ABI
+[ "$ABI" = arm64-v8a ] && BUILD_DIR=$WORK/obj-arm64
+OUT=${OXIII_FFMPEG_OUT:-$TOOLS/ffmpeg}/$ABI
 # Host compiler (small tools run on the PC during the build): MSYS2 UCRT64 gcc, already used
 # for the PC ffmpeg.exe; Git Bash has none.
 HOST=/ucrt64/bin
@@ -41,10 +49,10 @@ rm -rf "$BUILD_DIR"; mkdir -p "$BUILD_DIR"; cd "$BUILD_DIR"
 
 echo "1/3 Configure..."
 if ! "$SRC/configure" \
-    --target-os=android --arch=aarch64 --enable-cross-compile --host-cc="$HOST/gcc.exe" \
+    --target-os=android --arch=$ARCH $ASM --enable-cross-compile --host-cc="$HOST/gcc.exe" \
     --cc="$BIN/clang.exe" --cxx="$BIN/clang++.exe" --ld="$BIN/clang.exe" \
     --ar="$BIN/llvm-ar.exe" --nm="$BIN/llvm-nm.exe" --ranlib="$BIN/llvm-ranlib.exe" --strip="$BIN/llvm-strip.exe" \
-    --extra-cflags="--target=$TRIPLE$API -fPIE" --extra-ldflags="--target=$TRIPLE$API -pie" \
+    --extra-cflags="--target=$TRIPLE$API -fPIE" --extra-ldflags="--target=$TRIPLE$API -pie -Wl,-z,max-page-size=16384" \
     --enable-static --disable-shared --enable-small --disable-debug --disable-doc \
     --disable-autodetect --disable-network --disable-avdevice --disable-postproc \
     --disable-ffplay --disable-ffprobe --enable-ffmpeg \

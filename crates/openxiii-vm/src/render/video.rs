@@ -379,6 +379,9 @@ impl Vm {
     /// 24- or 32-bit modes (R8G8B8, A8R8G8B8, X8R8G8B8) in 4:3, from 640 × 480
     /// to 1600 × 1200, without duplicates, in the adapter's order.
     pub fn available_res(&self) -> Vec<(u32, u32)> {
+        if let Some(m) = self.video_page_machine() {
+            return available_res_of(&m.display_modes);
+        }
         available_res_of(&self.display_modes)
     }
 
@@ -433,6 +436,13 @@ impl Vm {
         if !matches!(name, "Open" | "Play" | "Stop" | "Pause" | "Resume" | "SetSoundVolume" | "SetSoundTrack" | "GetStatus") || !self.is_a(this, "VideoPlayer")
         {
             return None;
+        }
+        // Improved build: the Continue page's New game video while hosting over the network is
+        // the network New game (coop_page.rs).
+        if matches!(name, "Open" | "Play") {
+            if let Some(v) = self.coop_continue_video(name) {
+                return Some(v);
+            }
         }
         let int_arg = |a: &[Value]| a.first().map(|a| a.as_int()).unwrap_or(0);
         Some(match name {

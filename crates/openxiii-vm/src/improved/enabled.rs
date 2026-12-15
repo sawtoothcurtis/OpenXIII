@@ -37,6 +37,8 @@ pub(crate) struct State {
     pub(crate) menu_boxes: crate::menu_boxes::MenuBoxes,
     /// Improved build only: the co-op character screen (character_screen.rs).
     pub(crate) character_screen: crate::character_screen::Screen,
+    /// Improved build only: the network co-op lobby (lobby_hooks.rs).
+    pub(crate) lobby: crate::lobby_hooks::LobbyHooks,
     /// Improved build only: co-op players' vests and helmets fitted to their body (coop_armor.rs).
     pub(crate) coop_armor: crate::coop_armor::State,
     /// Improved build only: carried corpses seen by the other co-op players (coop_carry.rs).

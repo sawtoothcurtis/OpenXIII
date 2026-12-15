@@ -18,7 +18,15 @@ A page opens in your web browser:
   - the model is shown in 3D: left drag turns it, right drag moves it, the wheel zooms,
     double click recentres it; Textures and Wireframe switch on and off;
   - characters: pick an animation in the list to play it (Play/Pause, timeline), and tick
-    the animations to export with "Animations to export";
+    the animations to export with "Animations to export"; its search box shows only the
+    animations whose name holds the words typed ("walk", "jones walk"...), and All / None
+    tick or untick only the animations shown;
+  - "Axes + grid" shows the axes through the model's origin, X red, Y green, Z blue (brighter
+    on the positive side), a grid on the X-Y plane (the ground) and a small compass in the
+    corner. The view list switches between Perspective and flat Top (X-Y), Front (X-Z) and
+    Side (Y-Z) views. "XIIIEd axes" names the axes as the game and XIIIEd have them; "Blender
+    axes" as Blender shows an OBJ, GLB, glTF or FBX exported here (Blender's Y is the game's
+    Y the other way round; X and Z are the same);
   - choose the format, then "Export this model" or "Export the whole file".
 
 The files go to the "Exports" folder next to XIIIModels.exe. Keep the black window open while

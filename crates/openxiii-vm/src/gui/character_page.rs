@@ -28,6 +28,8 @@ pub enum Hit {
     VariantPrev,
     Variant,
     Confirm,
+    /// The help bar's back item (back, or taking the confirmation back): a finger has no Escape.
+    Back,
 }
 
 /// Half the height of a character of the roster (Unreal units), for the camera's field of view.
@@ -395,6 +397,10 @@ impl Vm {
                             }
                             return Ok(r);
                         }
+                        // Network co-op lobby: the other machine's page is never driven here; a
+                        // gamepad given to the second view is this player's too.
+                        let remote = self.lobby_remote_page(p);
+                        let p = if remote { 0 } else { p };
                         // Press, and repeat for the arrows (held down).
                         if state == 1 || (state == 2 && matches!(key, 0x25..=0x28)) {
                             self.character_page_key(p, key);
@@ -402,7 +408,7 @@ impl Vm {
                         // A click while the cursor is over something else than the focused control:
                         // UGUIController::NativeKeyEvent looks under the cursor and
                         // passes the click on as no key (0), its release only. It is the click.
-                        if converted_click(key, state) {
+                        if converted_click(key, state) && !remote {
                             self.character_page_key(p, 0x01);
                         }
                         Ok(Ok((Value::Bool(true), outs)))
@@ -441,6 +447,7 @@ impl Vm {
                 Some(Hit::VariantPrev) => PageKey::VariantPrev,
                 Some(Hit::Variant) => PageKey::Variant,
                 Some(Hit::Confirm) => PageKey::Confirm,
+                Some(Hit::Back) => PageKey::Back,
                 None => return,
             },
             _ => return,
@@ -530,9 +537,12 @@ impl Vm {
         let shown = self.improved.character_screen.shown.clone();
         let mut choices = last_choices();
         for (i, c) in shown.iter().enumerate().take(2) {
-            choices[i] = *c;
+            // Not the other machine's player: they keep their own last choice.
+            if !self.lobby_remote_page(i) {
+                choices[i] = *c;
+            }
         }
-        self.coop_take_characters(choices, shown.len());
+        self.coop_take_characters(choices, if self.lobby_remote_page(1) { 1 } else { shown.len() });
         self.log.push(format!("Log: Character screen: everyone ready ({})", shown.iter().map(|c| c.code()).collect::<Vec<_>>().join(", ")));
         self.improved.character_screen.go = true;
     }
@@ -561,13 +571,17 @@ impl Vm {
         }
     }
 
-    /// Continue or Load from the Co-op page: the characters of the slot just read (coop_save.rs),
+    /// Continue or Load from the Co-op page in split screen: the characters of the slot just read (coop_save.rs),
     /// otherwise the ones last chosen in co-op, are taken again and the travel goes without the
     /// screen. False when there are none (the screen is shown, as for a new game).
     fn coop_resume_characters(&mut self, r: &crate::travel::TravelRequest) -> bool {
         let slot = self.improved.character_screen.slot_characters.take();
         let lp = self.local_play();
-        let resuming = lp.coop.is_some_and(|s| s.mode != CoopMode::LanJoin && matches!(s.start, Some(CoopStart::Continue | CoopStart::Load)));
+        // Split screen only: over the network the guest chooses its character on its own screen,
+        // so the host chooses again as well (both players go through the screen, as for a new
+        // game), never one machine waiting while the other one chooses.
+        let skips = |m: CoopMode| m == CoopMode::SplitScreen;
+        let resuming = lp.coop.is_some_and(|s| skips(s.mode) && matches!(s.start, Some(CoopStart::Continue | CoopStart::Load)));
         if !resuming || !self.character_screen_wanted(r) {
             return false;
         }
@@ -609,7 +623,10 @@ impl Vm {
             s.held = None;
             self.character_pages_close();
             let mode = self.local_play().coop.map(|c| c.mode);
-            self.improved.character_screen.reopen_coop = mode;
+            self.improved.character_screen.reopen_coop = self.lobby_character_screen_left(mode);
+            if matches!(mode, Some(CoopMode::LanHost | CoopMode::LanJoin)) {
+                self.network_page_left();
+            }
             return Some(self.browse_request_pub("MapMenu", crate::travel::TRAVEL_ABSOLUTE, Vec::new()));
         }
         let r = req?;
@@ -659,6 +676,10 @@ impl Vm {
         if !joining || lp.characters.is_some() || self.improved.character_screen.on || parsed.host.is_empty() || parsed.has_option("failed") {
             return;
         }
+        // The host's menus first (lobby_hooks.rs).
+        if self.lobby_hold_join(&(url.clone(), travel_type, items)) {
+            return;
+        }
         let map = crate::character_screen::places().map;
         self.log.push(format!("Log: Character screen: joining {url} held, choosing the character on {map}"));
         self.improved.character_screen.held = Some(Held::Client { url, travel_type, items });
@@ -698,7 +719,19 @@ impl Vm {
         if let Some(nav) = self.improved.menu_boxes.coop_page.nav.as_mut() {
             nav.mode = Some(mode);
             nav.step = if mode == CoopMode::LanJoin { crate::coop_page::Step::Join } else { crate::coop_page::Step::Game };
-            nav.focus = 0;
+            nav.focus = nav.first_choice();
+            // A guest coming back: on its Join row, the address it used kept above (focused, the
+            // address box opened the phone's keyboard over the page at once).
+            if mode == CoopMode::LanJoin {
+                if let Some(i) = nav.entries().iter().position(|&e| e == crate::coop_page::Entry::JoinNow) {
+                    nav.focus = i;
+                }
+            }
+        }
+        // The row itself too: the page follows the row that has the focus.
+        self.coop_page_sync_focus();
+        if mode == CoopMode::LanHost {
+            self.coop_page_find_addresses();
         }
     }
 
@@ -801,7 +834,11 @@ impl Vm {
         let pg = (layout.gap * bw).round().max(4.0);
         let list_w = (layout.list * bw).max(need_rows_w / 0.88).min(bw * 0.72).round();
         let list = [bx, by, list_w, panels_h];
-        let extra = (layout.view_extra.get(p).copied().unwrap_or(0.0) * bw).round();
+        // The player's number and half of the screen (a lobby's guest is player 2, on the right).
+        let number = self.lobby_player_number(p);
+        let remote = self.lobby_remote_page(p);
+        let absent = remote && !self.improved.lobby.present;
+        let extra = (layout.view_extra.get(number).copied().unwrap_or(0.0) * bw).round();
         let view = [bx + list_w + pg, by, bw - list_w - pg + extra, panels_h];
         // The white page, with a hole for the live view only.
         self.character_page_white(page, c, [0.0, 0.0, view[0], h]);
@@ -827,14 +864,20 @@ impl Vm {
         }
         // The tag across the left panel's top-left corner: the player (the page's title alone),
         // and Ready once confirmed.
-        let who = if players > 1 { fill(text(&lang, Text::CharacterPlayer), &[&(p + 1).to_string()]) } else { text(&lang, Text::CharacterTitle).to_string() };
-        let tag = if st.confirmed { format!("{who} - {}", text(&lang, Text::CharacterReady)) } else { who };
+        let who = if players > 1 { fill(text(&lang, Text::CharacterPlayer), &[&(number + 1).to_string()]) } else { text(&lang, Text::CharacterTitle).to_string() };
+        let tag = if absent {
+            format!("{who} - {}", text(&lang, Text::LobbyWaiting))
+        } else if st.confirmed {
+            format!("{who} - {}", text(&lang, Text::CharacterReady))
+        } else {
+            who
+        };
         let (tw, _) = self.page_text_size(c, &tag);
         let tag_r = [(list[0] - (w * 0.012).round()).max(2.0), list[1] - (tag_h * 0.5).round(), tw + 28.0 * k, tag_h];
         let tag_colour = if st.confirmed { [0, 110, 0, 255] } else { [0, 0, 0, 255] };
         self.character_page_tag(page, c, tag_r, &tag, tag_colour);
         if titled {
-            self.character_page_title(page, c, p, w, tag_r[1], &lang);
+            self.character_page_title(page, c, number, w, tag_r[1], &lang);
         }
         // The rows, the triangles and Valider, centred in the panel under the tag.
         let rows_w = (list[2] * 0.86).max(need_rows_w).min(list[2] - 8.0 * k);
@@ -874,7 +917,7 @@ impl Vm {
         y += tri + gap;
         for i in start..(start + visible).min(n) {
             let r = [rows_x, y, rows_w, line];
-            let chosen = i == st.choice.character;
+            let chosen = i == st.choice.character && !absent;
             let shown_variant = if chosen { st.choice.variant } else { st.variants.get(i).copied().unwrap_or(0) };
             let name = row_label(&lang, i, shown_variant);
             let looks = ROSTER[i].variants.len();
@@ -923,8 +966,10 @@ impl Vm {
         // The help bar under the panels, across the block: back on the left, the moves in the
         // middle, ready on the right, for the player's own device (left/right only with several
         // looks).
-        let pad = p == 1 || (players == 1 && self.aim_device.pad_active);
+        let lobby = self.lobby_role().is_some();
+        let pad = if lobby { self.aim_device.pad_active } else { p == 1 || (players == 1 && self.aim_device.pad_active) };
         let (move_hint, act_hint) = match (pad, st.confirmed) {
+            _ if remote => ("", ""),
             (false, false) => (text(&lang, Text::HintKeysMove), text(&lang, Text::HintKeysAct)),
             (false, true) => ("", text(&lang, Text::HintKeysReady)),
             (true, false) => (text(&lang, Text::HintPadMove), text(&lang, Text::HintPadAct)),
@@ -942,7 +987,16 @@ impl Vm {
             _ => ("", ""),
         };
         self.page_text(c, bar[0] + 10.0 * k, ty, left, grey);
+        // The bar's back and ready items take a click or a finger, as the game's help bar
+        // buttons do (on the phone, nothing else on this page goes back).
+        if !left.is_empty() {
+            let (lw, _) = self.page_text_size(c, left);
+            hits.push(([bar[0] + ox, bar[1] + oy, lw + 20.0 * k, bar[3]], Hit::Back));
+        }
         let (rw, _) = self.page_text_size(c, right);
+        if !right.is_empty() {
+            hits.push(([bar[0] + bar[2] - 20.0 * k - rw + ox, bar[1] + oy, rw + 20.0 * k, bar[3]], Hit::Confirm));
+        }
         self.page_text(c, bar[0] + bar[2] - 10.0 * k - rw, ty, right, grey);
         let (mw, _) = self.page_text_size(c, &moves);
         let (lw, _) = self.page_text_size(c, left);
@@ -950,6 +1004,10 @@ impl Vm {
             self.page_text(c, bar[0] + (bar[2] - mw) / 2.0, ty, &moves, grey);
         }
         self.select_color(c, [255, 255, 255, 255]);
+        // Nothing to click on the other machine's page.
+        if remote {
+            hits.clear();
+        }
         if let Some(hit) = self.improved.character_screen.hits.get_mut(p) {
             *hit = hits;
         }

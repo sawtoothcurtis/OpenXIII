@@ -32,7 +32,7 @@ pub(crate) fn announced_rate(host: u32, clients: usize) -> u32 {
     host.min(share.max(LAN_RATE_MIN))
 }
 
-/// Lockstep menus' text map (net::lockstep::menu_text_map): OpenXIII's added texts in language
+/// Lockstep text map (net::lockstep::session_text_map): OpenXIII's added texts in language
 /// `from` mapped to language `to`, for every text whose two values differ; existing keys kept.
 pub(crate) fn add_added_text_map(from: &str, to: &str, map: &mut std::collections::HashMap<String, String>) {
     let lang = |l: &str| crate::added_text::LANGUAGES.iter().position(|x| x.eq_ignore_ascii_case(l));
@@ -124,6 +124,19 @@ impl Vm {
     /// Enhanced LAN host: its frame rate (`original`: the game's GetMaxTickRate), raised to its
     /// screen's refresh rate, at most LAN_RATE_MAX. Without a known screen: the game's.
     pub(crate) fn lan_host_tick_rate(&self, original: f32) -> f32 {
+        match self.engine.client.display_hz {
+            Some(hz) => original.max(hz.min(LAN_RATE_MAX) as f32),
+            None => original,
+        }
+    }
+
+    /// Not in the original (enhanced network play, Internet client): the original caps a client
+    /// of an Internet server at NetClientMaxTickRate (45; LanClientMaxTickRate while its rate is
+    /// exactly ConfiguredLanSpeed). The client draws at its screen's refresh rate instead when
+    /// that is higher, at most LAN_RATE_MAX; without a known screen, the game's rate
+    /// (`original`). The server stays authoritative, and the moves sent stay bounded by the
+    /// connection's rate (ReplicateMove's NetMoveDelta keeps the original's floor).
+    pub(crate) fn internet_client_tick_rate(&self, original: f32) -> f32 {
         match self.engine.client.display_hz {
             Some(hz) => original.max(hz.min(LAN_RATE_MAX) as f32),
             None => original,
@@ -231,13 +244,14 @@ impl Vm {
     /// back: the Co-op page, and over it the game's message box with the reason (OK closes it).
     /// The profile page first shown on a new menu VM is left to the player before. True when
     /// shown (or nothing can be shown here).
-    pub fn lockstep_show_notice(&mut self, reason: crate::added_text::Text) -> bool {
+    pub fn lockstep_show_notice(&mut self, reason: crate::added_text::Text, args: &[String]) -> bool {
         let Some(root) = self.lockstep_menus_ready() else { return false };
         if !self.open_coop_page() {
             return true;
         }
         let page = self.propr(root, "ActivePage").as_object();
-        let line = self.added_text(reason).to_string();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let line = crate::added_text::fill(self.added_text(reason), &args);
         let opened = self.call_named(root, "OpenMenu", vec![Value::Str("XIDInterf.XIIIMsgBox".into()), Value::Bool(false)]).is_ok_and(|v| v.as_bool());
         match self.propr(root, "ActivePage").as_object().filter(|&m| opened && Some(m) != page && self.is_a(m, "XIIIMsgBox")) {
             Some(m) => {
@@ -259,6 +273,24 @@ impl Vm {
             return false;
         }
         let _ = self.open_coop_page();
+        true
+    }
+
+    /// Lockstep co-op: the network game was left from a player's in-game menu; both machines go
+    /// back to the host's lobby, still together: once the menu map is back, the host's Co-op
+    /// page opens on its game step (its lobby opens on the same port) and the guest joins it
+    /// again with `join`, watching the host's menus. Leaving the lobby (the host going back a
+    /// step, the guest's Escape) still ends it. True when done (or nothing can be done here).
+    pub fn lockstep_back_to_lobby(&mut self, host: bool, join: Option<crate::lobby_hooks::Join>) -> bool {
+        if self.lockstep_menus_ready().is_none() {
+            return false;
+        }
+        let mode = if host { crate::local_play::CoopMode::LanHost } else { crate::local_play::CoopMode::LanJoin };
+        self.improved.character_screen.reopen_coop = Some(mode);
+        self.character_screen_reopen_coop();
+        if let Some(join) = join.filter(|_| !host) {
+            self.lobby_rejoin(join);
+        }
         true
     }
 
@@ -372,6 +404,26 @@ mod lan_rate_tests {
         assert_eq!(rate(false, true, Some(144), 1), 90.0);
         assert_eq!(rate(false, true, Some(144), 4), 60.0);
         assert_eq!(rate(true, false, Some(144), 0), 45.0);
+    }
+
+    #[test]
+    fn enhanced_internet_client_draws_at_its_screen_rate() {
+        let rate = |on: bool, lan: bool, hz: Option<u32>, speed: i32| {
+            let mut vm = vm_with(lan, true, 0, 0, speed);
+            vm.engine.client.display_hz = hz;
+            enhanced(on, || vm.net_max_tick_rate())
+        };
+        // Screens at 60, 75, 144, 240, 360 Hz: the screen's rate, at most 240.
+        for (hz, want) in [(60, 60.0), (75, 75.0), (144, 144.0), (240, 240.0), (360, 240.0)] {
+            assert_eq!(rate(true, false, Some(hz), 5000), want, "{hz} Hz");
+        }
+        // Never below the game's 45 (a 30 Hz screen), and the game's 45 without a known screen.
+        assert_eq!(rate(true, false, Some(30), 5000), 45.0);
+        assert_eq!(rate(true, false, None, 5000), 45.0);
+        // Negative controls: Graphics: Original keeps the game's 45; a LAN client keeps its
+        // host's announced rate (none here: the listen server's LAN rate).
+        assert_eq!(rate(false, false, Some(144), 5000), 45.0);
+        assert_eq!(rate(true, true, Some(144), 10020), 90.0);
     }
 
     #[test]

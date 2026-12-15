@@ -35,6 +35,13 @@ pub(crate) fn recent(history: &[String], top: i32, bot: i32, n: usize) -> Vec<St
     out
 }
 
+/// An open chat line of network co-op (its lobby and its game) for the touch console: its text
+/// and no line to recall. A chat proposes nothing: the player writes what they want (its lines
+/// stay in the line's own history, for the Up / Down keys of a keyboard).
+pub(crate) fn chat_state(line: &openxiii_vm::lockstep_chat::ChatLine) -> (String, Vec<String>) {
+    (line.typed.clone(), Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +99,24 @@ mod tests {
         assert_eq!(all.len(), 15);
         assert_eq!(all.first().map(String::as_str), Some("c19"));
         assert_eq!(all.last().map(String::as_str), Some("c5"));
+    }
+
+    #[test]
+    fn a_chat_line_proposes_no_earlier_message() {
+        let mut line = openxiii_vm::lockstep_chat::ChatLine::default();
+        for word in ["hello", "follow me", "wait"] {
+            line.open_from_panel();
+            for b in word.bytes() {
+                line.key_type(b);
+            }
+            line.key_event(13, 1);
+        }
+        let (history, top, bot) = line.recent();
+        assert!(!recent(history, top, bot, RECALLED).is_empty(), "the line keeps what was sent");
+        line.open_from_panel();
+        for b in "ok".bytes() {
+            line.key_type(b);
+        }
+        assert_eq!(chat_state(&line), ("Say ok".to_string(), Vec::<String>::new()));
     }
 }

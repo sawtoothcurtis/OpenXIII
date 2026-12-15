@@ -166,6 +166,9 @@ pub struct DisplayList {
     pub canvas_source_draws: Vec<SceneLightDraw>,
     /// effects_angle fix: visibility box and leaves of the movable Emitters and sprites.
     pub(crate) effects: crate::types::HashMap<ObjId, ((V, V), Vec<i32>)>,
+    /// The leaves found for each effect in the last scene and what they were found from
+    /// (`Vm::effects_angle_prepare`).
+    pub(crate) effect_leaves: crate::types::HashMap<ObjId, crate::effects_angle::KeptLeaves>,
     /// Actors that entered or left the list since the level was loaded (drawing only, never
     /// game state): the improved build keeps the loading picture while a level's start-up
     /// still shows or hides actors.
@@ -858,6 +861,7 @@ impl Vm {
         self.display.entries = vec![DynActor::default(); num_static + actors.len() - statics];
         self.display.num_static = num_static;
         self.display.mobile_membership.clear();
+        self.display.effect_leaves.clear();
         self.display.frame_leaves.clear();
         let (mut s, mut d) = (100, num_static);
         for (&a, &f) in actors.iter().zip(&fixed) {
@@ -1335,6 +1339,16 @@ impl Vm {
         self.world_space_overlays(node);
     }
 
+    /// Lockstep co-op: this machine's own settings see the world otherwise than the session's
+    /// steps (always Enhanced with Effects at all angles, graphics.rs): Graphics Original (no
+    /// Hor+), or Effects at all angles off. Its frames are then drawn from a scene made with its
+    /// own settings (`preview_scene`), never the step's: smoke and halos leave the picture by
+    /// the game's own test, as in split screen, and only the picture changes.
+    pub fn lockstep_own_look_differs(&self) -> bool {
+        let own = crate::video_settings::SessionGraphics::default();
+        !own.enhanced() || !crate::effects_angle::active_value(own)
+    }
+
     /// Lockstep co-op, drawing only: the scene of viewport `slot`'s player (`pc`, ViewActor
     /// `actor`) seen from `location` / `rotation` with the angle `fov`, the drawn camera of this
     /// machine's frame when it has turned past the step's (instant look). Its visibility
@@ -1347,6 +1361,7 @@ impl Vm {
         let (w, h) = (rect[2].max(1) as u32, rect[3].max(1) as u32);
         let kept = (self.client_size, self.display_window);
         self.preview_step_drawn = self.rendered.iter().copied().collect();
+        self.preview_first_person = self.rendered.iter().copied().filter(|&a| self.objects.get(a).is_some_and(|o| o.is_some()) && self.native_prop(a, Field::DelayDisplay).as_bool()).collect();
         self.client_size = client;
         self.display_window = client;
         self.render_preview = true;
@@ -1546,11 +1561,30 @@ impl Vm {
         if !state_only { self.display.scene_light_passes.push(SceneLightPass { lights:light_snapshot_available.then(||std::rc::Rc::new(light_snapshot)),
             sky_zone: node.child.then_some(node.view_zone), leaves: Some(std::rc::Rc::clone(&light_context)), draws: Vec::new(),
         }); }
+        let drawn_from = self.rendered.len();
         for i in order {
             if let Some(a) = self.display.entries[i].actor {
                 let cull = crate::dyn_init_cull::cull_mode_scene(
                     determinant(&node.world_to_screen), self.display.entries[i].init_determinant,
                 );
+                self.dyn_render_scene(node.origin, a, &light_context, self.display.entries[i].sphere, Some(cull), self.display.entries[i].refresh.clone());
+                if let Some(at) = at {
+                    self.bsp_views[at].actors.push(a);
+                }
+            }
+        }
+        // A frame drawn from a camera past the step's (lockstep co-op, `preview_scene`): the
+        // first-person models stay in front of the step's camera and are drawn with it, so what
+        // the step's scene showed of them is shown, wherever the drawn camera is. Judged from
+        // it, they vanished as soon as it was drawn ahead of them (walking forward).
+        if self.render_preview && !node.child {
+            for a in std::mem::take(&mut self.preview_first_person) {
+                if self.rendered[drawn_from..].contains(&a) || !self.objects.get(a).is_some_and(|o| o.is_some()) {
+                    continue;
+                }
+                let Some(i) = self.display.entries.iter().position(|e| e.actor == Some(a)) else { continue };
+                self.refresh_dyn_bounds(i, a);
+                let cull = crate::dyn_init_cull::cull_mode_scene(determinant(&node.world_to_screen), self.display.entries[i].init_determinant);
                 self.dyn_render_scene(node.origin, a, &light_context, self.display.entries[i].sphere, Some(cull), self.display.entries[i].refresh.clone());
                 if let Some(at) = at {
                     self.bsp_views[at].actors.push(a);

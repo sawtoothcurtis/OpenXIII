@@ -188,7 +188,7 @@ impl Renderer {
         use openxiii_assets::material::d3d::{TA_DIFFUSE, TA_TEXTURE, TOP_MODULATE};
         let view = d3d_view(&Camera { position: [0.0; 3], yaw: 0.0, pitch: 0.0, roll: 0.0 });
         let lighting = Lighting { lighting: false, color_vertex: true, lightmap: false, lighting_only: false };
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("loading animation"), source: wgpu::ShaderSource::Wgsl(PAINT_SHADER.into()) });
+        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("loading animation"), source: wgpu::ShaderSource::Wgsl(crate::d3d::for_opengl(PAINT_SHADER.into())) });
         let mut blends: Vec<Option<(u32, u32)>> = Vec::new();
         let mut pipelines = Vec::new();
         let mut groups: Vec<PaintGroup> = Vec::new();

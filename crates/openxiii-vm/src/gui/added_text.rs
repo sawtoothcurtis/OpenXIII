@@ -94,6 +94,13 @@ pub enum Text {
     CoopJoinNow,
     /// Lockstep co-op: the game waits for the other machine.
     LockstepWaiting,
+    /// Network co-op lobby (lobby_hooks.rs): the tag over the host's screen on its guest's
+    /// machine, that machine's keys, and the page of a player who is not here yet.
+    LobbyHostScreen,
+    LobbyGuestKeys,
+    /// The same on a phone.
+    LobbyGuestTouch,
+    LobbyWaiting,
     /// Lockstep co-op: the guest is joining the host (meeting, settings and save sent).
     LockstepJoining,
     /// Under the meeting's waiting sign: how to give it up.
@@ -109,10 +116,16 @@ pub enum Text {
     LockstepNoGuest,
     LockstepNoHost,
     LockstepOtherFiles,
+    LockstepOtherCode,
+    LockstepOtherSounds,
+    LockstepOtherMods,
+    LockstepOtherModsNamed,
+    LockstepOtherLevel,
     LockstepOtherVersion,
     LockstepOtherMap,
     LockstepPortBusy,
     LockstepLanguage,
+    LockstepOtherTexts,
     LockstepBadAddress,
     LockstepOtherLeft,
     LockstepLinkLost,
@@ -716,6 +729,10 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::CoopJoinNow, ["Join", "Rejoindre", "Beitreten", "Unisciti", "Unirse"]),
     (Text::LockstepWaiting, ["Waiting for the other player...", "En attente de l'autre joueur...", "Warten auf den anderen Spieler...", "In attesa dell'altro giocatore...", "Esperando al otro jugador..."]),
     (Text::LockstepJoining, ["Joining the host...", "Connexion à l'hôte...", "Verbindung zum Host...", "Connessione all'host...", "Conectando con el anfitrión..."]),
+    (Text::LobbyHostScreen, ["Host's screen", "Écran de l'hôte", "Bildschirm des Hosts", "Schermo dell'host", "Pantalla del anfitrión"]),
+    (Text::LobbyGuestKeys, ["T: chat   Escape: leave", "T : discuter   Échap : quitter", "T: Chat   Esc: Verlassen", "T: chat   Esc: esci", "T: chat   Esc: salir"]),
+    (Text::LobbyGuestTouch, ["Chat: the Chat button   Back: leave", "Chat : le bouton Chat   Retour : quitter", "Chat: die Chat-Taste   Zurück: Verlassen", "Chat: il pulsante Chat   Indietro: esci", "Chat: el botón Chat   Atrás: salir"]),
+    (Text::LobbyWaiting, ["waiting...", "en attente...", "wartet...", "in attesa...", "esperando..."]),
     (Text::LockstepCancelHint, ["Escape to cancel", "Échap pour annuler", "Esc zum Abbrechen", "Esc per annullare", "Esc para cancelar"]),
     (Text::LockstepGoneQuestion, ["The other player does not answer.", "L'autre joueur ne répond plus.", "Der andere Spieler antwortet nicht.", "L'altro giocatore non risponde.", "El otro jugador no responde."]),
     (Text::LockstepKeepWaiting, ["Wait", "Attendre", "Warten", "Attendi", "Esperar"]),
@@ -724,10 +741,16 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::LockstepNoGuest, ["No other player came.", "Aucun autre joueur n'est venu.", "Kein anderer Spieler ist gekommen.", "Nessun altro giocatore è arrivato.", "No ha llegado ningún otro jugador."]),
     (Text::LockstepNoHost, ["The host does not answer. Check the address and that the host is waiting.", "L'hôte ne répond pas. Vérifiez l'adresse et que l'hôte attend.", "Der Host antwortet nicht. Prüfe die Adresse und ob der Host wartet.", "L'host non risponde. Controlla l'indirizzo e che l'host sia in attesa.", "El anfitrión no responde. Comprueba la dirección y que el anfitrión esté esperando."]),
     (Text::LockstepOtherFiles, ["The other computer has other game files or other mods.", "L'autre PC n'a pas les mêmes fichiers du jeu ou les mêmes mods.", "Der andere PC hat andere Spieldateien oder andere Mods.", "L'altro PC ha file di gioco o mod diversi.", "El otro PC tiene otros archivos del juego u otros mods."]),
+    (Text::LockstepOtherCode, ["The other computer has other game files (the System folder).", "L'autre PC n'a pas les mêmes fichiers du jeu (dossier System).", "Der andere PC hat andere Spieldateien (Ordner System).", "L'altro PC ha file di gioco diversi (cartella System).", "El otro PC tiene otros archivos del juego (carpeta System)."]),
+    (Text::LockstepOtherSounds, ["The other computer has other sounds or voices (another language or version of the game).", "L'autre PC n'a pas les mêmes sons ou voix (autre langue ou autre version du jeu).", "Der andere PC hat andere Töne oder Stimmen (andere Sprache oder Spielversion).", "L'altro PC ha suoni o voci diversi (altra lingua o versione del gioco).", "El otro PC tiene otros sonidos o voces (otro idioma u otra versión del juego)."]),
+    (Text::LockstepOtherMods, ["The other computer has other mods.", "L'autre PC n'a pas les mêmes mods.", "Der andere PC hat andere Mods.", "L'altro PC ha mod diversi.", "El otro PC tiene otros mods."]),
+    (Text::LockstepOtherModsNamed, ["The two computers do not have the same mods: {0}.", "Les deux PC n'ont pas les mêmes mods : {0}.", "Die beiden PCs haben nicht dieselben Mods: {0}.", "I due PC non hanno gli stessi mod: {0}.", "Los dos PC no tienen los mismos mods: {0}."]),
+    (Text::LockstepOtherLevel, ["The other computer does not have the level {0} (mod {1}), or not the same version.", "L'autre PC n'a pas le niveau {0} (mod {1}), ou pas la même version.", "Der andere PC hat das Level {0} (Mod {1}) nicht oder nicht in derselben Version.", "L'altro PC non ha il livello {0} (mod {1}), o non la stessa versione.", "El otro PC no tiene el nivel {0} (mod {1}), o no la misma versión."]),
     (Text::LockstepOtherVersion, ["The other computer has another version of OpenXIII.", "L'autre PC n'a pas la même version d'OpenXIII.", "Der andere PC hat eine andere OpenXIII-Version.", "L'altro PC ha un'altra versione di OpenXIII.", "El otro PC tiene otra versión de OpenXIII."]),
     (Text::LockstepOtherMap, ["The host's map is not the same as this one.", "La carte de l'hôte n'est pas la même que celle-ci.", "Die Karte des Hosts ist eine andere als diese.", "La mappa dell'host non è uguale a questa.", "El mapa del anfitrión no es igual que este."]),
     (Text::LockstepPortBusy, ["The network port is already used by another program.", "Le port réseau est déjà utilisé par un autre programme.", "Der Netzwerkport wird bereits von einem anderen Programm verwendet.", "La porta di rete è già usata da un altro programma.", "El puerto de red ya lo usa otro programa."]),
     (Text::LockstepLanguage, ["The host plays in a language that is not installed here.", "L'hôte joue dans une langue qui n'est pas installée ici.", "Der Host spielt in einer Sprache, die hier nicht installiert ist.", "L'host gioca in una lingua non installata qui.", "El anfitrión juega en un idioma que no está instalado aquí."]),
+    (Text::LockstepOtherTexts, ["The two machines do not have the same game texts: a translation is modified or missing on one of them.", "Les deux machines n'ont pas les mêmes textes du jeu : une traduction est modifiée ou manque sur l'une d'elles.", "Die beiden Rechner haben nicht dieselben Spieltexte: Eine Übersetzung ist auf einem von ihnen verändert oder fehlt.", "I due computer non hanno gli stessi testi del gioco: una traduzione è modificata o manca su uno dei due.", "Los dos equipos no tienen los mismos textos del juego: una traducción está modificada o falta en uno de ellos."]),
     (Text::LockstepBadAddress, ["This address is not valid.", "Cette adresse n'est pas valide.", "Diese Adresse ist ungültig.", "Questo indirizzo non è valido.", "Esta dirección no es válida."]),
     (Text::LockstepOtherLeft, ["The other player left the game.", "L'autre joueur a quitté la partie.", "Der andere Spieler hat das Spiel verlassen.", "L'altro giocatore ha lasciato la partita.", "El otro jugador ha abandonado la partida."]),
     (Text::LockstepLinkLost, ["The connection with the other player was lost.", "La connexion avec l'autre joueur est perdue.", "Die Verbindung zum anderen Spieler ist abgebrochen.", "La connessione con l'altro giocatore si è interrotta.", "Se perdió la conexión con el otro jugador."]),
@@ -786,13 +809,13 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
     (Text::LanHostOtherAddresses, ["(other network: {0})", "(autre réseau : {0})", "(anderes Netzwerk: {0})", "(altra rete: {0})", "(otra red: {0})"]),
     (Text::LanHostNoAddress, ["You are hosting the game. No network found on this PC.", "Tu héberges la partie. Aucun réseau trouvé sur ce PC.", "Du bist der Host. Kein Netzwerk auf diesem PC gefunden.", "Stai ospitando la partita. Nessuna rete trovata su questo PC.", "Eres el anfitrión. No se encontró ninguna red en este PC."]),
     (Text::LanHostHowToJoin, ["The other PC goes to {0} > {1} and types this address.", "L'autre PC va dans {0} > {1} et tape cette adresse.", "Der andere PC öffnet {0} > {1} und gibt diese Adresse ein.", "L'altro PC va su {0} > {1} e digita questo indirizzo.", "El otro PC va a {0} > {1} y escribe esta dirección."]),
-    (Text::LanHostHint, ["The game starts once your guest has joined. If Windows asks for network access, allow it.", "La partie commence dès que ton invité t'a rejoint. Si Windows demande l'accès au réseau, accepte.", "Das Spiel beginnt, sobald dein Gast beigetreten ist. Wenn Windows nach dem Netzwerkzugriff fragt, erlaube ihn.", "La partita inizia quando il tuo ospite si è unito. Se Windows chiede l'accesso alla rete, consentilo.", "La partida empieza cuando tu invitado se haya unido. Si Windows pide acceso a la red, acéptalo."]),
+    (Text::LanHostHint, ["Your guest can join now. If Windows asks for network access, allow it.", "Ton invité peut te rejoindre dès maintenant. Si Windows demande l'accès au réseau, accepte.", "Dein Gast kann jetzt beitreten. Wenn Windows nach dem Netzwerkzugriff fragt, erlaube ihn.", "Il tuo ospite può unirsi subito. Se Windows chiede l'accesso alla rete, consentilo.", "Tu invitado ya puede unirse. Si Windows pide acceso a la red, acéptalo."]),
     (Text::ScreenSplit, ["Screen split", "Découpage de l'écran", "Bildschirmteilung", "Divisione dello schermo", "División de pantalla"]),
     (Text::ExtraEnemiesPerPlayer, ["Extra enemies per player", "Ennemis en plus par joueur", "Mehr Gegner pro Spieler", "Nemici in più per giocatore", "Más enemigos por jugador"]),
     (Text::LanJoinIntro, ["Choose a game below, or type the host's address.", "Choisis une partie plus bas, ou tape l'adresse de l'hôte.", "Wähle unten ein Spiel oder gib die Adresse des Hosts ein.", "Scegli una partita qui sotto o digita l'indirizzo dell'host.", "Elige una partida abajo o escribe la dirección del anfitrión."]),
     (Text::CoopFoundSearching, ["Looking for co-op games on the network...", "Recherche de parties co-op sur le réseau...", "Suche nach Koop-Spielen im Netzwerk...", "Ricerca di partite co-op in rete...", "Buscando partidas cooperativas en la red..."]),
     (Text::CoopFoundOtherVersion, ["(other version)", "(autre version)", "(andere Version)", "(altra versione)", "(otra versión)"]),
-    (Text::LanJoinHint, ["The host must have started their game first.", "L'hôte doit avoir lancé sa partie avant.", "Der Host muss sein Spiel vorher gestartet haben.", "L'host deve aver già avviato la partita.", "El anfitrión debe haber iniciado su partida antes."]),
+    (Text::LanJoinHint, ["The host must have chosen \"Host LAN game\".", "L'hôte doit avoir choisi « Héberger une partie LAN ».", "Der Host muss \"LAN-Spiel erstellen\" gewählt haben.", "L'host deve aver scelto \"Ospita partita LAN\".", "El anfitrión debe haber elegido \"Crear partida LAN\"."]),
     (Text::LanGameOpen, ["LAN game open: {0}", "Partie LAN ouverte : {0}", "LAN-Spiel offen: {0}", "Partita LAN aperta: {0}", "Partida LAN abierta: {0}"]),
     (Text::LanPlayerJoined, ["{0} joined the game", "{0} a rejoint la partie", "{0} ist dem Spiel beigetreten", "{0} si è unito alla partita", "{0} se ha unido a la partida"]),
     (Text::LanPlayerLeft, ["{0} left the game", "{0} a quitté la partie", "{0} hat das Spiel verlassen", "{0} ha lasciato la partita", "{0} ha salido de la partida"]),
@@ -967,6 +990,10 @@ mod tests {
             Text::LockstepWaiting,
             Text::LockstepJoining,
             Text::LockstepCancelHint,
+            Text::LobbyHostScreen,
+            Text::LobbyGuestKeys,
+            Text::LobbyGuestTouch,
+            Text::LobbyWaiting,
             Text::LockstepGoneQuestion,
             Text::LockstepKeepWaiting,
             Text::LockstepLeave,
@@ -974,10 +1001,16 @@ mod tests {
             Text::LockstepNoGuest,
             Text::LockstepNoHost,
             Text::LockstepOtherFiles,
+            Text::LockstepOtherCode,
+            Text::LockstepOtherSounds,
+            Text::LockstepOtherMods,
+            Text::LockstepOtherModsNamed,
+            Text::LockstepOtherLevel,
             Text::LockstepOtherVersion,
             Text::LockstepOtherMap,
             Text::LockstepPortBusy,
             Text::LockstepLanguage,
+            Text::LockstepOtherTexts,
             Text::LockstepBadAddress,
             Text::LockstepOtherLeft,
             Text::LockstepLinkLost,
@@ -1167,8 +1200,8 @@ mod tests {
             let t = text(lang, Text::LanHostHint);
             assert!(!t.is_empty(), "{lang}");
         }
-        assert!(text("int", Text::LanHostHint).starts_with("The game starts once your guest has joined."));
-        assert!(text("frt", Text::LanHostHint).starts_with("La partie commence dès que ton invité t'a rejoint."));
+        assert!(text("int", Text::LanHostHint).starts_with("Your guest can join now."));
+        assert!(text("frt", Text::LanHostHint).starts_with("Ton invité peut te rejoindre dès maintenant."));
         assert!(!text("int", Text::LanHostHint).contains("during the game"));
     }
 

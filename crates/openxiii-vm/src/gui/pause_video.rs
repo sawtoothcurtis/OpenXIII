@@ -164,10 +164,12 @@ impl Vm {
         if let Some(r) = root.filter(|_| pf != 0) {
             self.set_prop(r, "CurrentPF", Value::Int(0));
         }
+        let scope = self.video_page_scope_begin(page);
         let r = match self.video_menu_call(f, page, args) {
             Ok(r) => r,
             Err(args) => self.call_inner(f, page, args),
         };
+        self.video_page_scope_end(scope);
         self.pause_video_page_help_bar(page);
         self.improved.video_menu.from_pause = true;
         if pf > 0 {

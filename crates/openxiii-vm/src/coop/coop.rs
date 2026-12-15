@@ -24,6 +24,14 @@ use crate::{Result, Vm};
 pub struct Coop {
     /// A generator callback has re-entered its own Timer on this VM.
     pub(crate) generator_busy: bool,
+    pub(crate) keep_apart: bool,
+    /// The map's SeenTriggers (coop_world.rs), listed once per level: (level, triggers).
+    pub(crate) seen_list: Option<(ObjId, Vec<ObjId>)>,
+    /// When each view last drew each of them, and from how far: (trigger, viewport slot,
+    /// level time, LastRenderDist).
+    pub(crate) seen_views: Vec<(ObjId, u8, f64, f32)>,
+    /// Each watcher's bLOSflag for each player's pawn (coop_world.rs): (watcher, pawn, flag).
+    pub(crate) los_flags: Vec<(ObjId, ObjId, bool)>,
     /// Co-op campaign on.
     pub on: bool,
     /// Split-screen multiplayer game on this map (split_versus.rs).
@@ -65,6 +73,8 @@ pub struct Coop {
     pub(crate) down: Vec<Option<f64>>,
     /// Body of each player who is down.
     pub(crate) bodies: Vec<Option<ObjId>>,
+    /// Bodies of the players who died on this map, to search (coop_body.rs).
+    pub(crate) loot_bodies: Vec<ObjId>,
     /// Every player is dead: the solo ending runs.
     pub(crate) defeat: bool,
     /// Story part (coop_story.rs): level time of its last frame, cinematic running, viewport
@@ -324,6 +334,7 @@ impl Vm {
         self.coop.players.clear();
         self.coop.down.clear();
         self.coop.bodies.clear();
+        self.coop.loot_bodies.clear();
         self.coop.defeat = false;
         self.coop.intro_actor = None;
         self.coop.intro_closed = false;
@@ -350,6 +361,9 @@ impl Vm {
         self.coop.scenery = false;
         self.coop.place_effect = false;
         self.coop.dazzles.clear();
+        self.coop.seen_list = None;
+        self.coop.seen_views.clear();
+        self.coop.los_flags.clear();
         self.coop.defeat_shown = false;
         self.coop.screen_fx.clear();
         self.coop.slowed.clear();
@@ -583,7 +597,10 @@ impl Vm {
         // while it is open this gamepad moves in it (d-pad or left stick, A to choose, B or
         // Start to go back).
         // The failure menu in the whole window is every player's (coop_end.rs).
-        let menu = (self.coop_menu_open(pc) || self.coop_end_menu_open(pc)).then_some(());
+        // Lockstep co-op: the in-game menu as the game knows it (it runs on its player's machine
+        // only, which reads that gamepad for it: lockstep_local_menu.rs).
+        let local_menu = self.lockstep.is_some() && self.player_menu_open(pc) && !self.coop_end_menu_open(pc);
+        let menu = (self.player_menu_open(pc) || self.coop_end_menu_open(pc)).then_some(());
         let rank = self.coop.players.iter().position(|&p| p == pc).unwrap_or(0);
         if self.coop.pad_menu.len() <= rank {
             self.coop.pad_menu.resize(rank + 1, 0);
@@ -607,6 +624,9 @@ impl Vm {
         for (bit, (key, pressed)) in menu_keys.into_iter().enumerate() {
             if pressed {
                 now |= 1 << bit;
+            }
+            if local_menu {
+                continue;
             }
             if pressed != (before & (1 << bit) != 0) {
                 self.input_process(pc, key, if pressed { IST_PRESS } else { IST_RELEASE }, 0.0);
@@ -817,6 +837,11 @@ impl Vm {
             return None;
         }
         let pause = args.first().and_then(|a| a.as_ref()).is_some_and(Value::as_bool);
+        // Lockstep co-op: this machine's own menu (lockstep_local_menu.rs); the game sets
+        // bIsInMenu when its player's command says the menu opened or closed.
+        if self.lockstep_local_scope() {
+            return Some(Value::Bool(true));
+        }
         self.set_prop(this, "bIsInMenu", Value::Bool(pause));
         Some(Value::Bool(true))
     }
@@ -881,7 +906,7 @@ impl Vm {
 
     /// Script calls that co-op answers itself. `None`: the script runs as usual.
     pub(crate) fn coop_answers(&mut self, f: FuncId, _this: ObjId, args: &[Option<Value>]) -> Option<Value> {
-        if self.coop_keeps_game(f, args) || self.coop_waits_respawn(f, args) {
+        if self.coop_keeps_game(f, args) || self.coop_waits_respawn(f, args) || self.coop_search_answers(f, _this, args) {
             return Some(Value::Void);
         }
         if let Some(v) = self.coop_menu_pause(f, _this, args) {

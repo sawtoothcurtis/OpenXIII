@@ -22,7 +22,7 @@ pub const DEFAULT_PORT: u16 = 7777;
 /// This computer's addresses that another computer of the local network can join, the main one
 /// first: the address the system uses to reach other networks (its default route, found without
 /// sending anything), then the other addresses of the computer's name (other network adapters:
-/// a second network, a gaming VPN). Loopback and self-assigned (169.254.x.x) addresses are left
+/// a second network, a gaming VPN), then those of the adapters that are up. Loopback and self-assigned (169.254.x.x) addresses are left
 /// out, and so are the other addresses ending in .1 (a virtual switch's or router's own address,
 /// such as the one Windows gives its virtual machines' network).
 pub fn lan_addresses() -> Vec<std::net::Ipv4Addr> {
@@ -48,8 +48,21 @@ pub fn lan_addresses() -> Vec<std::net::Ipv4Addr> {
             }
         }
     }
+    // Every adapter that is up too: a VPN's (ZeroTier on a phone) is neither the main route
+    // nor under the computer's name.
+    for (a, _) in crate::ipdrv::locals_addresses() {
+        if out.len() >= LAN_ADDRESSES_MAX {
+            break;
+        }
+        if usable(&a) && a.octets()[3] != 1 && !out.contains(&a) {
+            out.push(a);
+        }
+    }
     out
 }
+
+/// Addresses shown to the host, at most.
+const LAN_ADDRESSES_MAX: usize = 5;
 
 /// An address as a player types it to join: the port only when it is not the game's own.
 pub fn address_text(a: std::net::Ipv4Addr, port: Option<u16>) -> String {

@@ -72,11 +72,17 @@ impl Vm {
             return false;
         }
         let is_event =
-            ["SeePlayer", "DamageAttitudeTo", "HearNoise"].iter().any(|n| self.functions[f].name.eq_ignore_ascii_case(n)) && self.is_a(this, "IAController");
+            ["SeePlayer", "DamageAttitudeTo", "HearNoise"].iter().any(|n| self.functions[f].name.eq_ignore_ascii_case(n)) && self.coop_enemy_with_player(this);
         if is_event {
             self.coop_point_player(f, this, args);
         }
         is_event
+    }
+
+    /// An enemy whose scripts keep "the player" in their variable XIII: IAController, and
+    /// USA01's divers (Plongeur_Usa01_Controller: SeePlayer only attacks "seenplayer == XIII").
+    fn coop_enemy_with_player(&self, c: ObjId) -> bool {
+        self.is_a(c, "IAController") || (self.is_a(c, "Plongeur_Usa01_Controller"))
     }
 
     /// After the script handled the event: it may have taken a new enemy itself.
@@ -99,7 +105,7 @@ impl Vm {
             return;
         };
         let Some(about) = about else { return };
-        if !self.is_a(this, "IAController") || !self.coop_living_pawns().contains(&about) {
+        if !self.coop_enemy_with_player(this) || !self.coop_living_pawns().contains(&about) {
             return;
         }
         // Its scripts compare Enemy with XIII all the time: while it fights a living player,
@@ -246,8 +252,13 @@ impl Vm {
         let pc = self.coop.players[i];
         let pawn = self.prop(pc, "Pawn").as_object().filter(|&p| self.coop_object_alive(p));
         let dead = pawn.is_none_or(|p| self.prop(p, "Health").as_int() <= 0);
+        // A fall into a LethalVolume (the void below the roofs of Toits01): LethalVolume.Touch
+        // ends the game before the body dies (EndGame first, PlayDying after), with the
+        // volume's own reason, "PlayerKilled" by default (GameOverType GO_Killed), the player
+        // still alive: a fall like any other death, the player comes back next to a teammate.
+        let lethal = self.this_stack.iter().any(|&o| self.coop_object_alive(o) && self.is_a(o, "LethalVolume"));
         // A death by an alarm laser and the like ends the mission for everybody, as in solo.
-        if !((reason == "PlayerKilled" && dead) || reason == "PlayerFalling") {
+        if !((reason == "PlayerKilled" && dead) || reason == "PlayerFalling" || lethal) {
             return false;
         }
         if self.coop.down.len() < self.coop.players.len() {
@@ -281,6 +292,10 @@ impl Vm {
         // players were at the start). It leaves them and touches nothing more.
         if let Some(body) = pawn {
             self.coop_body_untouched(body);
+            self.coop_first_person_hidden(body, true);
+            if self.prop(body, "Health").as_int() <= 0 {
+                self.coop_body_left(body);
+            }
         }
         // In solo the death view is GameEndedDeath's; co-op leaves the controller in state Dead,
         // whose behind view keeps the field of view of the moment: a player killed while
@@ -371,6 +386,7 @@ impl Vm {
             }
         }
         self.coop_hook_orphans();
+        self.coop_body_walk_pickup();
         // The carcass's own scripts (XIIIPawn.ReduceMyCylinder, on landing) give it back its
         // collision: kept off for as long as the player is down.
         for i in 0..self.coop.bodies.len() {
@@ -395,7 +411,7 @@ impl Vm {
                 self.coop_scene_follow(a);
                 continue;
             }
-            if !self.is_a(a, "IAController") {
+            if !self.coop_enemy_with_player(a) {
                 continue;
             }
             if self.coop_player_is_enemy(a) || self.prop(a, "XIII").as_object().is_some_and(|x| living.contains(&x)) {
@@ -425,6 +441,38 @@ impl Vm {
                 if let Some(c) = self.objects[o].as_ref().map(|x| x.class).filter(|&c| !self.coop_single_item(c)) {
                     items.push((o, c));
                 }
+            }
+            item = self.prop(o, "Inventory").as_object();
+        }
+        self.coop.sharing = true;
+        for (source, class) in items {
+            let given = self.call_named(map_info, "GiveSomething", vec![Value::Class(Some(class)), Value::Object(Some(pawn))]);
+            if self.is_a(source, "Keys") && !self.is_a(source, "LockPick") {
+                let received = given.ok().and_then(|v| v.as_object()).filter(|&o| self.coop_object_alive(o)).or_else(|| {
+                    self.call_named(pawn, "FindInventoryType", vec![Value::Class(Some(class))]).ok().and_then(|v| v.as_object()).filter(|&o| self.coop_object_alive(o))
+                });
+                if let Some(key) = received.filter(|&k| k != source) {
+                    for name in ["KeyCodeName", "ItemName"] {
+                        let v = self.prop(source, name);
+                        self.set_prop(key, name, v);
+                    }
+                }
+            }
+        }
+        self.coop.sharing = false;
+    }
+
+    /// Gives `pawn` the kinds of progression items `from` carries: what a player must never lose
+    /// to go on (the grapple, keys and lock picks, quest items, the microphone, the silencer, the
+    /// photo, skills and documents). Weapons, ammunition, armour and medkits stay with `from`.
+    /// Through MapInfo.GiveSomething as coop_copy_equipment, keys with the same door codes.
+    pub(crate) fn coop_copy_progression(&mut self, map_info: ObjId, from: ObjId, pawn: ObjId) {
+        let mut items = Vec::new();
+        let mut item = self.prop(from, "Inventory").as_object();
+        while let Some(o) = item.filter(|&o| self.coop_object_alive(o) && items.len() < 200) {
+            let kept = self.is_a(o, "Powerups") && !self.is_a(o, "Med") && !self.is_a(o, "XIIIThingsToSave");
+            if let Some(c) = self.objects[o].as_ref().map(|x| x.class).filter(|&c| kept && !self.coop_single_item(c)) {
+                items.push((o, c));
             }
             item = self.prop(o, "Inventory").as_object();
         }
@@ -477,6 +525,28 @@ impl Vm {
             self.end_touch(body, other, false);
         }
         let _ = self.call_named(body, "SetCollision", vec![Value::Bool(false), Value::Bool(false), Value::Bool(false)]);
+    }
+
+    /// What a player holds in the first-person view, hidden once they are down as
+    /// XIIIPlayerController.GameHasEnded does in solo (the weapon, its second one, the item in
+    /// hand, the left hand): co-op keeps the game running, so that state never begins. A death
+    /// by damage takes the weapon away by itself; after a fall into the void the arms stayed
+    /// in front of the view of the body.
+    fn coop_first_person_hidden(&mut self, pawn: ObjId, hidden: bool) {
+        let weapon = self.prop(pawn, "Weapon").as_object().filter(|&o| self.coop_object_alive(o));
+        let second = weapon.and_then(|w| self.prop(w, "MySlave").as_object());
+        let held = [weapon, second, self.prop(pawn, "SelectedItem").as_object(), self.prop(pawn, "LHand").as_object()];
+        for o in held.into_iter().flatten() {
+            if !self.coop_object_alive(o) {
+                continue;
+            }
+            self.set_prop(o, "bOwnerNoSee", Value::Bool(hidden));
+            // Back in play, their own RenderOverlays shows them again (bRendered && bHidden).
+            if hidden {
+                self.set_prop(o, "bHidden", Value::Bool(true));
+            }
+            let _ = self.call_named(o, "RefreshDisplaying", vec![]);
+        }
     }
 
     /// HookProjectile.ProcessTouch with another player's pawn: in the game any actor touched
@@ -560,10 +630,13 @@ impl Vm {
             }
         }
         let Some(pawn) = pawn else { return false };
+        let body = self.coop.bodies.get(i).copied().flatten().filter(|&b| b != pawn && self.coop_object_alive(b));
         if fallen.is_some() {
-            self.log.push(format!("Log: Co-op: player {} back next to a teammate", i + 1));
-            return true;
-        }
+            self.coop_first_person_hidden(pawn, false);
+            // A fall into the void is a death: what a body would give back is lost with it,
+            // and the player gets the map's start equipment below like any returning player.
+            self.coop_loot_lost(pawn);
+        } else {
         // New pawn: possessed like at the start of a map.
         self.set_prop(pc, "Pawn", Value::Object(None));
         if let Err(e) = self.call_named(pc, "Possess", vec![Value::Object(Some(pawn))]) {
@@ -580,30 +653,53 @@ impl Vm {
             }
         }
         let _ = self.call_named(pc, "ClientSetRotation", vec![facing]);
-        // Equipment: the map's starting equipment, then what the teammate carries (weapons and
-        // items, so that nobody is left without the grapple or a key).
+        }
+        // Equipment: what the map itself gives at its start in solo (MapInfo.InitialInv, with its
+        // starting ammunition), then the teammate's progression items only (the grapple, keys,
+        // quest items, skills), so that nobody is left stuck. No weapon, ammunition, armour or
+        // medkit of the teammate, nor the Select level choice: a death costs the equipment.
+        // First what every player gets at their start (XIIIGameInfo.AcceptInventory): the
+        // mutator's default weapon in hand (AddDefaultInventory: the fists) and the left hand.
+        let _ = self.call_named(game, "AddDefaultInventory", vec![Value::Object(Some(pawn))]);
+        if let Some(class) = self.class("XIIILeftHand") {
+            let has = self.call_named(pawn, "FindInventoryType", vec![Value::Class(Some(class))]).ok().and_then(|v| v.as_object()).filter(|&o| self.coop_object_alive(o));
+            let hand = has.or_else(|| {
+                let at = self.prop(pawn, "Location").as_vector();
+                let mut args = [Value::Class(Some(class)), Value::Object(Some(pawn)), Value::Name(crate::value::NameStruct::from(String::new())), Value::vector(at[0], at[1], at[2]), Value::rotator(0, 0, 0)];
+                let hand = crate::natives::call(self, "Spawn", game, &mut args, &[true, true, false, true, false]).ok().and_then(|v| v.as_object())?;
+                let _ = self.call_named(hand, "GiveTo", vec![Value::Object(Some(pawn))]);
+                self.set_prop(hand, "Instigator", Value::Object(Some(pawn)));
+                Some(hand)
+            });
+            self.set_prop(pawn, "LHand", Value::Object(hand));
+        }
         let map_info = self.prop(game, "MapInfo").as_object().filter(|&m| self.coop_object_alive(m));
         if let Some(map_info) = map_info {
             self.coop.sharing = true;
             let _ = self.call_named(map_info, "SetUpInitialInventory", vec![Value::Object(Some(pawn))]);
             self.coop.sharing = false;
-            self.coop_copy_equipment(map_info, mate, pawn);
+            {
+                // The player's own progression items first, from their body: the items the
+                // story gave them alone move as they are (a stopwatch the map's script
+                // holds); then whatever the teammate has that they lack.
+                if let Some(body) = body {
+                    for item in self.coop_inventory_of(body) {
+                        let single = self.objects[item].as_ref().map(|x| x.class).is_some_and(|c| self.coop_single_item(c));
+                        if single {
+                            self.coop_item_moved(body, pawn, item);
+                        }
+                    }
+                    self.coop_copy_progression(map_info, body, pawn);
+                }
+                self.coop_copy_progression(map_info, mate, pawn);
+            }
             // The story player's pawn is the one the map's scripts know.
             if i == 0 {
                 self.set_prop(map_info, "XIIIPawn", Value::Object(Some(pawn)));
             }
         }
-        // Weapon in hand: the teammate's kind if the new pawn has it.
-        let wanted = self.prop(mate, "Weapon").as_object().filter(|&w| self.coop_object_alive(w)).and_then(|w| self.objects[w].as_ref().map(|x| x.class));
-        if let Some(class) = wanted {
-            if let Some(weapon) = self.call_named(pawn, "FindInventoryType", vec![Value::Class(Some(class))]).ok().and_then(|v| v.as_object()) {
-                for flag in ["bWeaponMode", "bWaitForWeaponMode"] {
-                    self.set_prop(pc, flag, Value::Bool(true));
-                }
-                self.set_prop(pc, "bWeaponBlock", Value::Bool(false));
-                self.set_prop(pawn, "PendingWeapon", Value::Object(Some(weapon)));
-                let _ = self.call_named(pawn, "ChangedWeapon", vec![]);
-            }
+        if let Some(body) = body {
+            self.coop_body_keeps_loot_only(body);
         }
         self.log.push(format!("Log: Co-op: player {} back", i + 1));
         true

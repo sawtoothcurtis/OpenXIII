@@ -38,9 +38,15 @@ mod native_mode;
 
 static PLAY_AFTER_NEXT_FRAME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-#[cfg(windows)]
+// The heap's big allocations counted by family for the "memory:" lines (mem_report.rs).
+// mimalloc on Windows and Android.
+#[cfg(any(windows, target_os = "android"))]
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: openxiii_package::mem_census::Census<mimalloc::MiMalloc, false> = openxiii_package::mem_census::Census(mimalloc::MiMalloc);
+#[cfg(not(any(windows, target_os = "android")))]
+#[global_allocator]
+static ALLOCATOR: openxiii_package::mem_census::Census<std::alloc::System, false> = openxiii_package::mem_census::Census(std::alloc::System);
+mod mem_report;
 
 mod prop_geometry;
 mod render_quality;
@@ -57,6 +63,8 @@ mod sony_hid;
 mod touch_controls;
 #[cfg(any(target_os = "android", test))]
 mod console_recall;
+#[cfg(any(target_os = "android", test))]
+mod chat_line;
 mod aim_assist;
 mod cheats;
 #[cfg(target_os = "android")]
@@ -64,6 +72,7 @@ mod android;
 #[cfg(target_os = "android")]
 mod android_log;
 mod video_audio;
+mod background_network;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod linux_icon;
 mod frame_scale;
@@ -363,6 +372,12 @@ struct App {
     /// that the session keeps stepping, sending and receiving (`about_to_wait`).
     background_frame: bool,
     background_last: Option<Instant>,
+    /// Android: the app is in the background, its surface taken away (`suspended` until
+    /// `resumed`).
+    android_suspended: bool,
+    /// Android: last frame run without drawing for a network game in the background
+    /// (background_network.rs).
+    background_net_last: Option<Instant>,
     game: Option<game::Game>,
     /// Gamepads enumerated at startup (gilrs), given to the VM like DirectInput.
     pads: Option<pad::Pads>,
@@ -403,6 +418,9 @@ struct App {
     lockstep_fresh: bool,
     /// A lockstep meeting under way (lockstep_play.rs).
     lockstep_meeting: Option<Box<lockstep_play::MeetState>>,
+    /// The levels a mod brings on one machine of the session only (lowercase map, mod folder):
+    /// the session ends when it goes there.
+    lockstep_mod_levels: Vec<(String, String)>,
     /// Lockstep co-op, a new game: the session met, its first level waiting for the end of the
     /// New game video (lockstep_intro_poll); the gamepad buttons down at the last look.
     lockstep_intro: Option<Box<(lockstep_play::Runner, openxiii_vm::travel::TravelRequest)>>,
@@ -418,6 +436,8 @@ struct App {
     lockstep_hold: Option<(renderer::PresentHold, u64)>,
     /// Frames of the level drawn off screen behind that picture (lockstep_play.rs).
     lockstep_hold_warm: u32,
+    /// The step drawn last behind the kept loading picture (`lockstep_hold_frame`).
+    lockstep_hold_drawn: Option<u64>,
     /// The start state of the next session (travel items, music, checkpoints), as the host has it.
     lockstep_start_state: Option<Vec<(String, Vec<u8>)>>,
     /// The Select level equipment is being given at a step (lockstep sessions give it only then).
@@ -429,7 +449,6 @@ struct App {
     /// window's SaveMenuStack), given back to the menus' new VM after the session.
     lockstep_menus: Option<Vec<String>>,
     viewer: ViewerState,
-    lockstep_host_started: bool,
     /// The waiting sign of this frame for the single view (meeting).
     lockstep_sign_now: Vec<openxiii_vm::canvas::HudDraw>,
     /// UEngLoadingAnimationThread (one object for the whole session) and the rand() of its thread.
@@ -901,6 +920,11 @@ fn draw_viewport_view(
     draw_viewport_frame(r, g, library, characters, &f, slot, shadow_frame, target, extra)
 }
 
+/// End of stage `k` of a view (measurement, development builds).
+#[inline(always)]
+fn view_step(_k: usize) {
+}
+
 /// Rendering of a viewport whose UGameEngine::Draw was done by the VM (`f`): see
 /// `draw_viewport_view`.
 fn draw_viewport_frame(
@@ -923,9 +947,21 @@ fn draw_viewport_frame(
     r.lens = f.lens;
     // Local split screen: the weapon keeps the height it has in the whole window (old co-op mod).
     // Side by side (split_layout.rs: a view narrower than the window, as high as it), the weapon
-    // as in a solo window of the view's shape (Hor+ keeps a 4:3 window's height of view).
-    r.overlay_aspect_cap = g.vm.local_split().then(|| {
-        let view_aspect = f.rect[2] as f32 / f.rect[3].max(1) as f32;
+    // as in a solo window of the view's shape (Hor+ keeps a 4:3 window's height of view). A
+    // network co-op machine showing its one player's view over the whole window: its first-person
+    // models framed as in a solo game, not as a split-screen view (another near plane and weapon
+    // size, which drew the 9 mm's silencer unlike solo). The scene keeps the split-screen angle
+    // the game's visibility used (coop::split_view_fov): given as the player's FovAngle widened
+    // by `scene_widen`, the factor solo's Hor+ would be, which first-person models leave out as
+    // in solo.
+    let view_aspect = f.rect[2] as f32 / f.rect[3].max(1) as f32;
+    let whole_window = g.vm.lockstep_on() && (view_aspect - r.window_aspect()).abs() < 0.01;
+    let own_fov = f.player.map(|p| g.vm.propr(p, "FovAngle").as_float()).filter(|a| (1.0..170.0).contains(a));
+    r.scene_widen = own_fov.filter(|_| whole_window && f.scene.is_none()).map(|a| {
+        r.fov = Some(a);
+        ((f.fov.clamp(1.0, 170.0).to_radians() / 2.0).tan() / (a.to_radians() / 2.0).tan()).max(1.0)
+    });
+    r.overlay_aspect_cap = (g.vm.local_split() && r.scene_widen.is_none()).then(|| {
         if view_aspect < r.window_aspect() { openxiii_vm::coop::REFERENCE_ASPECT } else { r.window_aspect() }
     });
     r.only_post_render = g.vm.only_post_render;
@@ -975,6 +1011,9 @@ fn draw_viewport_frame(
     r.clear_volume = g.vm.view_volume_clear(f.player);
     r.volume_fog = g.vm.view_volume_fog(f.player);
     r.color_filter = f.filter.map(|c| [c[2], c[1], c[0], c[3]]);
+    view_step(0);
+    r.use_view_scenery(slot);
+    g.use_view_lights(slot);
     if let Some(c) = characters {
         let (weather, c2w) = g.weather(camera.position, camera.yaw, camera.pitch);
         r.view_size = Some([f.rect[2].max(1) as f32, f.rect[3].max(1) as f32]);
@@ -990,11 +1029,14 @@ fn draw_viewport_frame(
         r.set_prop_lights(g.prop_lights(c, &verts));
         r.set_hidden_owners(g.hidden_baked());
         r.set_texture_replacements(&g.vm.texture_replacements);
+        view_step(2);
         if let Some(w) = g.replaced_world(library, false) {
             r.set_replaced(w.as_ref());
         }
+        view_step(1);
         r.update_sine(library, Some(&g.sine_drawn()), view_in_water(g, f.player));
         r.set_bsp_visible(g.bsp_visible());
+        view_step(7);
         let mut jobs = lockstep_play::LOCKSTEP_SHADOW_JOBS.with(|l| std::mem::take(&mut *l.borrow_mut()));
         let preview = lockstep_play::LOCKSTEP_STEP_SCENE.with(|l| l.borrow_mut().take()).map(|step| g.vm.swap_view_output(step));
         jobs.extend(g.update_shadows(c, camera.position, &|k| r.cartoon_dir(k), shadow_frame, Some(slot)));
@@ -1006,10 +1048,12 @@ fn draw_viewport_frame(
             g.for_each_shadow_mesh(c, &jobs, |first, mesh, id| r.set_shadow_vertices_id(first, mesh, id));
         }
         r.set_shadow_jobs(jobs);
+        view_step(3);
         r.update_dynamic(&verts, &g.first_person(c));
         r.set_ignore_vignette(&g.ignore_vignette(c));
         r.set_vignette_owners(g.vignette_baked());
         r.set_translucent_keys(g.translucent_keys(c));
+        view_step(4);
         let (sprites, meshes) = g.particle_sprites_for(&camera, f.player.or(f.view.and_then(|v| v.0)));
         let model = r.model();
         let mut projectors = g.projector_draws(&camera, model.as_deref(), f.fov);
@@ -1021,11 +1065,14 @@ fn draw_viewport_frame(
         r.set_trails(g.trail_batches(&camera));
         r.set_particles(&sprites, &meshes, library);
         r.set_bsp_projectors(&projectors, library);
+        view_step(5);
     }
     render_targets(r, g, characters, &targets, library);
+    view_step(6);
     // The scene in its own rectangle when it has one (the character screen's live-view panel).
     let rect = f.rect.map(|k| k as f32);
     r.draw_view_in(target, &camera, rect, f.scene.map(|s| s.map(|k| k as f32)), library);
+    view_step(8);
     openxiii_assets::arm_extension::set_screen_view(0);
     r.lens = [0.0; 2];
     r.in_panel = false;
@@ -1247,10 +1294,13 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let _math = self.game_math().enter();
         self.run_background_lockstep(event_loop);
+        #[cfg(target_os = "android")]
+        self.run_background_network(event_loop);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let _math = self.game_math().enter();
+        self.android_suspended = false;
         if let Some(window) = &self.window {
             // Android: back in the foreground, surface rebuilt on the new native window.
             if let Some(r) = &mut self.renderer {
@@ -1464,8 +1514,9 @@ impl ApplicationHandler for App {
                     if self.lockstep_intro_key(code, pressed) {
                         return;
                     }
-                    // A co-op meeting's waiting sign: Escape gives it up (lockstep_play.rs).
-                    if pressed && code == KeyCode::Escape && self.lockstep_meet_cancel() {
+                    // A co-op meeting's waiting sign: Escape gives it up (lockstep_play.rs), or
+                    // closes the chat line open over it (lobby.rs).
+                    if pressed && code == KeyCode::Escape && self.lobby_chat_line().is_none() && self.lockstep_meet_cancel() {
                         return;
                     }
                     // A session step waiting for the other machine: Escape's Wait / Quit choice.
@@ -1490,6 +1541,14 @@ impl ApplicationHandler for App {
                             toggle_fullscreen(&mut g.vm, w);
                         }
                         return;
+                    }
+                    // Network co-op lobby: the guest watching the host's menus, the chat line
+                    // (Alt and its shortcuts stay the window's).
+                    if !self.alt_down && !is_synthetic {
+                        let vk = vk_codes(code).last().copied().unwrap_or(0);
+                        if self.lobby_key(vk, pressed, event.repeat, event.text.as_deref()) {
+                            return;
+                        }
                     }
                     // Gamepad settings page open: the keys go to it (releases still reach the
                     // game).
@@ -1601,6 +1660,8 @@ impl ApplicationHandler for App {
             }
             // Visit mode: right click to look. Play mode: DirectInput mouse
             // buttons (IK_LeftMouse, IK_RightMouse, IK_MiddleMouse).
+            // Network co-op lobby: the guest watching the host's menus moves nothing there.
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } | WindowEvent::MouseWheel { .. } | WindowEvent::Touch(_) if self.lobby_watching() => {}
             WindowEvent::MouseInput { state, button, .. } if self.game.is_some() => {
                 if state == ElementState::Pressed {
                     self.aim_on_pad = false;
@@ -1705,8 +1766,9 @@ impl ApplicationHandler for App {
                 // advances if the window is in the foreground and not minimized; sound is paused when the
                 // foreground is lost, resumed on return. The startup videos run before MainLoop.
                 // Lockstep co-op: a session is a network game for this rule (the other machine needs
-                // this one's steps): it keeps running without the foreground, sound included.
-                let in_session = self.lockstep.is_some();
+                // this one's steps): it keeps running without the foreground, sound included. So is
+                // a host waiting for its guest: it still answers the games' search and the guest.
+                let in_session = self.network_coop();
                 let tick = match &mut self.game {
                     Some(g) => {
                         let network = g.vm.ipdrv.net_driver.is_some() || in_session;
@@ -1848,7 +1910,7 @@ impl ApplicationHandler for App {
                     self.draw_frame(dt);
                     if settling.is_some() {
                         if let Some(r) = self.renderer.as_mut() {
-                            r.warming = false;
+                            r.end_warming();
                             r.draw_hidden = false;
                         }
                         self.level_settle_step();
@@ -1917,6 +1979,8 @@ impl ApplicationHandler for App {
         if let Some(r) = &mut self.renderer {
             r.drop_surface();
         }
+        // A classic network game keeps running without drawing (background_network.rs).
+        self.android_suspended = true;
         self.background_sound_pause();
         // A network co-op session: the game loop stops while in the background; the other
         // machine is told, so that it waits for this one instead of ending the session after
@@ -1944,6 +2008,7 @@ impl ApplicationHandler for App {
         if self.lockstep.is_some() {
             self.lockstep_end("this machine's game was closed");
         }
+        self.lobby_close();
         if let Some(c) = self.game.as_mut().and_then(|g| g.vm.config.as_mut()) {
             c.flush();
         }
@@ -1960,7 +2025,7 @@ impl ApplicationHandler for App {
             // IK_MouseX = dx and IK_MouseY = −dy.
             // Improved build: behind the recap bubbles the level does not run yet, the mouse
             // does not turn its view.
-        if self.waiting_for_recap() || self.level_settle.is_some() { return; }
+        if self.waiting_for_recap() || self.level_settle.is_some() || self.lobby_watching() { return; }
             if let Some(g) = &mut self.game {
                 let (dx, dy) = (delta.0 as i32, delta.1 as i32);
                 g.vm.win_input.active = true;
@@ -1982,6 +2047,13 @@ impl ApplicationHandler for App {
 
 impl App {
 
+    /// A network co-op game this machine takes part in, for the rule of the game without the
+    /// foreground: a lockstep session, or a host's meeting waiting for its guest (the guest's
+    /// search and its join are answered while the window is behind another one).
+    fn network_coop(&self) -> bool {
+        self.lockstep.is_some() || self.lockstep_meeting.as_ref().is_some_and(|m| !m.guest) || self.lobby_open()
+    }
+
     /// The application leaves the foreground (Android: focus lost, or the surface taken away when
     /// another app comes in front): what MainLoop does on its next frame without the foreground,
     /// done at once, since Android runs no more frames once the activity is paused. In single
@@ -1989,7 +2061,7 @@ impl App {
     /// and resumed by the first frame back in the foreground (ClientLoop::frame); the world does
     /// not advance meanwhile, as no frame runs. A network game keeps its sound, as in MainLoop.
     fn background_sound_pause(&mut self) {
-        let in_session = self.lockstep.is_some();
+        let in_session = self.network_coop();
         let Some(g) = self.game.as_mut() else { return };
         let network = g.vm.ipdrv.net_driver.is_some() || in_session;
         let always_active = false;
@@ -2029,9 +2101,14 @@ impl App {
         if let Some(s) = self.level_settle.take() {
             self.level_settle_end(s);
         }
+        // Network co-op lobby: heard by the other machine through the whole load.
+        self.lobby_load_start();
+        #[cfg(target_os = "android")]
+        touch_controls::chat_button_off();
         self.travel(req);
         let hold = self.travel_hold.take();
         self.warm_after_travel(hold, true);
+        self.lobby_load_end();
     }
 
     /// After a travel (its map built while `hold` shows the loading picture again): the level
@@ -2068,7 +2145,7 @@ impl App {
                 self.draw_frame(0.0);
             }
             if let Some(r) = self.renderer.as_mut() {
-                r.warming = false;
+                r.end_warming();
             }
             let level_time = self.game.as_ref().map_or(0.0, |g| g.vm.level_time);
             renderer::diag(&format!("load: level warmed up behind the loading picture in {} ms (first logic step {first_step} ms, level time {level_time:.3} s)", started.elapsed().as_millis()));
@@ -2080,6 +2157,7 @@ impl App {
             // Polled without blocking: the picture's thread keeps presenting meanwhile.
             r.wait_idle_sharing(std::time::Duration::from_secs(2));
             renderer::diag(&format!("load: graphics card idle after {} ms", gpu.elapsed().as_millis()));
+            mem_report::note("level warmed up", r.gpu_memory());
             // Network co-op in lockstep: the picture stays until the other machine is in the
             // level too (lockstep_hold_frame), so that both players see it at the same time.
             match self.lockstep.as_ref().filter(|l| l.local_player().is_some()).map(|l| l.step) {
@@ -2226,6 +2304,16 @@ impl App {
             let size = self.draw_size();
             self.lockstep_sign_now = self.lockstep_sign(size.width.max(1) as f32, size.height.max(1) as f32);
         }
+        // The lobby before it: the guest's wait for the host, the chat.
+        if self.lobby_open() {
+            let size = self.draw_size();
+            let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
+            if self.lockstep_meeting.is_none() {
+                self.lockstep_sign_now = self.lockstep_sign(w, h);
+            }
+            let over = self.lobby_overlay(w, h);
+            self.lockstep_sign_now.extend(over);
+        }
         {
             static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -2241,6 +2329,11 @@ impl App {
             if openxiii_package::events::window_frame(n) {
                 std::process::exit(0);
             }
+        }
+        // A "memory:" line every few seconds, and at each Android request to trim memory.
+        {
+            let renderer = &self.renderer;
+            mem_report::tick(self.game.is_some(), || renderer.as_ref().and_then(|r| r.gpu_memory()));
         }
         if let (Some(r), Some(g)) = (&mut self.renderer, &mut self.game) {
             r.consume_engine_flush(&mut g.vm);
@@ -2265,6 +2358,7 @@ impl App {
         // turns Hor+ off, Renderer::view_widen).
         if let Some(r) = &mut self.renderer {
             r.overlay_aspect_cap = None;
+            r.scene_widen = None;
         }
         let mut step_value = Instant::now();
         let mut mark_step = |perf: &mut [f64; 9], k: usize| {
@@ -2334,6 +2428,8 @@ impl App {
                 self.gamepad_page.draw_on_screen(&mut g.vm, &config, page, menus.size.0, gamepad, &mut quads);
             }
             cheats::draw_message(&self.cheats, g, &mut quads);
+            // Network co-op lobby: the host's menus shown to its guest.
+            self.viewer.lobby_screen(g, (size.width.max(1), size.height.max(1)), &mut quads);
             quads.extend(std::mem::take(&mut self.lockstep_sign_now));
             r.consume_engine_flush(&mut g.vm);
             // URenderTargetMaterial::Update renders the scene at PostRender time,
@@ -2364,6 +2460,7 @@ impl App {
             let t_a = std::time::Instant::now();
             let moved = g.baked_moved_image();
             let t_b = std::time::Instant::now();
+            g.list_every_item(false);
             g.list_characters(r, library, &mut self.characters, &moved);
             let t_c = std::time::Instant::now();
             // StaticMeshes changed by the script (Amos01: DisplayScreen).
@@ -2453,8 +2550,20 @@ impl App {
         // Actors created or destroyed: list of drawn meshes rebuilt, once per frame.
         if let (Some(r), Some(g), Some(library)) = (&mut self.renderer, &mut self.game, &mut self.library) {
             let moved = g.baked_moved_image();
+            // This list is made before the views: what they draw is known only for lockstep co-op's
+            // view, kept from its step.
+            g.list_every_item(self.lockstep.is_none());
+            for &slot in &slots {
+                g.note_shown(None, g.vm.local_controller_of_slot(usize::from(slot)));
+            }
+            if self.lockstep.is_some() {
+                g.list_lockstep();
+                g.note_shown(self.lockstep_output.as_ref(), g.vm.lockstep_local_controller());
+                g.note_shown(None, lockstep_view.as_ref().and_then(|(f, _)| f.player));
+            }
             g.list_characters(r, library, &mut self.characters, &moved);
         }
+        view_step(1);
         let Some(r) = self.renderer.as_mut() else { return };
         r.frame.count = r.frame.count.wrapping_add(1);
         r.frame.delta = dt;
@@ -2466,11 +2575,11 @@ impl App {
                 return;
             }
         };
+        view_step(8);
         self.shadow_frame = self.shadow_frame.wrapping_add(1);
         // Lockstep meeting under way (the co-op character screen once confirmed): its waiting
-        // sign, in window pixels, over the last view drawn.
-        let mut meet_sign = std::mem::take(&mut self.lockstep_sign_now);
-        let last = slots.len().saturating_sub(1);
+        // sign, and the lobby's chat, in window pixels: in every view, each one showing its part.
+        let meet_sign = std::mem::take(&mut self.lockstep_sign_now);
         for (n, slot) in slots.into_iter().enumerate() {
             let (Some(r), Some(g), Some(library)) = (&mut self.renderer, &mut self.game, &mut self.library) else { break };
             // This view's player's gamepad settings page (gamepad_page.rs).
@@ -2488,9 +2597,7 @@ impl App {
                 let rect = g.vm.view_rect_of_slot(usize::from(slot), (client.0 as i32, client.1 as i32)).map(|v| v as f32);
                 page.draw(&mut g.vm, &self.gamepad_config, client.0, rect, gamepad, &mut extra);
             }
-            if n == last {
-                extra.append(&mut meet_sign);
-            }
+            extra.extend(meet_sign.iter().cloned());
             if let Some(camera) = draw_viewport_view(r, g, library, self.characters.as_ref(), slot, client, self.shadow_frame, &target, &extra) {
                 self.camera = camera;
             }
@@ -2503,6 +2610,7 @@ impl App {
             }
             r.present(frame);
         }
+        view_step(8);
     }
 
     /// UGameEngine::PaintProgress, called by LoadMap before loading the next
@@ -2561,6 +2669,12 @@ impl App {
 
     fn travel(&mut self, mut req: openxiii_vm::travel::TravelRequest) {
         let _math = self.game_math().enter();
+        // Network co-op: a load blocks this machine (a phone may take more than the usual
+        // timeout); the other machine is told so that it waits for it, until the level's start
+        // (lockstep_hold_frame).
+        if let Some(r) = self.lockstep.as_mut() {
+            r.tell_paused(true);
+        }
         // Improved build: the mods' scripts hear the change of map first (on("map_end"),
         // on("loading")), the old level still there; one may hold the start behind its own
         // loading screen (hold_start()).
@@ -2591,6 +2705,11 @@ impl App {
         // A held start: the mod's loading screen stays while the map loads in the background and
         // until the mod releases it (recap_step); the event loop keeps running meanwhile.
         if held { self.start_loading_recap(req, map, &game_dir); return; }
+        // A session's start map (lockstep, a new VM made for it): the level being left is not
+        // drawn again, only the loading animation is until the new level is there.
+        if self.lockstep_fresh {
+            self.release_level_drawing();
+        }
         let mut anim = self.loading_anim.take();
         // Improved build: the animation's frames are kept, so that its turn goes on once the
         // rest of the travel blocks this thread (Renderer::hold_start).
@@ -2633,6 +2752,20 @@ impl App {
         self.begin_level_hold(&mut anim, next_anim);
         self.loading_anim = anim;
         self.finish_travel(req, map, loaded);
+    }
+
+    /// What only drew the level being left goes before the next one is read: its characters, the
+    /// geometry and textures uploaded for it (the renderer made again with no level, as the travel
+    /// does with the new one) and the packages read for it (the loading animation reads its own
+    /// again). Leaving the co-op character screen, its 31 characters were otherwise still in
+    /// memory while the level loaded: on a 4 GB phone joining a session, Android closed the game.
+    fn release_level_drawing(&mut self) {
+        self.characters = None;
+        let Some(library) = self.library.as_mut() else { return };
+        *library = library.fresh_copy();
+        if let Some(r) = self.renderer.take() {
+            self.renderer = Some(r.rebuild(&openxiii_assets::world::World::default(), library));
+        }
     }
 
     /// End of UGameEngine::LoadMap once the map is read: the new level, its rendering and sound.
@@ -2681,6 +2814,15 @@ impl App {
             self.local_play = p;
         }
         let local_play = self.local_play;
+        // A new VM (a session's start map, or the menus after a session): the VM being left, its
+        // level and the characters it shows go first, as the level does when the VM is reused
+        // (unload_level). Kept until the new VM and its level were made, both were in memory at
+        // once: a phone joining a session from the character screen peaked 400 MB higher during
+        // the load than the level needs.
+        if fresh || restore {
+            self.characters = None;
+            self.game = None;
+        }
         let fresh_vm = fresh.then(|| {
             let mut vm = openxiii_vm::Vm::default();
             if let Some(session) = self.lockstep.as_ref().and_then(|r| r.session.as_ref()) { vm.session = session.clone(); }
@@ -2845,6 +2987,7 @@ impl App {
         }
         println!("travel to {map}: {:.0} ms", self.travel_started.elapsed().as_secs_f64() * 1000.0);
         renderer::diag(&format!("load: travel to {map} took {:.0} ms", self.travel_started.elapsed().as_secs_f64() * 1000.0));
+        mem_report::note(&format!("{map} loaded"), self.renderer.as_ref().and_then(|r| r.gpu_memory()));
         window.set_title(&if self.options.standalone { launcher::MARK.to_string() } else { format!("OpenXIII — {map}") });
         // The Select level equipment belongs to the start chosen on its page: back on the main
         // menu before its level was reached (the co-op character screen left with Back), it is
@@ -2918,6 +3061,8 @@ impl App {
         if self.lockstep_meeting.is_some() {
             self.lockstep_meet_poll();
         }
+        // The two machines before their meeting (the host's menus, the character screen).
+        self.lobby_frame();
         // A met session's New game video (lockstep_play.rs).
         if self.lockstep_intro.is_some() {
             self.lockstep_intro_poll();
@@ -3013,12 +3158,14 @@ impl App {
         // Improved build: the Mods page's focus moves (keys, gamepad, mouse) play the game's
         // focus tick, as the game's own buttons do.
         play_mods_menu_ticks(&mut self.viewer, self.game.as_mut());
+        let lobby_masks = self.lobby_has_pads();
         if let (Some(pads), Some(game), Some(states)) = (&mut self.pads, &mut self.game, pad_states) {
             // "Select level" open: the gamepads belong to it, the game sees them at rest.
             // Improved build: the Mods page open has the gamepads (Select level then sees none).
             let (url, mask_value) = self.viewer.route_menu_gamepad(&mut self.choice, pads, dt);
             // The first player's gamepad settings page has its gamepads: the game sees them at
             // rest; in split screen only the first player's, the other players keep theirs.
+            let mask_value = mask_value || lobby_masks;
             let page_masks = |i: usize| page_has_pad && page_pads.as_ref().is_none_or(|m| m.contains(&i));
             for (i, state) in states.into_iter().enumerate() {
                 game.vm.set_pad_state(i, Some(if mask_value || page_masks(i) || pads_of_pages.contains(&i) { Default::default() } else { state }));
@@ -3910,6 +4057,8 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
         occluded: false,
         background_frame: false,
         background_last: None,
+        android_suspended: false,
+        background_net_last: None,
         game,
         pads: pad::Pads::new(),
         choice,
@@ -3941,16 +4090,17 @@ pub(crate) fn start_app(run_loop: impl FnOnce() -> EventLoop<()>) {
         lockstep_output_step: u64::MAX,
         lockstep_view_prev: None,
         lockstep_meeting: None,
+        lockstep_mod_levels: Vec::new(),
         lockstep_intro: None,
         lockstep_intro_pad: 0,
         lockstep_gone_choice: None,
         lockstep_kept_settings: Vec::new(),
         lockstep_hold: None,
         lockstep_hold_warm: 0,
+        lockstep_hold_drawn: None,
         lockstep_sign_now: Vec::new(),
         lockstep_start_state: None,
         lockstep_equipment_now: false,
-        lockstep_host_started: false,
         lockstep_restore: false,
         lockstep_menus: None,
         loading_anim: None,
@@ -4061,6 +4211,7 @@ async fn capture_shot(
     let (w, h) = options.size;
     // Split screen: each viewport in its rectangle (like draw_frame_views).
     if let Some(g) = game.as_deref_mut().filter(|g| g.active_viewports().len() > 1 || character_screen_on(g)) {
+        g.list_every_item(true);
         let chars = g.characters(library);
         let (indices, batches, owners) = g.character_layout(&chars);
         r.set_dynamic(&g.character_frame(&chars), &indices, &batches, &owners, library);

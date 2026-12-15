@@ -58,9 +58,46 @@ pub fn open(device: &wgpu::Device, info: &wgpu::AdapterInfo) {
     *open = Some(Open { cache, file, saved: data.map_or(0, |d| d.len()) });
 }
 
-/// The open cache, for a pipeline descriptor.
+/// The open cache, for a pipeline descriptor (a pipeline about to be made: noted for
+/// `save_during_play`).
 pub fn get() -> Option<wgpu::PipelineCache> {
-    OPEN.lock().ok()?.as_ref().map(|o| o.cache.clone())
+    let cache = OPEN.lock().ok()?.as_ref().map(|o| o.cache.clone())?;
+    if let Ok(mut d) = DIRTY.lock() {
+        let now = std::time::Instant::now();
+        let (first, _, count) = d.get_or_insert((now, now, 0));
+        *d = Some((*first, now, *count + 1));
+    }
+    Some(cache)
+}
+
+/// Pipelines made since the last save: (first, last made, how many).
+static DIRTY: Mutex<Option<(std::time::Instant, std::time::Instant, u32)>> = Mutex::new(None);
+
+/// A quiet moment after pipelines made during play (QUIET after the last one), or at the
+/// latest LONGEST after the first: the cache written then, so that a phone closing the game
+/// (Android kills it when memory runs short, as a first join with an empty cache did) keeps
+/// what its driver compiled, and the next launch finds it instead of compiling it again.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether pipelines made from `first` to `last` are to be written at `now`.
+fn due((first, last): (std::time::Instant, std::time::Instant), now: std::time::Instant) -> bool {
+    now.saturating_duration_since(last) >= QUIET || now.saturating_duration_since(first) >= LONGEST
+}
+
+/// Called once a frame: writes the cache after pipelines made during play (see QUIET).
+pub fn save_during_play() {
+    let due = DIRTY.lock().ok().and_then(|mut d| {
+        let (first, last, count) = (*d)?;
+        due((first, last), std::time::Instant::now()).then(|| {
+            *d = None;
+            count
+        })
+    });
+    if let Some(count) = due {
+        crate::renderer::diag(&format!("pipeline cache: kept after {count} new pipelines"));
+        save();
+    }
 }
 
 /// Writes the cache to its file when it has grown (after a batch of new pipelines), on
@@ -80,4 +117,22 @@ pub fn save() {
             let _ = std::fs::remove_file(&tmp);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Pipelines made during play are written once a quiet moment comes, or during a long
+    /// burst at the latest LONGEST after the first, never in the middle of a short burst.
+    #[test]
+    fn pipelines_made_during_play_are_kept_soon() {
+        let t = Instant::now();
+        let at = |s: f32| t + Duration::from_secs_f32(s);
+        assert!(!due((at(0.0), at(0.5)), at(1.0)), "in the middle of a burst");
+        assert!(due((at(0.0), at(0.5)), at(2.6)), "a quiet moment after the burst");
+        assert!(due((at(0.0), at(14.5)), at(15.2)), "a long burst: written at the latest");
+        assert!(!due((at(0.0), at(9.0)), at(10.0)), "a long burst before LONGEST");
+    }
 }

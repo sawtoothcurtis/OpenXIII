@@ -85,7 +85,7 @@ fn offset(l: &Listener, pos: [f32; 3]) -> ([f32; 3], f32) {
 }
 
 /// Settings for one listener: [pan, pitch, volume, front].
-fn single(l: &Listener, pos: [f32; 3], vel: [f32; 3], rolloff: [f32; 4], pan_coeff: f32) -> [f32; 4] {
+pub(crate) fn single(l: &Listener, pos: [f32; 3], vel: [f32; 3], rolloff: [f32; 4], pan_coeff: f32) -> [f32; 4] {
     // Attenuation distance: (Y² + X²) + Z².
     let d = [pos[0] - l.pos[0], pos[1] - l.pos[1], pos[2] - l.pos[2]];
     let dist = ((d[1] * d[1] + d[0] * d[0]) + d[2] * d[2]).sqrt();

@@ -10,6 +10,7 @@ pub mod background;
 pub mod env;
 pub mod events;
 pub mod loadings;
+pub mod mem_census;
 pub mod library;
 pub mod overlay;
 mod properties;

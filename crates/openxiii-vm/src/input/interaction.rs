@@ -212,6 +212,11 @@ impl Vm {
             if self.objects.get(o).is_none_or(|x| x.is_none()) || !self.propr(o, B_ACTIVE).as_bool() {
                 continue;
             }
+            // Lockstep co-op: this machine's player's menu, open here only, takes no key of the
+            // game's steps (its own keys reach it here, lockstep_local_menu.rs).
+            if self.lockstep_gui_local(o) && !self.lockstep_local_scope() {
+                continue;
+            }
             let handled = if self.native_events(o) {
                 self.native_key_event(o, *key, *action, delta)
             } else {
@@ -237,6 +242,9 @@ impl Vm {
         while let Some(&o) = self.interactions_of(global, viewport).get(i) {
             i += 1;
             if self.objects.get(o).is_none_or(|x| x.is_none()) || !self.propr(o, B_ACTIVE).as_bool() {
+                continue;
+            }
+            if self.lockstep_gui_local(o) && !self.lockstep_local_scope() {
                 continue;
             }
             let handled = if self.native_events(o) {
@@ -306,10 +314,16 @@ impl Vm {
             if self.objects.get(o).is_none_or(|x| x.is_none()) || !self.propr(o, "bRequiresTick").as_bool() {
                 continue;
             }
+            // Lockstep co-op: this machine's player's menu, open here, ticks outside the game.
+            let local = self.lockstep_gui_local(o);
+            let swapped = local && self.lockstep_local_begin();
             if self.native_events(o) {
                 self.native_tick(o, dt);
             } else {
                 self.interaction_event(o, "Tick", vec![Value::Float(dt)]);
+            }
+            if local {
+                self.lockstep_local_end(swapped);
             }
         }
     }
@@ -344,6 +358,13 @@ impl Vm {
             if self.objects.get(o).is_none_or(|x| x.is_none()) || !self.propr(o, B_VISIBLE).as_bool() {
                 continue;
             }
+            // Lockstep co-op: this machine's player's menu, open here, is drawn outside the game,
+            // and only in a view this machine shows.
+            let local = self.lockstep_gui_local(o);
+            if local && self.view_state_only {
+                continue;
+            }
+            let swapped = local && self.lockstep_local_begin();
             if self.native_events(o) {
                 if post {
                     self.native_post_render(o, canvas);
@@ -352,6 +373,9 @@ impl Vm {
                 }
             } else {
                 self.interaction_event(o, if post { "PostRender" } else { "PreRender" }, vec![Value::Object(Some(canvas))]);
+            }
+            if local {
+                self.lockstep_local_end(swapped);
             }
         }
     }

@@ -17,7 +17,8 @@ Not affiliated with or endorsed by Ubisoft.
 - Modern resolutions and aspect ratios (widescreen, ultrawide).
 - Graphics settings with three modes: Original (the 2003 PC game's look), Enhanced (every
   improvement on) and Custom, where each improvement has its own line on the Enhancements page.
-- A split-screen co-op mod for the campaign, and multiplayer (split screen and LAN).
+- A co-op mod for the campaign, for two players in split screen or over a local network (LAN),
+  PC and Android together, and multiplayer (split screen and LAN).
 - Controller support, with its own settings and the console versions' aim assist.
 - Android port, with touch controls or a controller.
 - Modding API (TOML and Lua), with examples and [documentation](docs/modding/README.md).
@@ -28,7 +29,7 @@ Not affiliated with or endorsed by Ubisoft.
 **Windows**
 
 1. Download a Windows zip and unzip it anywhere:
-   - [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-windows.zip): the graphics settings (Original, Enhanced or Custom), the co-op mod and mod support;
+   - [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-windows.zip): the graphics settings (Original, Enhanced or Custom), campaign co-op (split screen and LAN) and mod support;
    - [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-windows.zip): the original game only, without enhancements or mods.
 2. Run `XIII.exe` and select your original game's folder (`XIII` or its `System` folder).
 
@@ -43,6 +44,10 @@ compatibility settings. The first time, select your original game's folder.
 2. Download an APK on the phone and install it: [Enhanced](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Enhanced-android.apk) (the OpenXIII app)
    or [Classic](https://github.com/sawtoothcurtis/OpenXIII/releases/latest/download/OpenXIII-Classic-android.apk) (the OpenXIII Classic app). Both can be installed side by side.
 3. Open OpenXIII and pick that folder.
+
+**Campaign co-op over LAN** (Enhanced): both players need the same OpenXIII version, the same mods and
+their own copy of the game, on the same network or VPN. One player picks Co-op > Host LAN game, the other
+Co-op > Join LAN game.
 
 Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or the app's storage (Android). The game checks for
 updates at startup; on Windows, "Download and install" installs the new release and restarts the game.

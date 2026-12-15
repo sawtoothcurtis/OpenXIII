@@ -166,6 +166,7 @@ impl Vm {
                 (Some(p), Some(q)) => ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt() > limit,
                 _ => false,
             });
+            let jumped = jumped.filter(|_| !self.coop.keep_apart);
             if let Some(i) = jumped {
                 let _ = self.coop_regroup(i);
             }

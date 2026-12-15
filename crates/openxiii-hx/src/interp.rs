@@ -921,6 +921,7 @@ impl Engine {
 
     /// Runs the block described by `ctx` to its end.
     pub fn run(&mut self, ctx: &mut Ctx) {
+        let outer = std::mem::replace(&mut self.running, (ctx.actor, ctx.owner));
         let mut guard = 0u32;
         while ctx.pc < ctx.end {
             let op = self.code_u16(ctx, ctx.pc);
@@ -933,6 +934,7 @@ impl Engine {
                 break;
             }
         }
+        self.running = outer;
     }
 
     /// One operation (table). Original handlers by code:

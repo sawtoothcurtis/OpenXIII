@@ -149,6 +149,8 @@ pub struct HookEvent {
     pub text: Vec<u8>,
     pub float: f32,
     pub int: u32,
+    /// The actor and the sound key of the program writing it (network co-op: whose sound it is).
+    pub from: Option<(ActorId, u64)>,
 }
 
 /// Listener of a variable (targets of ` `).
@@ -349,6 +351,10 @@ pub struct Voice {
     pub starts: u32,
     /// Unique voice number (slots are reused).
     pub serial: u64,
+    /// Network co-op, output only (never read by the game): what this machine's own player
+    /// would hear differently from the shared microphones, as (attenuation difference in the
+    /// volume's unit, pan difference). See `Engine::local_listener`.
+    pub local: Option<[f32; 2]>,
     /// Streamed waves: ring and DirectSound channel, shared with the audio output.
     pub stream: Option<StreamHandle>,
     /// Seconds before the DirectSound cursor of a static buffer starts after Play: the
@@ -383,6 +389,11 @@ pub struct Engine {
     pub waves: HashMap<Cuuid, Rc<WaveInfo>>,
     /// Loaded banks, in order: name, resources and waves they added.
     pub banks: Vec<(String, Vec<Cuuid>, Vec<Cuuid>)>,
+    /// Banks of which only some resources were loaded (`load_bank_part`): the sound output
+    /// keeps only their waves.
+    pub partial_banks: Vec<String>,
+    /// The bank file last read by `load_bank_part` and its index, until `drop_part_file`.
+    pub(crate) part_file: Option<(std::path::PathBuf, std::rc::Rc<Vec<u8>>, std::rc::Rc<openxiii_assets::hx::HxBank>)>,
     pub unhandled: std::collections::BTreeMap<(&'static str, u32), u32>,
     objects: Vec<Option<Object>>,
     free_objects: Vec<usize>,
@@ -393,6 +404,14 @@ pub struct Engine {
     timer_serial: u32,
     /// Listeners (player camera).
     pub listeners: Vec<crate::listener::Listener>,
+    /// Network co-op, output only: this machine's own player's microphone. The game hears from
+    /// every player's microphone (`listeners`, the same on both machines); each 3D sound also
+    /// records how loud and where this one player alone would hear it (`Voice::local`), so
+    /// that each machine plays the sounds as in solo from its own player, nothing of the
+    /// game changing.
+    pub local_listener: Option<crate::listener::Listener>,
+    /// Attenuation and pan differences of the actor settings being sent (`apply_actor`).
+    local_sending: Option<[f32; 2]>,
     pub voices: Vec<Option<Voice>>,
     voice_serial: u64,
     /// Bits +0x0C/+0x0D left by the entries returned to the pool.
@@ -437,6 +456,8 @@ pub struct Engine {
     /// Writes of variables watched by the subsystem, with what the listener copies of them
     /// at write time.
     pub hook_events: Vec<HookEvent>,
+    /// The program being run and its actor (0, 0: none).
+    pub(crate) running: (ActorId, ObjId),
     /// Calls (listeners notified of a write), even without a listener: recorded for tests.
     pub notes_write: u32,
     /// ActorName and ActorType global variables, read by the
@@ -517,6 +538,8 @@ impl Engine {
             registry: HashMap::new(),
             waves: HashMap::new(),
             banks: Vec::new(),
+            partial_banks: Vec::new(),
+            part_file: None,
             unhandled: std::collections::BTreeMap::new(),
             objects: vec![None],
             free_objects: Vec::new(),
@@ -526,6 +549,8 @@ impl Engine {
             timer_list: Vec::new(),
             timer_serial: 0,
             listeners: Vec::new(),
+            local_listener: None,
+            local_sending: None,
             voices: vec![None],
             voice_serial: 0,
             entry_pool: Vec::new(),
@@ -550,6 +575,7 @@ impl Engine {
             logs: Vec::new(),
             channel_counts: [0; 8],
             hook_events: Vec::new(),
+            running: (0, 0),
             notes_write: 0,
             hook_actor_vars: None,
             ring_order: Vec::new(),
@@ -719,6 +745,11 @@ impl Engine {
             _ => None,
         }
     }
+    /// Every live HX actor (the sound log of development builds).
+    pub fn actor_ids(&self) -> Vec<ObjId> {
+        (0..self.objects.len() as ObjId).filter(|&i| self.actor(i).is_some()).collect()
+    }
+
     pub fn actor(&self, id: ObjId) -> Option<&ActorObj> {
         match &self.object(id)?.kind {
             ObjKind::Actor(a) => Some(a),
@@ -1116,6 +1147,9 @@ impl Engine {
                 let i = self.mem.u32(args) as i32;
                 let v = self.mem.f32(args + 4);
                 self.wave_set_volume(obj, i, v);
+                if i == 1 {
+                    self.local_note(voice);
+                }
             }
             0xc => {
                 let v = self.mem.f32(args);
@@ -1140,6 +1174,7 @@ impl Engine {
             }
             0x12 => {
                 let v = self.mem.f32(args);
+                self.local_note(voice);
                 if let Some(w) = self.wave_mut(obj) {
                     w.pan = v;
                 }
@@ -1175,6 +1210,7 @@ impl Engine {
                     w.volume = p[2];
                     w.fx = p[3];
                 }
+                self.local_note(voice);
                 if let Some(vo) = voice {
                     self.wave_set_volume(obj, 1, p[2]);
                     self.wave_set_pitch(obj, 1, p[1]);
@@ -1368,6 +1404,7 @@ impl Engine {
                 self.voice_serial += 1;
                 self.voice_serial
             },
+            local: None,
             stream: None,
             wait_delay: 0.0,
             launches: 0.0,
@@ -2223,6 +2260,13 @@ impl Engine {
         }
     }
 
+    /// The actor and the sound key of the program being run.
+    fn running_key(&self) -> Option<(ActorId, u64)> {
+        let (actor, program) = self.running;
+        let i = self.entry_index(actor, program)?;
+        self.actor(actor).map(|a| (actor, a.entries[i].key))
+    }
+
     /// Notifies the listeners of a variable modified by the subsystem.
     pub fn var_changed(&mut self, v: VarId) {
         self.var_write_notify(v);
@@ -2243,7 +2287,7 @@ impl Engine {
                         Some((name, kind)) => (self.var_string(name), self.var_u32(kind) as i32),
                         None => (Vec::new(), 0),
                     };
-                    let ev = HookEvent { code, actor, kind, text: self.var_string(v), float: self.var_f32(v), int: self.var_u32(v) };
+                    let ev = HookEvent { code, actor, kind, text: self.var_string(v), float: self.var_f32(v), int: self.var_u32(v), from: self.running_key() };
                     self.hook_events.push(ev);
                 }
             }
@@ -2545,6 +2589,11 @@ impl Engine {
             return;
         }
         let p = self.actor_params2d(actor);
+        self.local_sending = self.local_listener.as_ref().and_then(|l| {
+            let a = self.actor(actor)?;
+            let mine = crate::listener::single(l, a.pos, a.vel, a.rolloff, a.pan_coeff);
+            Some([mine[2] - p[2], mine[0] - p[0]])
+        });
         if e.single_2d {
             self.entry_send(actor, index, 0x16, &[p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), p[3].to_bits()]);
         } else {
@@ -2552,6 +2601,15 @@ impl Engine {
             self.entry_send(actor, index, 0x14, &[p[3].to_bits()]);
             self.entry_send(actor, index, 10, &[1, p[2].to_bits()]);
             self.entry_send(actor, index, 0x10, &[1, p[1].to_bits()]);
+        }
+        self.local_sending = None;
+    }
+
+    /// Network co-op: the voice whose actor settings are being sent records this machine's
+    /// own player's differences (`local_listener`), for the output only.
+    fn local_note(&mut self, voice: Option<VoiceId>) {
+        if let (Some(d), Some(vo)) = (self.local_sending, voice) {
+            self.voice_set(vo, |x| x.local = Some(d));
         }
     }
 

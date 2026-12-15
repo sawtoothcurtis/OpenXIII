@@ -6,7 +6,7 @@
 //! loads, once for the level:
 //! - the banks listed by `load_sound_banks` (every map, or this map);
 //! - for each sound named in a mod value (class, map addition, character, action), the smallest
-//!   bank that holds its resource, if no loaded bank has it;
+//!   bank that holds its resource (that resource only), if no loaded bank has it;
 //! - for each character voice a mod asks for (`CodeMesh` values), the banks that hold the
 //!   sounds of that voice in the onomatopoeia sets of the `Onomatopees` package (pain, death,
 //!   shouts…).
@@ -217,8 +217,32 @@ impl Vm {
         true
     }
 
-    /// Makes sound `path` playable: its resource, if no loaded bank has it, comes with the
-    /// smallest bank that holds it. Err: why not.
+    /// Loads from sound bank `name` only resource `id` and what it uses (Engine::load_bank_part):
+    /// one sound of another map, not its whole bank (seven whole banks for the Select level
+    /// weapons and the co-op voices were some 360 MB of samples on a phone, which Android
+    /// closed). True if it is loaded now.
+    pub(crate) fn mod_load_bank_part(&mut self, name: &str, id: Cuuid, why: &str) -> bool {
+        let Some(dir) = self.mod_bank_dir() else { return false };
+        let Some(game) = dir.parent().and_then(|d| d.parent()).map(Path::to_path_buf) else { return false };
+        let Some(hx) = self.audio.as_mut() else { return false };
+        let t = Instant::now();
+        let before = hx.engine.registry.len() + hx.engine.waves.len();
+        let ok = hx.engine.load_bank_part(&game, name, &[id]);
+        let added = (hx.engine.registry.len() + hx.engine.waves.len()).saturating_sub(before);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if !ok {
+            self.mod_report(format!("warning: sound bank {name} could not be loaded ({why})"));
+            return false;
+        }
+        self.mod_report(format!("sound bank {name}: {added} objects loaded for {why} ({ms:.1} ms)"));
+        if !self.mod_banks.iter().any(|(b, _, _)| b.eq_ignore_ascii_case(name)) {
+            self.mod_banks.push((name.to_string(), ms, 0));
+        }
+        true
+    }
+
+    /// Makes sound `path` playable: its resource, if no loaded bank has it, comes from the
+    /// smallest bank that holds it (that sound only, mod_load_bank_part). Err: why not.
     pub(crate) fn mod_ensure_sound(&mut self, path: &str, why: &str) -> Result<(), String> {
         let path = object_path(path).to_string();
         let Some(s) = self.audio_sound_ref(&path) else {
@@ -232,7 +256,7 @@ impl Vm {
         let Some(bank) = index.smallest_with(s.cuuid).map(str::to_string) else {
             return Err(format!("no sound bank holds {path}"));
         };
-        if self.mod_load_bank(&bank, why) {
+        if self.mod_load_bank_part(&bank, s.cuuid, why) {
             Ok(())
         } else {
             Err(format!("sound bank {bank} of {path} could not be loaded"))

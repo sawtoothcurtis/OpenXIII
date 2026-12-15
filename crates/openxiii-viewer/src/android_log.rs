@@ -20,7 +20,7 @@ const ANDROID_LOG_INFO: i32 = 4;
 
 /// `timed`: a second file the lines are added to, each with the seconds since the launch
 /// (test builds: a file the tester can reach and send back).
-pub fn redirect(file_value: &Path, timed: Option<&Path>) {
+pub fn redirect(file_value: &Path, mirror: Option<&Path>, timed: Option<&Path>) {
     let mut fds = [0i32; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
         return;
@@ -33,6 +33,7 @@ pub fn redirect(file_value: &Path, timed: Option<&Path>) {
         let _ = std::fs::create_dir_all(d);
     }
     let mut log = std::fs::File::create(file_value).ok();
+    let mut mirror = mirror.and_then(|p| std::fs::File::create(p).ok());
     let mut timed = timed.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let started = std::time::Instant::now();
     if let Some(f) = &mut timed {
@@ -44,6 +45,9 @@ pub fn redirect(file_value: &Path, timed: Option<&Path>) {
         for line_value in BufReader::new(read_value).lines() {
             let Ok(line_value) = line_value else { break };
             if let Some(f) = &mut log {
+                let _ = writeln!(f, "{line_value}");
+            }
+            if let Some(f) = &mut mirror {
                 let _ = writeln!(f, "{line_value}");
             }
             if let Some(f) = &mut timed {

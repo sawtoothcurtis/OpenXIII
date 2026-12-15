@@ -69,7 +69,19 @@ fn ds_pan(pan: f32) -> i32 {
 /// Left/right gains and frequency of a voice, as DirectSound would apply them.
 fn voice_params(v: &Voice) -> ([f32; 2], f64) {
     let freq = ((v.rate as f64 * v.pitch as f64) as i64).clamp(100, 100_000) as f64;
-    (ds_gains(v.gain, v.pan), freq)
+    let (gain, pan) = local_gain_pan(v.gain, v.pan, v.local);
+    (ds_gains(gain, pan), freq)
+}
+
+/// Network co-op: a 3D sound's volume and pan as this machine's own player alone hears it (as in
+/// solo), from the shared ones and that player's differences (`Voice::local`): the attenuation
+/// moves the volume's exponent (gain = e^(0.15 × volume)), the pan moves by its own
+/// difference. Split screen and solo (no differences): unchanged.
+fn local_gain_pan(gain: f32, pan: f32, local: Option<[f32; 2]>) -> (f32, f32) {
+    match local {
+        Some([att, dpan]) => ((gain * (0.15 * att).exp()).clamp(0.0, 1.0), (pan + dpan).clamp(0.0, 1.0)),
+        None => (gain, pan),
+    }
 }
 
 /// Streamed voices: the engine's DirectSound channel (two-half buffer, thread every 20 ms)
@@ -93,7 +105,8 @@ impl Iterator for StreamMix {
             self.block.clear();
             self.at = 0;
             s.render(&mut self.block, 256, OUT_RATE);
-            self.gains = ds_gains(s.chan.volume, s.chan.pan);
+            let (gain, pan) = local_gain_pan(s.chan.volume, s.chan.pan, s.chan.local);
+            self.gains = ds_gains(gain, pan);
         }
         let v = self.block[self.at][self.channel] * self.gains[self.channel];
         if self.channel == 1 {
@@ -359,12 +372,18 @@ fn warmup() -> Option<&'static str> {
     Some("1")
 }
 
+/// Waves kept of a bank of which the engine loaded only some sounds.
+type WaveSet = std::collections::HashSet<openxiii_assets::hx::Cuuid>;
+
+fn parts_of(names: &[(String, Option<WaveSet>)]) -> Vec<(&str, Option<&WaveSet>)> {
+    names.iter().map(|(n, k)| (n.as_str(), k.as_ref())).collect()
+}
+
 /// Background thread: same banks, same waves, same decoding as `SoundSet::pcm_wave`.
-fn warm_up(game: std::path::PathBuf, names: Vec<String>) -> std::sync::mpsc::Receiver<(openxiii_assets::hx::Cuuid, Option<Arc<Pcm>>)> {
+fn warm_up(game: std::path::PathBuf, names: Vec<(String, Option<WaveSet>)>) -> std::sync::mpsc::Receiver<(openxiii_assets::hx::Cuuid, Option<Arc<Pcm>>)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().name("sounds".into()).spawn(move || {
-        let names_list: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut set = SoundSet::load(&game, &names_list);
+        let mut set = SoundSet::load_parts(&game, &parts_of(&names));
         for w in set.waves() {
             if set.wave_samples(w).is_none_or(|n| n > WARMUP_MAX) {
                 continue;
@@ -442,11 +461,18 @@ impl Audio {
         if changed {
             let banks: Vec<String> = engine.banks.iter().map(|b| b.0.clone()).collect();
             // Banks of the map and of Fix as in SoundSet (the map first for duplicates).
-            let mut names: Vec<&str> = banks.iter().map(String::as_str).filter(|n| !n.eq_ignore_ascii_case("Fix")).collect();
-            names.push("Fix");
-            self.set = SoundSet::load(&self.game, &names);
-            println!("sound: {} resources in the banks {}", self.set.len(), names.join(", "));
-            self.warmup_value = warmup().map(|_| warm_up(self.game.clone(), names.iter().map(|n| n.to_string()).collect()));
+            // A bank of which the engine loaded only some sounds (improved build: another map's
+            // sound for a mod, a co-op voice, a Select level weapon) keeps only their waves.
+            let keep = |n: &str| -> Option<WaveSet> {
+                engine.partial_banks.iter().any(|p| p.eq_ignore_ascii_case(n))
+                    .then(|| engine.banks.iter().filter(|b| b.0.eq_ignore_ascii_case(n)).flat_map(|b| b.2.iter().copied()).collect())
+            };
+            let mut names: Vec<(String, Option<WaveSet>)> = banks.iter().filter(|n| !n.eq_ignore_ascii_case("Fix")).map(|n| (n.clone(), keep(n))).collect();
+            names.push(("Fix".to_string(), None));
+            self.set = SoundSet::load_parts(&self.game, &parts_of(&names));
+            let shown: Vec<String> = names.iter().map(|(n, k)| k.as_ref().map_or(n.clone(), |k| format!("{n} ({} waves)", k.len()))).collect();
+            println!("sound: {} resources in the banks {}", self.set.len(), shown.join(", "));
+            self.warmup_value = warmup().map(|_| warm_up(self.game.clone(), names));
             self.banks = banks;
         }
         // Waves already decoded by the background thread.

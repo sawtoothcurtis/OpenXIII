@@ -312,7 +312,34 @@ pub(crate) struct Micro {
     last_time: f64,
 }
 
+/// Network co-op, output only: an HX actor made for an Unreal actor (`HxAudio::made`).
+#[derive(Debug, Clone)]
+struct MadeActor {
+    unreal: u32,
+    hx: ObjId,
+    name: String,
+    unpositioned: bool,
+    voice: bool,
+}
+
+/// Co-op: the sounds a player makes for themselves (their pickups, their medkit...), output only
+/// (`HxAudio::hear_from_world`).
+#[derive(Debug, Default)]
+struct OwnSounds {
+    /// Whose own sound was last played on (Unreal actor, sound key): that player's rank, None
+    /// when the last one was for everyone (a program's handlers share their key).
+    last: HashMap<(u32, u64), Option<usize>>,
+    /// The voices playing for such a key, by serial, with whose they were when first heard.
+    voices: HashMap<u64, Option<usize>>,
+}
+
+/// Attenuation difference that silences a voice (gain = e^(0.15 x volume)).
+const UNHEARD: f32 = -1000.0;
+/// `OwnSounds::last`: the sound key played on one of the actors without a place (no Unreal actor).
+const UNPLACED: u32 = u32::MAX;
+
 pub struct HxAudio {
+    own_sounds: OwnSounds,
     pub engine: Engine,
     pub config: Config,
     /// + 0x184: log of shout launches, separate from the volume settings.
@@ -356,8 +383,13 @@ pub struct HxAudio {
     var_global_sd: VarId,
     channel_max: [i32; 8],
     pub(crate) micros: Vec<Micro>,
+    /// Network co-op, output only: the micro of this machine's own player (`Engine::local_listener`).
+    local_micro: Option<usize>,
     /// Creation rank of each micro in `micros` (order of the listeners in the engine's pool).
     rank_micros: Vec<u64>,
+    /// Network co-op, output only: each HX actor made for an Unreal actor, as (Unreal actor,
+    /// HX actor, made without position, voice slot). See `hear_from_world`.
+    made: Vec<MadeActor>,
     /// Listeners of the micros replaced by SetViewport: the original does not destroy the old micro (replaces the
     /// table's pointer), its listener stays in the pool without being updated any more, even after ResetMicros, which
     /// only destroys the table's micros. With their creation rank.
@@ -439,6 +471,7 @@ impl HxAudio {
             map_bank: None,
             fix_replaced: false,
             next_key: 1,
+            own_sounds: OwnSounds::default(),
             actor_wave_swaps: HashMap::new(),
             effects: Vec::new(),
             effects_single: Vec::new(),
@@ -462,8 +495,10 @@ impl HxAudio {
             var_global_sd: 0,
             channel_max: [0, 6, 6, 6, 6, 6, 6, 0],
             micros: Vec::new(),
+            local_micro: None,
             rank_micros: Vec::new(),
             lost_listeners: Vec::new(),
+            made: Vec::new(),
             next_micro: 0,
             music_key: 0,
             music_init: None,
@@ -694,6 +729,7 @@ impl HxAudio {
     /// UnLoadMapSounds. Called by UGameEngine::LoadMap and KillAllSounds.
     pub fn clean_up(&mut self) {
         self.actor_wave_swaps.clear();
+        self.own_sounds = OwnSounds::default();
         self.engine.wave_swaps.clear();
         self.pause_sound(0xfff, true);
         self.reset_micros();
@@ -1074,6 +1110,7 @@ impl HxAudio {
         if self.var_master != 0 {
             self.engine.modifier_add(hx, true, self.var_master, 1.0);
         }
+        self.made.push(MadeActor { unreal: a.id, hx, name: a.name.clone(), unpositioned: !a.has_position, voice: matches!(slot, SLOT_VOICE | SLOT_HFVOICE) });
         let owner = self.engine.create_actor_var(hx, "OwnerName", K_SIMPLE, T_STRING);
         self.engine.set_var_string(owner, a.name.as_bytes());
         self.engine.var_changed(owner);
@@ -1999,6 +2036,134 @@ impl HxAudio {
         all_list.extend(self.micros.iter().enumerate().map(|(i, m)| (self.rank_micros.get(i).copied().unwrap_or(0), m.listener)));
         all_list.sort_by_key(|x| x.0);
         self.engine.listeners = all_list.into_iter().map(|x| x.1).collect();
+        self.engine.local_listener = match self.local_micro {
+            Some(view) if self.micros.len() > 1 => self.micros.get(view).map(|m| m.listener),
+            _ => None,
+        };
+    }
+
+    /// Network co-op: the micro (viewport) of this machine's own player, heard alone by this
+    /// machine's output (`Engine::local_listener`); None: every micro, as in split screen.
+    /// Output only: nothing the game reads changes.
+    pub fn set_local_micro(&mut self, view: Option<usize>) {
+        if self.local_micro != view {
+            self.local_micro = view;
+            self.publish_listeners();
+        }
+    }
+
+    /// Network co-op, output only: the sounds of `others` (the other player's controller and
+    /// pawn) heard by this machine's own player as those of any character of the world. The
+    /// shared game plays every player's own sounds without position (SetViewport lowers
+    /// bHasPosition and bHasRollOff on each viewport's controller and pawn, the same on both
+    /// machines): as in split screen, each machine would hear the other player's shots, steps
+    /// and pickups at full volume, as if they were its own. Each of their voices records the
+    /// difference between those shared settings (no attenuation, centred) and how this machine's
+    /// player alone hears the actor from where it is, as a positioned actor of solo
+    /// (PlaySound's attenuation from the actor's own distances, its PanCoeff): `Voice::local`.
+    /// Nothing the game reads changes. Called after each step.
+    ///
+    /// The other player's own sounds (`note_own_sound`) are not heard at all.
+    pub fn hear_from_world(&mut self, others: &[ActorState]) {
+        self.hear_others_place(others);
+        self.silence_others_own();
+    }
+
+    fn hear_others_place(&mut self, others: &[ActorState]) {
+        let engine = &self.engine;
+        self.made.retain(|m| engine.actor(m.hx).is_some());
+        let Some(l) = self.engine.local_listener else { return };
+        for k in 0..self.made.len() {
+            let m = &self.made[k];
+            if !m.unpositioned {
+                continue;
+            }
+            let Some(a) = others.iter().find(|a| a.id == m.unreal) else { continue };
+            let rolloff = if m.voice {
+                [0.0, a.voices_stabilisation_distance, a.voices_saturation_distance, a.voices_stabilisation_volume]
+            } else {
+                [0.0, a.stabilisation_distance, a.saturation_distance, a.stabilisation_volume]
+            };
+            let mine = crate::listener::single(&l, a.sound_position(), a.velocity, rolloff, a.pan_coeff);
+            let d = [mine[2], mine[0] - 0.5];
+            let hx = m.hx;
+            for obj in self.engine.actor_objects(hx) {
+                if let Some(v) = self.engine.wave_obj(obj).and_then(|w| w.voice) {
+                    self.engine.voice_set(v, |x| x.local = Some(d));
+                }
+            }
+        }
+    }
+
+    /// Sound `s` was just played on Unreal actor `actor`: for player `owner` alone (their pickup,
+    /// their medkit, their item), or for everyone (None). Output only.
+    pub fn note_own_sound(&mut self, actor: u32, s: &SoundRef, owner: Option<usize>) {
+        if self.micros.is_empty() || (owner.is_none() && self.own_sounds.last.is_empty()) {
+            return;
+        }
+        let key = self.slot(s).key;
+        self.note_own_key(actor, key, owner);
+    }
+
+    fn note_own_key(&mut self, actor: u32, key: u64, owner: Option<usize>) {
+        let key = (actor, key);
+        if owner.is_some() || self.own_sounds.last.contains_key(&key) {
+            self.own_sounds.last.insert(key, owner);
+            self.own_sounds.last.insert((UNPLACED, key.1), owner);
+        }
+    }
+
+    /// Network co-op, output only: the voices of another player's own sounds play unheard here.
+    fn silence_others_own(&mut self) {
+        let Some(view) = self.local_micro.filter(|_| !self.own_sounds.last.is_empty()) else { return };
+        let mut playing = HashMap::new();
+        // The sounds without a place (a medkit's) play on the menu's actor, whoever's they are.
+        let unplaced = [self.menu, self.stramb, self.underwater, self.ryan, self.micro_barrel].map(|hx| (UNPLACED, hx));
+        for (unreal, hx) in self.made.iter().map(|m| (m.unreal, m.hx)).chain(unplaced) {
+            let Some(actor) = self.engine.actor(hx) else { continue };
+            let entries: Vec<(ObjId, u64)> = actor.entries.iter().map(|e| (e.obj, e.key)).collect();
+            for (obj, key) in entries {
+                let Some(&last) = self.own_sounds.last.get(&(unreal, key)) else { continue };
+                let Some(v) = self.engine.wave_obj(obj).and_then(|w| w.voice) else { continue };
+                let Some(voice) = self.engine.voices.get(v as usize).and_then(|x| x.as_ref()) else { continue };
+                let serial = voice.serial;
+                let owner = self.own_sounds.voices.get(&serial).copied().unwrap_or(last);
+                playing.insert(serial, owner);
+                // (Their own sound, played on the other player's pawn, is heard as in their ear.)
+                let other = owner.is_some_and(|o| o != view);
+                if owner.is_some() && (other || voice.local.is_some()) {
+                    let local = other.then_some([UNHEARD, 0.0]);
+                    // A streamed wave's channel too: its output reads it before the next update.
+                    if let Some(mut h) = voice.stream.as_ref().and_then(|h| h.lock().ok()) {
+                        h.chan.local = local;
+                    }
+                    self.engine.voice_set(v, |x| x.local = local);
+                }
+            }
+        }
+        self.own_sounds.voices = playing;
+    }
+
+    pub fn playing_voices(&self) -> Vec<(u64, String, bool, String, f32, f32, Option<[f32; 2]>, [f32; 3])> {
+        let mut out = Vec::new();
+        for hx in self.engine.actor_ids() {
+            let Some(actor) = self.engine.actor(hx) else { continue };
+            let m = self.made.iter().find(|m| m.hx == hx).cloned().unwrap_or(MadeActor { unreal: 0, hx, name: format!("(HX {hx})"), unpositioned: false, voice: false });
+            for e in &actor.entries {
+                let Some(w) = self.engine.wave_obj(e.obj) else { continue };
+                let Some(v) = w.voice.and_then(|v| self.engine.voices.get(v as usize)).and_then(|v| v.as_ref()) else { continue };
+                if !v.playing {
+                    continue;
+                }
+                out.push((v.serial, m.name.clone(), m.unpositioned, w.res.name.clone(), v.gain, v.pan, v.local, actor.pos));
+            }
+        }
+        out
+    }
+
+    /// This machine's own player's microphone place (network co-op), for the sound log.
+    pub fn local_listener_place(&self) -> Option<[f32; 3]> {
+        self.engine.local_listener.map(|l| l.pos)
     }
 
     /// Listener of micro `view` in the engine's pool (its rank among the lost listeners and the table's micros).
@@ -2358,14 +2523,14 @@ impl HxAudio {
         let events = std::mem::take(&mut self.engine.hook_events);
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let mut handlers: Vec<(String, i32, String)> = Vec::new();
-        let mut plays: Vec<(String, i32, Option<Cuuid>)> = Vec::new();
+        let mut plays: Vec<(String, i32, Option<Cuuid>, Option<(ObjId, u64)>)> = Vec::new();
         let mut stops: Vec<(String, i32, String)> = Vec::new();
         let mut volumes: Vec<(String, i32, f32)> = Vec::new();
         for e in events {
             let actor = text(&e.actor);
             match e.code {
                 HOOK_CALL_HANDLER => store(&mut handlers, |h| h.0.is_empty(), (actor, e.kind, text(&e.text))),
-                HOOK_PLAY_SOUND => store(&mut plays, |p| p.2.is_none_or(|c| c.1 == 0), (actor, e.kind, parse_cuuid(&text(&e.text)))),
+                HOOK_PLAY_SOUND => store(&mut plays, |p| p.2.is_none_or(|c| c.1 == 0), (actor, e.kind, parse_cuuid(&text(&e.text)), e.from)),
                 HOOK_STOP_SOUND => store(&mut stops, |s| s.0.is_empty() && s.2.is_empty(), (actor, e.kind, text(&e.text))),
                 HOOK_CHANGE_VOLUME => store(&mut volumes, |v| v.0.is_empty() && v.1 == -1, (actor, e.kind, e.float)),
                 HOOK_CALL_MUSIC_HANDLER => self.call_music_handler(&text(&e.text)),
@@ -2381,14 +2546,21 @@ impl HxAudio {
             let a = world.find_actor(&actor).and_then(|id| world.actor(id));
             self.test_handler(world, &call, kind, a.as_ref());
         }
-        for (actor, kind, sound) in plays {
+        for (actor, kind, sound, from) in plays {
             let Some(sound) = sound.filter(|c| c.1 != 0) else { break };
             // GetSound (vtable + 0x88, which skips handler sounds: byte + 0x29): a game Sound object has this CUUID → PlaySound; otherwise the
             // resource is created directly with a key specific to the CUUID.
             let a = world.find_actor(&actor).and_then(|id| world.actor(id));
+            // Played by a player's own sound (a medkit's program): that player's too.
+            let owner = from.and_then(|(hx, key)| {
+                let by = self.made.iter().find(|m| m.hx == hx).map_or(UNPLACED, |m| m.unreal);
+                self.own_sounds.last.get(&(by, key)).copied().flatten()
+            });
+            let on = a.as_ref().map_or(UNPLACED, |a| a.id);
             match world.sound_by_cuuid(sound).filter(|s| !s.handler) {
                 Some(s) => {
                     self.play_sound(a.as_ref(), a.as_ref(), &s, kind);
+                    self.note_own_sound(on, &s, owner);
                 }
                 None => {
                     let Some(hx) = self.get_hx_actor(a.as_ref(), a.as_ref(), kind) else {
@@ -2410,6 +2582,7 @@ impl HxAudio {
                     if let Some(obj) = self.engine.create_object(sound) {
                         self.engine.actor_attach_top(hx, obj, key, channel, false);
                         self.engine.send(obj, 0, 0);
+                        self.note_own_key(on, key, owner);
                     }
                 }
             }

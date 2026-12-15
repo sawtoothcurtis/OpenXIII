@@ -408,6 +408,10 @@ impl Vm {
 
     /// FCollisionOctree::MoveActor.
     pub(crate) fn octree_move(&mut self, a: ObjId) {
+        // A prediction of this machine's player (lockstep_predict.rs) leaves the octree as is.
+        if self.predict.is_some() {
+            return;
+        }
         if self.native_prop(a, Field::DeleteMe).as_bool() || self.lb(a, Field::PendingDelete, "bPendingDelete") {
             self.octree_remove(a);
             return;
@@ -789,6 +793,16 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Actor of the previous query (+ 0x64), which the next overlap query skips: kept and put
+    /// back around a prediction (lockstep_predict.rs), set by hand by the tests.
+    pub(crate) fn octree_last_actor(&self) -> Option<ObjId> {
+        self.octree.last_actor.get()
+    }
+
+    pub(crate) fn place_last_actor(&self, a: Option<ObjId>) {
+        self.octree.last_actor.set(a);
     }
 
     /// FCollisionOctree::ActorPointCheck: actors blocking traces

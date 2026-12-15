@@ -306,6 +306,12 @@ impl Vm {
         if !self.alive(obj) || self.native_prop(obj, Field::DeleteMe).as_bool() || self.probe_blocked(obj, name) || !self.actor_events_open(obj) {
             return false;
         }
+        // A prediction of this machine's player (lockstep_predict.rs) tells the game nothing,
+        // as `event_prepared`: walking it into water must not send its controller swimming
+        // (NotifyPhysicsVolumeChange), a state the prediction does not put back.
+        if self.predict.is_some() {
+            return false;
+        }
         match self.find_function(obj, name, false) {
             Some(f) => match self.call(f, obj, args.into_iter().map(Some).collect()) {
                 Ok((v, _)) => v.as_bool(),

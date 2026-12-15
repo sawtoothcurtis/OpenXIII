@@ -242,6 +242,9 @@ impl Vm {
     /// `set_native_prop(obj, field, Value::vector(v…))` (or `Value::rotator` with `rot`), written
     /// into the structure already in place when it has this exact shape: same value, without allocation.
     pub(crate) fn set_native_xyz(&mut self, obj: ObjId, field: NativeField, v: [Value; 3], rot: bool) {
+        if self.predict.is_some() {
+            self.predict_keep(obj);
+        }
         let name_value = if rot { "object.rotator" } else { "object.vector" };
         if let Some(i) = self.native_slot(obj, self.object(obj).class, field) {
             if let Some(o) = self.objects[obj].as_mut() {
@@ -321,6 +324,9 @@ impl Vm {
     }
 
     pub fn set_native_prop(&mut self, obj: ObjId, field: NativeField, value: Value) {
+        if self.predict.is_some() {
+            self.predict_keep(obj);
+        }
         if field == NativeField::Location {
         }
         if let Some(i) = self.native_slot(obj, self.object(obj).class, field) {

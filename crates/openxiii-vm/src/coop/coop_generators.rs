@@ -9,6 +9,7 @@
 //! player: before each Timer the generator watches the living player who sees one of its
 //! spawn spots (the first living player when nobody does), so a soldier only appears where no
 //! player looks, and the wave goes on as soon as nobody does.
+//! GenPlongeurs (USA01's divers) makes its divers by the same test, from the same variable.
 
 #[allow(unused_imports)]
 use openxiii_math::SimMath as _;
@@ -20,7 +21,7 @@ impl Vm {
     /// Before gennmi.Timer in co-op: the player the generator hides from (its variable XIII)
     /// chosen among the living players; the previous value, given back after the call.
     pub(crate) fn coop_generator_begin(&mut self, f: FuncId, this: ObjId) -> Option<Value> {
-        if self.coop.generator_busy || self.coop.players.len() < 2 || !self.functions[f].name.eq_ignore_ascii_case("Timer") || !self.is_a(this, "gennmi") {
+        if self.coop.generator_busy || self.coop.players.len() < 2 || !self.functions[f].name.eq_ignore_ascii_case("Timer") || !self.coop_generator_kind(this) {
             return None;
         }
         if !self.prop(this, "bGenerationCamouflee").as_bool() {
@@ -34,6 +35,11 @@ impl Vm {
         self.set_prop(this, "XIII", Value::Object(Some(watcher)));
         self.coop.generator_busy = true;
         Some(saved)
+    }
+
+    /// A generator that hides its spawns from its variable XIII (gennmi, GenPlongeurs).
+    fn coop_generator_kind(&self, g: ObjId) -> bool {
+        self.is_a(g, "gennmi") || (self.is_a(g, "GenPlongeurs"))
     }
 
     /// After the call: the generator's own variable as it was.

@@ -1,6 +1,6 @@
 //! The faithful network driver uses the shared LOGIN option and the original packet handling.
 use crate::travel::Url;
-use crate::value::ObjId;
+use crate::value::{ObjId, Value};
 use crate::Vm;
 
 // In this edition the original field lists are the complete public network types.
@@ -17,7 +17,16 @@ pub(crate) fn network_presentation_enhanced(_: crate::video_settings::SessionGra
 pub(crate) fn add_added_text_map(_from: &str, _to: &str, _map: &mut std::collections::HashMap<String, String>) {}
 
 impl Vm {
+    /// No network co-op in this edition: the Continue page's video is the original's.
+    pub(crate) fn coop_continue_video(&mut self, _name: &str) -> Option<Value> {
+        None
+    }
+
     pub(crate) fn lan_host_tick_rate(&self, original: f32) -> f32 {
+        original
+    }
+
+    pub(crate) fn internet_client_tick_rate(&self, original: f32) -> f32 {
         original
     }
 

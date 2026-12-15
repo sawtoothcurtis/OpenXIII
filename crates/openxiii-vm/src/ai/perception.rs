@@ -460,13 +460,15 @@ impl Vm {
     /// AController::SeePawn: see `sees_pawn`.
     pub(crate) fn see_pawn(&mut self, c: ObjId, other: Option<ObjId>, may_skip: bool) -> bool {
         let (Some(other), Some(p)) = (other.filter(|&o| self.objects.get(o).is_some_and(|x| x.is_some())), self.native_object(c, crate::NativeField::Pawn)) else { return false };
+        // Co-op: the flag this watcher keeps for this player (coop_world.rs).
+        let pair_flag = self.coop_los_flag(c, other);
         let zone = |vm: &Vm, a: ObjId| match vm.prop(a, "Region") {
             Value::Struct(_, f) => f.first().and_then(|z| z.as_object()),
             _ => None,
         };
         let e = InputsView {
             is_enemy: Some(other) == self.po(c, "Enemy"),
-            los_flag: self.pb(c, "bLOSflag"),
+            los_flag: pair_flag.unwrap_or_else(|| self.pb(c, "bLOSflag")),
             pawn_value: self.native_prop(p, crate::NativeField::Location).as_vector(),
             other_one: self.native_prop(other, crate::NativeField::Location).as_vector(),
             visibility: self.propr(other, "Visibility").as_byte(),
@@ -478,6 +480,9 @@ impl Vm {
         };
         let s = sees_pawn(&e, &mut WorldVm { vm: self, c, other });
         self.set_b(c, "bLOSflag", s.los_flag);
+        if pair_flag.is_some() {
+            self.coop_set_los_flag(c, other, s.los_flag);
+        }
         if let Some(st) = s.stimulus {
             self.set_f(c, "Stimulus", st);
         }

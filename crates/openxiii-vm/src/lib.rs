@@ -289,6 +289,8 @@ pub mod aim;
 pub mod anim;
 #[path = "audio/audio.rs"]
 pub mod audio;
+#[path = "audio/own_sounds.rs"]
+mod own_sounds;
 #[path = "animation/bone_attach.rs"]
 pub mod bone_attach;
 #[path = "animation/bone_hit.rs"]
@@ -318,25 +320,44 @@ pub mod split_versus;
 pub mod split_layout;
 #[path = "coop/coop_combat.rs"]
 mod coop_combat;
+#[path = "coop/coop_body.rs"]
+mod coop_body;
 #[path = "coop/coop_enemies.rs"]
 pub mod coop_enemies;
 #[cfg(test)]
 #[path = "../tests/unit/coop/coop_enemies_test.rs"]
 mod coop_enemies_test;
+#[cfg(test)]
+#[path = "../tests/unit/net/lockstep_texts_shape_test.rs"]
+mod lockstep_texts_shape_test;
 #[path = "coop/coop_address.rs"]
 pub mod coop_address;
 #[path = "net/lockstep.rs"]
 pub mod lockstep;
 #[path = "net/lockstep_menus.rs"]
 mod lockstep_menus;
+#[path = "net/lockstep_machine.rs"]
+pub mod lockstep_machine;
+#[path = "net/lockstep_local_menu.rs"]
+pub(crate) mod lockstep_local_menu;
 #[path = "net/net_smooth.rs"]
 mod net_smooth;
 #[path = "net/lockstep_meet.rs"]
 pub mod lockstep_meet;
 #[path = "net/lockstep_find.rs"]
 pub mod lockstep_find;
+#[path = "net/lockstep_texts.rs"]
+pub mod lockstep_texts;
+#[path = "net/lockstep_objectives.rs"]
+pub mod lockstep_objectives;
+#[path = "net/lockstep_pace.rs"]
+mod lockstep_pace;
+#[path = "net/lockstep_lobby.rs"]
+pub mod lockstep_lobby;
 #[path = "net/lockstep_chat.rs"]
 pub mod lockstep_chat;
+#[path = "gui/multiplayer_hud.rs"]
+pub mod multiplayer_hud;
 #[path = "net/net_reconnect.rs"]
 pub mod net_reconnect;
 #[path = "coop/coop_rules.rs"]
@@ -474,6 +495,9 @@ pub mod lockstep_full;
 pub mod lockstep_interp;
 #[path = "net/lockstep_anchor.rs"]
 pub mod lockstep_anchor;
+/// Lockstep co-op: this machine's player drawn where its own keys take it (drawing only).
+#[path = "net/lockstep_predict.rs"]
+pub mod lockstep_predict;
 #[path = "storage/zlib11.rs"]
 pub mod zlib11;
 #[path = "render/screen_fx.rs"]
@@ -981,6 +1005,8 @@ pub struct Vm {
     /// `render_preview`: the actors the step's own scene drew (their bone attachments are where
     /// that render placed them).
     pub preview_step_drawn: std::collections::HashSet<ObjId, std::hash::BuildHasherDefault<types::FxHasher>>,
+    /// The first-person models (bDelayDisplay) among them, in the order the step drew them.
+    pub(crate) preview_first_person: Vec<ObjId>,
     /// DrawPortal calls (draw_portal test): rectangle, actor, location, rotation, FOV, ClearZ, the player's FovAngle during the scene.
     pub canvas_portal_calls: Vec<PortalCall>,
     /// Scenes rendered by RenderTargetMaterial.Update (render_target_update test).
@@ -1099,6 +1125,8 @@ pub struct Vm {
     pub quit_requested: bool,
     /// GIsACommandFromPlayerController.
     pub command_from_pc: bool,
+    /// The co-op's own pickup sound is being played (coop_body.rs), without a script function.
+    pub(crate) own_pickup_notice: bool,
     /// SETRES requested (width, height), to be applied by the display.
     pub pending_resize: Option<(u32, u32)>,
     /// UD3DRenderDevice::Flush pending: PrecacheOnFlip (RenDev+0x64). SetRes
@@ -1189,6 +1217,9 @@ pub struct Vm {
     pub look_stick_tune: (f32, bool),
     /// Network co-op in lockstep (lockstep.rs): the simulation's side of the session.
     pub lockstep: Option<Box<lockstep::SimSide>>,
+    /// Lockstep co-op: a prediction of this machine's player is running (lockstep_predict.rs):
+    /// what it writes, to be put back.
+    pub(crate) predict: Option<Box<lockstep_predict::Journal>>,
     pub session: lockstep::SessionContext,
     /// Lockstep co-op, a new VM after a session: the menu pages kept before it, for the first
     /// root window made (lockstep_menus.rs, give_saved_menu_stack_to).
@@ -1418,6 +1449,7 @@ impl Vm {
             hud_anchor_depth: None,
             preview_drawing: false,
             preview_step_drawn: Default::default(),
+            preview_first_person: Vec::new(),
             canvas_portal_calls: Vec::new(),
             render_target_scenes: 0,
             target_rendered: Vec::new(),
@@ -1475,6 +1507,7 @@ impl Vm {
             engine: Default::default(),
             quit_requested: false,
             command_from_pc: false,
+            own_pickup_notice: false,
             pending_resize: None,
             precache_on_flip: true,
             precache_render: false,
@@ -1513,6 +1546,7 @@ impl Vm {
             move_sticks: Vec::new(),
             look_stick_tune: (1.0, false),
             lockstep: None,
+            predict: None,
             session: Default::default(),
             lockstep_menus: None,
             remembered_menus: Default::default(),
@@ -3694,10 +3728,20 @@ impl Vm {
             locals.clear();
             self.pool_values.push(locals);
             self.pool_bools.push(supplied);
+        }
+        self.give_back_args(args);
+        Ok((result?, outs))
+    }
+
+    /// An argument list back in its pool. The lists come back from every call but are only
+    /// taken again by call_with_exprs: the pool keeps its own bound (otherwise the calls made from
+    /// natives and events left it growing for as long as the game ran, 4 MB a second on the
+    /// co-op character screen).
+    fn give_back_args(&mut self, mut args: Vec<Option<Value>>) {
+        if self.pool_args.len() < 64 {
             args.clear();
             self.pool_args.push(args);
         }
-        Ok((result?, outs))
     }
 
     /// Call by name with values (external entry point).
@@ -4363,3 +4407,17 @@ fn bounds_image() -> (usize, usize) {
     })
 }
 
+#[cfg(test)]
+mod args_pool_test {
+    /// The argument lists given back after the calls keep a bounded pool, however many calls
+    /// give them back without one being taken (calls made from natives and events): the game's
+    /// memory stays flat on the co-op character screen.
+    #[test]
+    fn argument_lists_pool_stays_bounded() {
+        let mut vm = super::Vm::new();
+        for _ in 0..10_000 {
+            vm.give_back_args(vec![None; 4]);
+        }
+        assert!(vm.pool_args.len() <= 64, "{} argument lists kept", vm.pool_args.len());
+    }
+}

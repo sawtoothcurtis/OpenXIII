@@ -35,6 +35,13 @@ pub struct SoundSet {
 impl SoundSet {
     /// Loads banks `names` (without extension) from `<game>/Sounds/PC`.
     pub fn load(game: &Path, names: &[&str]) -> SoundSet {
+        let parts: Vec<(&str, Option<&std::collections::HashSet<Cuuid>>)> = names.iter().map(|n| (*n, None)).collect();
+        Self::load_parts(game, &parts)
+    }
+
+    /// `load`, where a bank given with a set keeps only those waves (the engine loaded only some
+    /// of its sounds): their bytes are copied out and the rest of the file is let go.
+    pub fn load_parts(game: &Path, names: &[(&str, Option<&std::collections::HashSet<Cuuid>>)]) -> SoundSet {
         let dir = openxiii_package::sounds_dir(game);
         let mut set = SoundSet {
             banks: Vec::new(),
@@ -44,15 +51,27 @@ impl SoundSet {
             wave_index: HashMap::new(),
             language: "fr".into(),
         };
-        for name in names {
+        for &(name, keep) in names {
             let path = openxiii_package::bank_file(game, name);
             let _ = &dir;
-            let Ok(data) = std::fs::read(&path) else {
+            let Ok(mut data) = std::fs::read(&path) else {
                 continue;
             };
-            let Ok(bank) = HxBank::parse_with_path(&data, &path) else {
+            let Ok(mut bank) = HxBank::parse_with_path(&data, &path) else {
                 continue;
             };
+            if let Some(keep) = keep {
+                bank.waves.retain(|w| keep.contains(&w.cuuid));
+                let mut part = Vec::new();
+                for w in &mut bank.waves {
+                    if let Location::Internal { offset, size } = &mut w.location {
+                        let Some(bytes) = data.get(*offset as usize..(*offset + *size) as usize) else { continue };
+                        *offset = part.len() as u32;
+                        part.extend_from_slice(bytes);
+                    }
+                }
+                data = part;
+            }
             let b = set.banks.len();
             for (i, w) in bank.waves.iter().enumerate() {
                 set.wave_index.entry(w.cuuid).or_insert((b, i));

@@ -344,8 +344,15 @@ impl Vm {
         self.log.push(format!("Log: Co-op: {} now aims at {}", self.path_name(boss), self.path_name(best)));
     }
 
-    /// KelloAmbush starting: its player becomes the living player nearest to it.
+    /// KelloAmbush starting: it keeps the player it was triggered for (the one who walked into
+    /// its volume, coop_story_machine_begin), as in solo; only when that player is down or gone
+    /// does it take the living player nearest to it.
     fn coop_ambush_player(&mut self, ambush: ObjId) {
+        let current = self.prop(ambush, "PC").as_object();
+        let keep = (0..self.coop.players.len()).any(|i| Some(self.coop.players[i]) == current && self.coop_living_pawn(i).is_some());
+        if keep {
+            return;
+        }
         let nearest = (0..self.coop.players.len())
             .filter_map(|i| Some((self.coop.players[i], self.coop_living_pawn(i)?)))
             .min_by(|a, b| self.coop_distance(a.1, ambush).total_cmp(&self.coop_distance(b.1, ambush)));

@@ -374,6 +374,8 @@ impl Vm {
         // msvcr70's rand(): a single sequence per thread, shared by appRand (Core) and HXAudio.
         hx.engine.rand_main.seed = self.seed;
         let mut result = true;
+        // Network co-op: a player's own sound (output only, own_sounds.rs).
+        let own = self.lockstep.is_some().then(|| self.own_sound_of(&call)).flatten();
         match call {
             AudioCall::Play { actor, rolloff, sound, slot, params, check_handler, first_free } => {
                 if let Some(s) = self.audio_sound_ref(&sound) {
@@ -384,6 +386,9 @@ impl Vm {
                     } else {
                         let list: Vec<i32> = params.iter().copied().take_while(|&p| p != -1).collect();
                         hx.play_sound_params(a.as_ref(), b.as_ref(), &s, slot, &list);
+                    }
+                    if let Some(a) = a.as_ref().filter(|_| self.lockstep.is_some()) {
+                        hx.note_own_sound(a.id, &s, own);
                     }
                 }
             }
@@ -548,6 +553,10 @@ impl Vm {
             return;
         }
         let slots = self.engine.client.viewports.clone();
+        // Network co-op: this machine plays the sounds as its own player hears them (the
+        // viewports are in player order).
+        let local = self.lockstep.as_ref().and_then(|l| l.local_rank).filter(|&r| r < slots.len());
+        self.audio_set_local_player(local);
         // Co-op with one picture shown (a cinematic in full screen): only that player is heard.
         // Every microphone listens from the shown viewport, so that the hidden players' places
         // (a parked player left on Plage00's boat, the other player at SPADS) no longer keep
@@ -571,6 +580,49 @@ impl Vm {
                 continue;
             }
             self.audio_update_micro(i, &node);
+        }
+    }
+
+    /// Network co-op, output only: the other player's own sounds (shots, steps, voice, the
+    /// things they pick up or use: their controller's and pawn's, without position in the
+    /// shared game) heard by this machine's player from where that player is, as any
+    /// character of the world in solo (`HxAudio::hear_from_world`). The controller's sounds
+    /// are heard from its pawn, with its pawn's distances. After each step.
+    pub fn audio_hear_others(&mut self) {
+        let Some(local) = self.lockstep.as_ref().and_then(|l| l.local_rank) else { return };
+        if self.audio.is_none() {
+            return;
+        }
+        let mut others = Vec::new();
+        for (i, v) in self.active_viewport_objects().into_iter().enumerate() {
+            if i == local {
+                continue;
+            }
+            let Some(pc) = self.propr(v, "Actor").as_object().filter(|&p| self.objects.get(p).is_some_and(|o| o.is_some())) else { continue };
+            let pawn = self.propr(pc, "Pawn").as_object().filter(|&p| self.objects.get(p).is_some_and(|o| o.is_some()));
+            let pawn_state = pawn.and_then(|p| self.audio_actor_state(p));
+            match pawn_state {
+                Some(p) => {
+                    let mut c = p.clone();
+                    c.id = pc as u32;
+                    others.push(c);
+                    others.push(p);
+                }
+                None => others.extend(self.audio_actor_state(pc)),
+            }
+        }
+        if let Some(hx) = self.audio.as_mut() {
+            hx.hear_from_world(&others);
+        }
+    }
+
+    /// Network co-op: this machine's own player (0: host, 1: guest), whose microphone alone
+    /// sets how loud and where this machine plays the 3D sounds, as in solo (each player hears
+    /// from their own place, not from the other player's). Output only: the game keeps hearing
+    /// from every player's microphone, the same on both machines. None: split screen.
+    pub fn audio_set_local_player(&mut self, player: Option<usize>) {
+        if let Some(hx) = self.audio.as_mut() {
+            hx.set_local_micro(player);
         }
     }
 
@@ -613,6 +665,7 @@ impl Vm {
         let Some(mut hx) = self.audio.take() else {
             return;
         };
+        hx.engine.drop_part_file();
         // The Update notifications (pause, resume and end of the HF voice, Flash) are delivered
         // at their place, with the subsystem put back: a sound started by the event goes out in the same
         // update, like HXAudio's direct calls (see update_stage). msvcr70's rand():

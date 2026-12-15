@@ -112,6 +112,9 @@ pub struct ClientState {
     /// no original equivalent, so its two views are always side by side, whatever the window's
     /// shape, the Co-op page's Split setting or Graphics: Original.
     pub character_screen_side_by_side: bool,
+    /// Network co-op lobby, guest: that screen's halves change places, so that this machine's
+    /// player is on the right, as player 2 of a split screen (lobby_hooks.rs).
+    pub character_screen_swapped: bool,
     /// Network co-op in lockstep (lockstep.rs): each player's own screen size, in the order of
     /// `viewports`; every viewport then has its player's whole screen.
     pub lockstep_sizes: Option<Vec<(i32, i32)>>,
@@ -134,7 +137,7 @@ impl Default for ClientState {
     /// UGameEngine::Init: WindowsViewport0 then CreateNewViewport ×3 (WindowsViewport1 to 3), +0x78
     /// = 1, ActiveViewports: the last three go into reserve, the last one first.
     fn default() -> Self {
-        let mut c = ClientState { loaded_windowed_size: None, initial_window: None, window_open: false, viewport_rects: std::array::from_fn(|_| std::cell::Cell::new([0; 4])), viewport_locks: std::collections::HashMap::new(), wanted: 1, viewports: vec![0, 1, 2, 3], reserve: Vec::new(), fractions: [[0.0, 0.0, 0.5, 0.5]; 4], extended: None, menu_view: None, viewport_pads: Vec::new(), local_players: 1, pad_owners: Vec::new(), character_screen_side_by_side: false, session_graphics: Default::default(), lockstep_sizes: None, display_hz: None };
+        let mut c = ClientState { loaded_windowed_size: None, initial_window: None, window_open: false, viewport_rects: std::array::from_fn(|_| std::cell::Cell::new([0; 4])), viewport_locks: std::collections::HashMap::new(), wanted: 1, viewports: vec![0, 1, 2, 3], reserve: Vec::new(), fractions: [[0.0, 0.0, 0.5, 0.5]; 4], extended: None, menu_view: None, viewport_pads: Vec::new(), local_players: 1, pad_owners: Vec::new(), character_screen_side_by_side: false, character_screen_swapped: false, session_graphics: Default::default(), lockstep_sizes: None, display_hz: None };
         c.active_viewports();
         c
     }
@@ -218,6 +221,9 @@ impl ClientState {
         let side_by_side = self.character_screen_side_by_side || crate::split_layout::side_by_side(client.0, client.1, self.session_graphics);
         if self.viewports.len() == 2 && self.viewports.contains(&slot) && side_by_side {
             f = crate::split_layout::side_by_side_fraction(f);
+            if self.character_screen_side_by_side && self.character_screen_swapped {
+                f[0] = 0.5 - f[0];
+            }
         }
         let (w, h) = (client.0 as f32, client.1 as f32);
         let rect = [ftol(f[0] * w), ftol(f[1] * h), ftol(f[2] * w), ftol(f[3] * h)];
@@ -558,8 +564,18 @@ impl Vm {
         self.coop_gunners_for_view(viewer);
         crate::improved::presentation::prepare_character_view(self, slot);
         let hidden = self.coop_hide_teammate_targets(viewer);
+        let chat = self.lockstep_chat_seen_in(viewer);
+        if chat {
+            self.lockstep_chat_draw_begin();
+        }
         let frame = self.draw_viewport_frame(slot, client);
+        if chat {
+            self.lockstep_chat_draw_end();
+        }
         self.coop_restore_teammate_targets(hidden);
+        if frame.is_some() {
+            self.coop_seen_drawn(slot);
+        }
         frame
     }
 
@@ -779,6 +795,13 @@ pub struct ViewOutput {
     /// LastRenderDist of each actor the view drew (set by its render, read by the shadows'
     /// update).
     render_dists: Vec<(ObjId, Value)>,
+}
+
+impl ViewOutput {
+    /// Actors the view drew (scene, DrawActor, render textures).
+    pub fn drawn(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.rendered.iter().chain(&self.canvas_rendered).chain(&self.target_rendered).copied()
+    }
 }
 
 impl Vm {

@@ -28,4 +28,7 @@ impl crate::Vm {
     pub(crate) fn video_layout_hold(&mut self) -> Option<(bool, bool)> {
         None
     }
+    pub(crate) fn video_held_page_foreign(&self) -> bool {
+        false
+    }
 }

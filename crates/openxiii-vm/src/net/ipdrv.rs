@@ -557,55 +557,195 @@ pub fn locals_addresses() -> Vec<(Ipv4Addr, Ipv4Addr)> {
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        // getifaddrs (Android, Linux): same list as GetIpAddrTable, adapters that are up only.
-        #[repr(C)]
-        struct IfAddrs {
-            next: *mut IfAddrs,
-            name: *const u8,
-            flags: u32,
-            addr: *const SockAddr,
-            netmask: *const SockAddr,
-            ifu: *const u8,
-            data: *const u8,
-        }
-        #[repr(C)]
-        struct SockAddr {
-            family: u16,
-            port: u16,
-            addr: [u8; 4],
-        }
-        extern "C" {
-            fn getifaddrs(out: *mut *mut IfAddrs) -> i32;
-            fn freeifaddrs(ifa: *mut IfAddrs);
-        }
-        const IFF_UP: u32 = 0x1;
-        const AF_INET: u16 = 2;
-        let mut out = Vec::new();
-        let mut head_value: *mut IfAddrs = std::ptr::null_mut();
-        // SAFETY: list returned by getifaddrs, read before freeifaddrs; sockaddr_in read only if its family is AF_INET.
-        unsafe {
-            if getifaddrs(&mut head_value) != 0 {
-                return Vec::new();
-            }
-            let mut i = head_value;
-            while !i.is_null() {
-                let e = &*i;
-                if e.flags & IFF_UP != 0 && !e.addr.is_null() && !e.netmask.is_null() && (*e.addr).family == AF_INET {
-                    let addr = Ipv4Addr::from((*e.addr).addr);
-                    let mask = Ipv4Addr::from((*e.netmask).addr);
-                    if !(addr.is_loopback() || addr.is_link_local() || addr.is_unspecified()) {
-                        out.push((addr, mask));
-                    }
-                }
-                i = e.next;
-            }
-            freeifaddrs(head_value);
-        }
-        out
+        unix_adapters().into_iter().map(|(_, a, m)| (a, m)).collect()
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         Vec::new()
+    }
+}
+
+/// The addresses of this machine on a VPN adapter (ZeroTier, WireGuard, Tailscale, a TAP or
+/// tunnel adapter...), which carries no broadcast as a Wi-Fi does. By the adapter's name on
+/// Android and Linux, by its type and description on Windows.
+pub fn vpn_addresses() -> Vec<Ipv4Addr> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        unix_adapters().into_iter().filter(|(n, _, _)| is_vpn_name(n)).map(|(_, a, _)| a).collect()
+    }
+    #[cfg(windows)]
+    {
+        windows_vpn_addresses()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    {
+        Vec::new()
+    }
+}
+
+/// An adapter name (Android, Linux) or description (Windows) of a VPN.
+pub fn is_vpn_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["tun", "zt", "wg", "ppp", "tailscale"].iter().any(|p| n.starts_with(p))
+        || ["zerotier", "wireguard", "tailscale", "hamachi", "radmin", "openvpn", "tap-windows", "wintun", "vpn"].iter().any(|w| n.contains(w))
+}
+
+#[cfg(windows)]
+fn windows_vpn_addresses() -> Vec<Ipv4Addr> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(family: u32, flags: u32, reserved: *mut u8, out: *mut u8, size: *mut u32) -> u32;
+    }
+    // AF_INET; GAA_FLAG_SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER.
+    let (family, flags) = (2u32, 0x2 | 0x4 | 0x8);
+    let mut size = 32 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut done = false;
+    for _ in 0..3 {
+        buf = vec![0u64; size as usize / 8 + 1];
+        // SAFETY: the buffer is `size` bytes at least (u64s keep the structures aligned).
+        let r = unsafe { GetAdaptersAddresses(family, flags, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) };
+        if r == 0 {
+            done = true;
+            break;
+        }
+        // ERROR_BUFFER_OVERFLOW (111): again with the size asked.
+        if r != 111 {
+            break;
+        }
+    }
+    if !done {
+        return Vec::new();
+    }
+    let wide = |p: *const u16| -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut n = 0;
+        // SAFETY: a zero-ended string of the adapter list, read up to its end (or 256 units).
+        while n < 256 && unsafe { *p.add(n) } != 0 {
+            n += 1;
+        }
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
+    };
+    let ptr = std::mem::size_of::<usize>();
+    let mut out = Vec::new();
+    let mut a = buf.as_ptr().cast::<u8>();
+    // SAFETY: IP_ADAPTER_ADDRESSES as GetAdaptersAddresses filled it: Length, IfIndex, Next,
+    // AdapterName, FirstUnicastAddress, 3 more lists, DnsSuffix, Description, FriendlyName,
+    // PhysicalAddress[8], PhysicalAddressLength, Flags, Mtu, IfType; each unicast entry: Length,
+    // Flags, Next, Address.lpSockaddr (a sockaddr_in for AF_INET).
+    unsafe {
+        let read_ptr = |p: *const u8, o: usize| std::ptr::read_unaligned(p.add(o).cast::<*const u8>());
+        let mut guard = 0;
+        while !a.is_null() && guard < 64 {
+            guard += 1;
+            let description = wide(read_ptr(a, 8 + 7 * ptr).cast());
+            let friendly = wide(read_ptr(a, 8 + 8 * ptr).cast());
+            let if_type = std::ptr::read_unaligned(a.add(28 + 9 * ptr).cast::<u32>());
+            // IF_TYPE_PPP (23), IF_TYPE_PROP_VIRTUAL (53), IF_TYPE_TUNNEL (131).
+            let vpn = matches!(if_type, 23 | 53 | 131) || is_vpn_name(&description) || is_vpn_name(&friendly);
+            if vpn {
+                let mut u = read_ptr(a, 8 + 2 * ptr);
+                let mut g = 0;
+                while !u.is_null() && g < 16 {
+                    g += 1;
+                    let sa = read_ptr(u, 8 + ptr);
+                    if !sa.is_null() && std::ptr::read_unaligned(sa.cast::<u16>()) == 2 {
+                        let b = std::ptr::read_unaligned(sa.add(4).cast::<[u8; 4]>());
+                        out.push(Ipv4Addr::from(b));
+                    }
+                    u = read_ptr(u, 8);
+                }
+            }
+            a = read_ptr(a, 8);
+        }
+    }
+    out
+}
+
+/// Adapters that are up (Android, Linux): name, address, mask.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn unix_adapters() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+    // getifaddrs (Android, Linux): same list as GetIpAddrTable, adapters that are up only.
+    #[repr(C)]
+    struct IfAddrs {
+        next: *mut IfAddrs,
+        name: *const u8,
+        flags: u32,
+        addr: *const SockAddr,
+        netmask: *const SockAddr,
+        ifu: *const u8,
+        data: *const u8,
+    }
+    #[repr(C)]
+    struct SockAddr {
+        family: u16,
+        port: u16,
+        addr: [u8; 4],
+    }
+    extern "C" {
+        fn getifaddrs(out: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+    const IFF_UP: u32 = 0x1;
+    const AF_INET: u16 = 2;
+    let mut out = Vec::new();
+    let mut head_value: *mut IfAddrs = std::ptr::null_mut();
+    // SAFETY: list returned by getifaddrs, read before freeifaddrs (names NUL-terminated); sockaddr_in read only if its family is AF_INET.
+    unsafe {
+        if getifaddrs(&mut head_value) != 0 {
+            return Vec::new();
+        }
+        let mut i = head_value;
+        while !i.is_null() {
+            let e = &*i;
+            if e.flags & IFF_UP != 0 && !e.addr.is_null() && !e.netmask.is_null() && (*e.addr).family == AF_INET {
+                let addr = Ipv4Addr::from((*e.addr).addr);
+                let mask = Ipv4Addr::from((*e.netmask).addr);
+                if !(addr.is_loopback() || addr.is_link_local() || addr.is_unspecified()) {
+                    let name = if e.name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(e.name.cast()).to_string_lossy().into_owned() };
+                    out.push((name, addr, mask));
+                }
+            }
+            i = e.next;
+        }
+        freeifaddrs(head_value);
+    }
+    out
+}
+
+/// The adapters that are up, for the log: "wlan0 (Wi-Fi) 192.168.1.5, tun0 (VPN) 10.1.2.3". Empty
+/// where their names are not read (Windows).
+pub fn adapters_text() -> String {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let kind = |n: &str| match n {
+            n if n.starts_with("wl") => " (Wi-Fi)",
+            n if n.starts_with("tun") || n.starts_with("zt") || n.starts_with("wg") || n.starts_with("ppp") => " (VPN)",
+            n if n.starts_with("rmnet") || n.starts_with("ccmni") || n.starts_with("pdp") || n.starts_with("v4-") => " (mobile)",
+            _ => "",
+        };
+        unix_adapters().iter().map(|(n, a, _)| format!("{n}{} {a}", kind(n))).collect::<Vec<_>>().join(", ")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    String::new()
+}
+
+/// The log: the address (and, on Android and Linux, the adapter) this machine's system sends
+/// to `to` from. Connecting a UDP socket only chooses the route: no packet leaves.
+pub fn route_text(to: std::net::SocketAddr) -> String {
+    let local = std::net::UdpSocket::bind(("0.0.0.0", 0)).and_then(|r| r.connect(to).and_then(|_| r.local_addr()));
+    match local {
+        Ok(std::net::SocketAddr::V4(a)) => {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some((n, _, _)) = unix_adapters().into_iter().find(|(_, x, _)| x == a.ip()) {
+                return format!("through its address {} ({n})", a.ip());
+            }
+            format!("through its address {}", a.ip())
+        }
+        Ok(a) => format!("through its address {}", a.ip()),
+        Err(e) => format!("no route: {e}"),
     }
 }
 

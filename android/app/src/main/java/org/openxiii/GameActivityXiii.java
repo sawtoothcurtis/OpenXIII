@@ -54,6 +54,7 @@ public class GameActivityXiii extends GameActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        writeLastExits();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 28) {
             getWindow().getAttributes().layoutInDisplayCutoutMode =
@@ -95,6 +96,7 @@ public class GameActivityXiii extends GameActivity {
         addContentView(loadingScreen, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         keyboard = new TextKeyboard(this);
+        controls.setKeyboard(keyboard);
         addContentView(keyboard, new ViewGroup.LayoutParams(1, 1));
         // Console's bar: centred, below the top row of touch controls, above the keyboard.
         FrameLayout.LayoutParams barPlace = new FrameLayout.LayoutParams(
@@ -181,6 +183,21 @@ public class GameActivityXiii extends GameActivity {
                 captured = false;
             }
             if (!controls.isEditing()) controls.setControlsShown(captured);
+            controls.pollChat();
+            int multiplayer;
+            try {
+                multiplayer = NativeInput.multiplayer();
+            } catch (UnsatisfiedLinkError e) {
+                multiplayer = 0;
+            }
+            controls.setMultiplayer(multiplayer);
+            boolean scores;
+            try {
+                scores = multiplayer != 0 && NativeInput.scoresShown();
+            } catch (UnsatisfiedLinkError e) {
+                scores = false;
+            }
+            controls.setScoresShown(scores);
             reportViewRect();
             long wanted;
             try {
@@ -201,6 +218,83 @@ public class GameActivityXiii extends GameActivity {
             handler.postDelayed(this, 200);
         }
     };
+
+    /**
+     * Why the game's last processes ended (a crash, the system reclaiming memory, an ANR, a normal
+     * quit), as Android recorded it, in Android/data/org.openxiii/files/last-exits.txt and OpenXIII/last-exits.txt: a file a
+     * player can open from a computer and send back, next to OpenXIII-previous.log.
+     */
+    private void writeLastExits() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            java.util.List<android.app.ApplicationExitInfo> exits = am.getHistoricalProcessExitReasons(getPackageName(), 0, 8);
+            java.io.File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            StringBuilder s = new StringBuilder();
+            java.text.SimpleDateFormat when = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT);
+            for (android.app.ApplicationExitInfo e : exits) {
+                s.append(when.format(new java.util.Date(e.getTimestamp())))
+                        .append(" process=").append(e.getProcessName())
+                        .append(" reason=").append(exitReason(e.getReason()))
+                        .append(" status=").append(e.getStatus())
+                        .append(" importance=").append(e.getImportance())
+                        .append(" pss=").append(e.getPss() / 1024).append("MB")
+                        .append(" rss=").append(e.getRss() / 1024).append("MB")
+                        .append(" description=").append(e.getDescription())
+                        .append('\n');
+                // A native crash's tombstone, or an ANR's traces: their beginning.
+                if (Build.VERSION.SDK_INT >= 31 && (e.getReason() == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                        || e.getReason() == android.app.ApplicationExitInfo.REASON_ANR)) {
+                    try (java.io.InputStream in = e.getTraceInputStream()) {
+                        if (in != null) {
+                            byte[] b = new byte[24 * 1024];
+                            int n = 0, r;
+                            while (n < b.length && (r = in.read(b, n, b.length - n)) > 0) n += r;
+                            s.append(new String(b, 0, n, java.nio.charset.StandardCharsets.UTF_8)).append("\n----\n");
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            byte[] text = s.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(new java.io.File(dir, "last-exits.txt"))) {
+                out.write(text);
+            }
+            // A copy in the shared OpenXIII folder (that of Mods): some phones do not show
+            // Android/data over USB.
+            java.io.File shared = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "OpenXIII");
+            if (shared.isDirectory() || shared.mkdirs()) {
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(new java.io.File(shared, "last-exits.txt"))) {
+                    out.write(text);
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String exitReason(int r) {
+        switch (r) {
+            case 1: return "exit-self";
+            case 2: return "signaled";
+            case 3: return "low-memory";
+            case 4: return "crash-java";
+            case 5: return "crash-native";
+            case 6: return "anr";
+            case 7: return "initialization-failure";
+            case 8: return "permission-change";
+            case 9: return "excessive-resource-usage";
+            case 10: return "user-requested";
+            case 11: return "user-stopped";
+            case 12: return "dependency-died";
+            case 13: return "other";
+            case 14: return "freezer";
+            case 15: return "package-state-change";
+            case 16: return "package-updated";
+            default: return "unknown(" + r + ")";
+        }
+    }
 
     /** Request code of the system's folder picker opened for the game. */
     private static final int PICK_FOLDER = 13;
@@ -415,8 +509,42 @@ public class GameActivityXiii extends GameActivity {
         }
     }
 
+    /** GameKeepAlive started by onStop and not stopped since. */
+    private boolean keptAlive;
+
+    /** The game leaves the screen (home screen, another app): its process is kept alive, so that
+     * the player comes back to the same game (GameKeepAlive). */
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (!isFinishing() && !keptAlive) keptAlive = GameKeepAlive.start(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        stopKeepAlive();
+    }
+
+    private void stopKeepAlive() {
+        if (!keptAlive) return;
+        keptAlive = false;
+        GameKeepAlive.stop(this);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            NativeInput.trimMemory(level);
+        } catch (UnsatisfiedLinkError e) {
+            // The game's library is not loaded yet.
+        }
+    }
+
     @Override
     protected void onDestroy() {
+        stopKeepAlive();
         handler.removeCallbacks(watchCapture);
         if (displayListener != null) {
             ((android.hardware.display.DisplayManager) getSystemService(Context.DISPLAY_SERVICE))

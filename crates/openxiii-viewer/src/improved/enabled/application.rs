@@ -24,10 +24,22 @@ const SHORTCUT_NAME: &str = "OpenXIII";
 #[derive(Default)]
 struct ViewerState {
     /// Why a network game could not start or ended, to tell on the menus (lockstep_play.rs).
-    lockstep_notice: Option<openxiii_vm::added_text::Text>,
+    lockstep_notice: Option<(openxiii_vm::added_text::Text, Vec<String>)>,
     /// This player ended the network game from their in-game menu: the menus come back on the
     /// Co-op page, as after a split-screen game (lockstep_play.rs).
     lockstep_back_to_coop: bool,
+    /// Network co-op: this machine's place in the lobby the game in progress came from.
+    lobby_session: Option<lockstep_play::LobbyReturn>,
+    /// The network game was left from an in-game menu: the two machines go back to the host's
+    /// lobby, still together (lockstep_play.rs, lobby.rs).
+    lobby_return: Option<lockstep_play::LobbyReturn>,
+    /// Host, its guest gone from the game in progress: the game listed again (lobby.rs).
+    rejoin: Option<openxiii_vm::lockstep_lobby::LobbyLink>,
+    /// Host: the guest came back; the game goes on from the last checkpoint once it is in the
+    /// lobby.
+    rejoin_resumes: bool,
+    /// Network co-op: the two machines before the game starts (lobby.rs).
+    lobby: lockstep_play::LobbyPlay,
     /// Improved build: map loading behind the recap bubbles, until a new press.
     recap_wait: Option<RecapWait>,
     /// Improved build, Android and Linux: the menus' pictures still to make when the game is

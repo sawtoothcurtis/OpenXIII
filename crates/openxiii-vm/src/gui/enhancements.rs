@@ -385,6 +385,10 @@ impl Vm {
     /// The Graphics line's mode: the key (Custom without values is Enhanced's values); a profile
     /// of an earlier version whose Enhanced has its own quality values is Custom.
     pub fn graphics_mode(&mut self) -> GraphicsMode {
+        // Lockstep co-op: a Video page of the other machine's player reads theirs.
+        if let Some(m) = self.video_page_machine() {
+            return m.graphics_mode();
+        }
         if let Some(mode) = vs::graphics_mode_override() {
             return mode;
         }
@@ -417,6 +421,9 @@ impl Vm {
 
     /// Custom's values, None while Custom has never been made.
     pub fn custom_enhancements(&mut self) -> Option<Enhancements> {
+        if let Some(m) = self.video_page_machine() {
+            return m.custom_values();
+        }
         let created = self.enhancement_key(KEY_CUSTOM_CREATED).is_some_and(|v| toggle_from_text(Some(&v), ["False", "True"], false));
         if !created && self.graphics_mode() != GraphicsMode::Custom {
             return None;

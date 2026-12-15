@@ -1800,7 +1800,13 @@ impl Vm {
             if lan && self.net_enhanced() {
                 return self.lan_client_tick_rate(cfg.lan_client_max_tick_rate.max(cfg.lan_server_max_tick_rate));
             }
-            return if speed == lan_speed { cfg.lan_client_max_tick_rate } else { cfg.net_client_max_tick_rate } as f32;
+            let original = if speed == lan_speed { cfg.lan_client_max_tick_rate } else { cfg.net_client_max_tick_rate } as f32;
+            // Not in the original (enhanced network play, Internet client): the screen's rate
+            // when higher (Vm::internet_client_tick_rate).
+            if !lan && self.net_enhanced() {
+                return self.internet_client_tick_rate(original);
+            }
+            return original;
         }
         let n = speeds.len() as i32;
         let rate: i32 = if n == 0 {

@@ -43,6 +43,9 @@ pub(crate) const FOLLOW_RATE: u32 = 44_100;
 /// 6: its chat line (`PlayerCmd::say`); 7: each datagram ends with the sender's clock advantage
 /// ([`Session::clock_ahead`]).
 pub const PROTOCOL: u16 = 7;
+/// OpenXIII's version, the same on every platform: the workspace's, which the game crates share
+/// (the Android library is its own package with its own version, so not the viewer's).
+pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) const MAGIC: [u8; 4] = *b"OXLS";
 const KIND_STEPS: u8 = 4;
@@ -215,33 +218,100 @@ pub fn machine_local_section(section: &str) -> bool {
         || s.ends_with("audiosubsystem")
 }
 
-/// The menus' texts in language `from` (a localization extension) mapped to language `to`: every
-/// key of the menus' package (XIDInterf) and OpenXIII's added texts whose two values differ.
-pub(crate) fn menu_text_map(c: &mut crate::config::ConfigCache, from: &str, to: &str) -> std::collections::HashMap<String, String> {
-    const PACKAGE: &str = "XIDInterf";
+/// The game's texts in language `from` (a localization extension) mapped to language `to`:
+/// every key of every package with a text file in both languages (the menus' package
+/// XIDInterf first, then the others: the objectives, messages and subtitles of the levels), and
+/// OpenXIII's added texts, whose two values differ.
+pub(crate) fn session_text_map(c: &mut crate::config::ConfigCache, from: &str, to: &str) -> std::collections::HashMap<String, String> {
+    const MENUS: &str = "XIDInterf";
     let mut map = std::collections::HashMap::new();
-    let file = openxiii_package::child_any_case(c.dir(), &format!("{PACKAGE}.{from}"));
-    let text = std::fs::read(&file).map(|b| crate::config::decode_file_text(&b)).unwrap_or_default();
-    let mut section = String::new();
-    let mut keys = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            section = name.to_string();
-        } else if let Some((k, _)) = line.split_once('=').filter(|_| !section.is_empty() && !line.starts_with(';')) {
-            keys.push((section.clone(), k.trim().to_string()));
+    let mut seen: std::collections::HashMap<String, std::collections::HashMap<String, usize>> = std::collections::HashMap::new();
+    let mut first: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut packages: Vec<String> = std::fs::read_dir(c.dir())
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let (stem, ext) = name.rsplit_once('.')?;
+                    (ext.eq_ignore_ascii_case(from) && openxiii_package::child_any_case(c.dir(), &format!("{stem}.{to}")).is_file()).then(|| stem.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    packages.sort_by_key(|p| (!p.eq_ignore_ascii_case(MENUS), p.to_ascii_lowercase()));
+    for package in packages {
+        let file = openxiii_package::child_any_case(c.dir(), &format!("{package}.{from}"));
+        let text = std::fs::read(&file).map(|b| crate::config::decode_file_text(&b)).unwrap_or_default();
+        let mut section = String::new();
+        let mut keys = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.to_string();
+            } else if let Some((k, _)) = line.split_once('=').filter(|_| !section.is_empty() && !line.starts_with(';')) {
+                keys.push((section.clone(), k.trim().to_string()));
+            }
+        }
+        for (s, k) in keys {
+            let a = c.localize_text(&s, &k, &package, from, true).0;
+            let b = c.localize_text(&s, &k, &package, to, true).0;
+            // A list of structures ("((GoalText=\"…\"),…)", a level's objectives, its speakers'
+            // sentences): its quoted texts one by one, when both languages have as many.
+            let (qa, qb) = (quoted_texts(&a), quoted_texts(&b));
+            let pairs: Vec<(String, String)> = if !qa.is_empty() && qa.len() == qb.len() { qa.into_iter().zip(qb).collect() } else { vec![(a, b)] };
+            for (a, b) in pairs {
+                if !a.is_empty() && !b.is_empty() && a != b {
+                    *seen.entry(a.clone()).or_default().entry(b.clone()).or_insert(0) += 1;
+                    if let Some(order) = first.get_mut(&a) {
+                        if !order.contains(&b) {
+                            order.push(b);
+                        }
+                    } else {
+                        first.insert(a, vec![b]);
+                    }
+                }
+            }
         }
     }
-    for (s, k) in keys {
-        let a = c.localize_text(&s, &k, PACKAGE, from, true).0;
-        let b = c.localize_text(&s, &k, PACKAGE, to, true).0;
-        if !a.is_empty() && !b.is_empty() && a != b {
-            map.entry(a).or_insert(b);
-        }
+    // A text with several meanings in the other language: the one it has most often (the
+    // menus' "Retour" is "Back" on most pages), the first one found between equals.
+    for (a, order) in first {
+        let counts = &seen[&a];
+        let best = order.iter().max_by_key(|b| (counts[*b], std::cmp::Reverse(order.iter().position(|x| x == *b)))).cloned().unwrap_or_default();
+        map.insert(a, best);
     }
     // OpenXIII's added texts too (the faithful build has none).
     crate::improved::network::add_added_text_map(from, to, &mut map);
     map
+}
+
+/// The quoted texts of a localized value written as structures (`"…"`, with `\"` and `\'` for
+/// quotes inside), in order; none for a plain text.
+fn quoted_texts(value: &str) -> Vec<String> {
+    if !value.trim_start().starts_with('(') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '"' {
+            continue;
+        }
+        let mut text = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        text.push(n);
+                    }
+                }
+                '"' => break,
+                c => text.push(c),
+            }
+        }
+        out.push(text);
+    }
+    out
 }
 
 /// Whether the viewer handles network co-op travel through a lockstep session.
@@ -304,13 +374,21 @@ pub struct PlayerCmd {
     pub stick_turned: bool,
     /// The chat line this player sent (lockstep_chat.rs): their console's command ("Say ...").
     pub say: Option<String>,
+    /// This player's machine's display settings, when they changed (lockstep_machine.rs).
+    pub machine: Option<crate::lockstep_machine::MachineSettings>,
+    /// This player's in-game menu opened (true) or closed (false) on their own machine
+    /// (lockstep_local_menu.rs): the menu runs there only, the game learns it at this step.
+    pub menu: Option<bool>,
+    /// What this player's menu asked of the game itself on their machine (a travel, a key
+    /// binding, the checkpoint loaded again...), run by every machine at this step.
+    pub menu_acts: Vec<String>,
 }
 
 impl PlayerCmd {
     /// The command that continues `self` when a step has none of its own: held states kept, no
     /// new event.
     pub fn continuation(&self) -> PlayerCmd {
-        PlayerCmd { events: Vec::new(), pad: self.pad, look: self.look, look_tune: self.look_tune, mv: self.mv, aim: None, reset: false, size: None, dev: None, turn: None, wmouse: None, stick_turned: self.stick_turned, say: None }
+        PlayerCmd { events: Vec::new(), pad: self.pad, look: self.look, look_tune: self.look_tune, mv: self.mv, aim: None, reset: false, size: None, dev: None, turn: None, wmouse: None, stick_turned: self.stick_turned, say: None, machine: None, menu: None, menu_acts: Vec::new() }
     }
 
     /// `later` taken in the same step as `self` (events of both, the latest held states).
@@ -342,6 +420,13 @@ impl PlayerCmd {
         if later.say.is_some() {
             self.say = later.say;
         }
+        if later.machine.is_some() {
+            self.machine = later.machine;
+        }
+        if later.menu.is_some() {
+            self.menu = later.menu;
+        }
+        self.menu_acts.extend(later.menu_acts);
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -410,15 +495,32 @@ impl PlayerCmd {
             out.extend_from_slice(&p.to_bits().to_le_bytes());
         }
         // Second flags byte: 1 Windows mouse position, 2 its availability (value in bit 4), 8 the
-        // sticks in the turn, 16 a chat line.
+        // sticks in the turn, 16 a chat line, 32 the machine's display settings, 64 the in-game
+        // menu (its state and what it asked of the game).
         let (pos, avail) = self.wmouse.unwrap_or((None, None));
-        out.push(u8::from(pos.is_some()) | u8::from(avail.is_some()) << 1 | u8::from(avail == Some(true)) << 2 | u8::from(self.stick_turned) << 3 | u8::from(self.say.is_some()) << 4);
+        let menu = self.menu.is_some() || !self.menu_acts.is_empty();
+        out.push(u8::from(pos.is_some()) | u8::from(avail.is_some()) << 1 | u8::from(avail == Some(true)) << 2 | u8::from(self.stick_turned) << 3 | u8::from(self.say.is_some()) << 4 | u8::from(self.machine.is_some()) << 5 | u8::from(menu) << 6);
         if let Some((x, y)) = pos {
             out.extend_from_slice(&x.to_bits().to_le_bytes());
             out.extend_from_slice(&y.to_bits().to_le_bytes());
         }
         if let Some(t) = &self.say {
             put_bytes(out, t.as_bytes());
+        }
+        if let Some(m) = &self.machine {
+            m.encode(out);
+        }
+        if menu {
+            out.push(match self.menu {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            });
+            let n = self.menu_acts.len().min(255);
+            out.push(n as u8);
+            for a in &self.menu_acts[..n] {
+                put_bytes(out, a.as_bytes());
+            }
         }
     }
 
@@ -470,6 +572,19 @@ impl PlayerCmd {
         }
         if more & 16 != 0 {
             c.say = Some(String::from_utf8_lossy(r.bytes()?).into_owned());
+        }
+        if more & 32 != 0 {
+            c.machine = Some(crate::lockstep_machine::MachineSettings::decode(r)?);
+        }
+        if more & 64 != 0 {
+            c.menu = match r.u8()? {
+                0 => None,
+                1 => Some(false),
+                _ => Some(true),
+            };
+            for _ in 0..r.u8()? {
+                c.menu_acts.push(String::from_utf8_lossy(r.bytes()?).into_owned());
+            }
         }
         Some(c)
     }
@@ -529,15 +644,17 @@ pub struct SimSide {
     /// whatever key or button they used (the failure menu needs no Escape).
     /// (player, step of the request).
     pub travel_player: Option<(usize, u64)>,
-    /// The menus' texts in the session's language mapped to this machine's own (built the first
+    /// The game's texts in the session's language mapped to this machine's own (built the first
     /// time this machine draws with another language than the session's).
-    menu_texts: Option<std::collections::HashMap<String, String>>,
+    pub(crate) menu_texts: Option<std::collections::HashMap<String, String>>,
+    /// The HUD's objectives shown in this machine's language (lockstep_objectives.rs).
+    pub(crate) objectives: crate::lockstep_objectives::ObjectiveTexts,
     /// Commands of the step being simulated, by player (taken by that player's UpdateInput).
     pub cmds: Vec<Option<PlayerCmd>>,
     /// Screen size of each player (width, height), in player order.
     pub sizes: Vec<(i32, i32)>,
     /// Real gamepads of this machine, kept aside while the step runs with the players' ones.
-    real_pads: Option<([Option<PadState>; 4], i32)>,
+    pub(crate) real_pads: Option<([Option<PadState>; 4], i32)>,
     /// Aim assist values given by this machine's device switch, for its own next command.
     pub(crate) local_aim: Option<(i32, bool)>,
     /// The player's input was reset by the window (focus), for its own next command.
@@ -552,8 +669,8 @@ pub struct SimSide {
     applied: Vec<Option<(ObjId, Option<ObjId>, Option<ObjId>)>>,
     /// Random generator of this machine's drawing (see `lockstep_draw_begin`), and the game's
     /// kept aside meanwhile.
-    draw_seed: u32,
-    game_seed: Option<u32>,
+    pub(crate) draw_seed: u32,
+    pub(crate) game_seed: Option<u32>,
     /// This machine's player's mouse look, integrated frame by frame (`lockstep_local_look`).
     pub local_look: LocalLook,
     /// Each player's look sticks are in this step's turn (see `PlayerCmd::stick_turned`).
@@ -574,9 +691,46 @@ pub struct SimSide {
     pub chat: crate::lockstep_chat::ChatLine,
     /// The console's fields while this machine draws its open chat line.
     pub(crate) chat_draw: Option<crate::lockstep_chat::DrawSwap>,
+    /// The player whose view this machine shows (rank), told by the window before each step
+    /// (drawing only: `lockstep_target_unseen`).
+    pub shown_rank: Option<usize>,
     /// The last gamepad state this machine put in its player's command was not at rest
     /// (`cmd_pad`).
     pub(crate) pad_sent: bool,
+    /// Each player's display settings from their commands (lockstep_machine.rs), in player order.
+    pub machines: Vec<Option<crate::lockstep_machine::MachineSettings>>,
+    /// This machine's display settings last put in its player's command.
+    pub(crate) machine_sent: Option<crate::lockstep_machine::MachineSettings>,
+    /// The player of rank `page_rank` is the other machine's, and one of their Video pages' functions is
+    /// running: their display settings are read (`Vm::video_page_machine`).
+    pub(crate) page_rank: Option<usize>,
+    /// One of the Video pages' functions of the player of this rank is running (theirs or this
+    /// machine's): the window it reads is that player's (`Vm::window_size_x_y`).
+    pub(crate) page_owner: Option<usize>,
+    /// The window size each player's Video page asked for (its Enter), until their window has
+    /// changed (`lockstep_set_size`).
+    pub(crate) page_size_asked: Vec<Option<(i32, i32)>>,
+    /// Each player's in-game menu is open, as the game knows it (their commands' `menu`), in
+    /// player order (lockstep_local_menu.rs).
+    pub menu_open: Vec<bool>,
+    /// This machine's player's in-game menu is open here (it runs on this machine only).
+    pub(crate) local_menu: bool,
+    /// `local_menu` as last put in this machine's player's command.
+    pub(crate) menu_sent: bool,
+    /// This machine's own menu is running (nested calls): its random numbers are the drawing's,
+    /// and what it asks of the game goes to `menu_out`.
+    pub(crate) local_depth: u32,
+    /// What this machine's player's menu asked of the game since the last command.
+    pub(crate) menu_out: Vec<String>,
+    /// This machine's gamepad buttons last read for its own menu (menu key bits, as `coop_pad_input`).
+    pub(crate) local_pad_menu: u8,
+    /// This machine's player's controller and its HUD's messages, with their properties when its
+    /// own menu started running: what the menu wrote there (bIsInMenu, bMenuIsActive, the
+    /// messages it ends) is put back when it stops, the game sets them at its player's next
+    /// command (`Vm::lockstep_menu_apply`).
+    pub(crate) pc_kept: Vec<(ObjId, Vec<Value>)>,
+    /// The movement button of each key in this machine's player's bindings (lockstep_predict.rs).
+    pub(crate) predict_keys: crate::lockstep_predict::HeldKeys,
 }
 
 /// The gamepad state of this machine's player's command: `first`, the first connected gamepad,
@@ -737,17 +891,26 @@ impl Vm {
         self.engine.client.lockstep_sizes = None;
     }
 
-    /// Lockstep co-op, the view of this machine's own player being made: a menu text in the
-    /// session's language (the host's) given in this machine's own language, when the two differ.
-    /// Only the menus' texts (the XIDInterf package's and OpenXIII's added texts): the subtitles,
-    /// dialogues and voices stay the host's (they set the scenes' pace). None: drawn as it is.
-    /// Only the letters drawn use it (canvas.rs, draw_string): the game stays the same on both
-    /// machines.
+    /// Lockstep co-op, the view of this machine's own player being made: a text of the game in
+    /// the session's language (the host's) given in the language of this machine's own copy of
+    /// XIII, when the two differ: its menus, objectives, messages and subtitles. The voices stay
+    /// the host's (their lengths set the scenes' pace). None: drawn as it is. Only the drawing
+    /// uses it (canvas.rs: the texts drawn and measured while this view is drawn, which places
+    /// them as this language's game would): the game stays the same on both machines.
     pub(crate) fn lockstep_menu_text(&mut self, shown: &str) -> Option<String> {
         let rank = self.lockstep.as_ref()?.local_rank?;
         let own = self.coop.players.get(rank).copied()?;
         let viewer = self.current_viewport.and_then(|v| self.propr(v, "Actor").as_object());
         if viewer != Some(own) {
+            return None;
+        }
+        self.lockstep_local_text(shown)
+    }
+
+    /// A text of the game in the session's language given in the language of this machine's
+    /// copy of the game, whoever's view is drawn (`lockstep_menu_text`). None: the same.
+    pub(crate) fn lockstep_local_text(&mut self, shown: &str) -> Option<String> {
+        if self.lockstep.is_none() || self.lockstep_objective_in_call() {
             return None;
         }
         let local = self.session.local_text_language.clone()?;
@@ -756,12 +919,33 @@ impl Vm {
             return None;
         }
         if self.lockstep.as_ref()?.menu_texts.is_none() {
-            let map = self.config.as_mut().map(|c| menu_text_map(c, &session, &local)).unwrap_or_default();
+            let map = self.config.as_mut().map(|c| session_text_map(c, &session, &local)).unwrap_or_default();
             if let Some(l) = self.lockstep.as_mut() {
                 l.menu_texts = Some(map);
             }
         }
         self.lockstep.as_ref()?.menu_texts.as_ref()?.get(shown).cloned()
+    }
+
+    /// Lockstep co-op, before a HUD message's ProcessMessage(Canvas) (HudMessage, HudDialog, HudState, HudEndMessage,
+    /// HudMPMessage: the HUD's pickups, dialogues, states...; the objectives have their own, lockstep_objectives.rs), whichever
+    /// player's HUD it is (a scene's dialogue goes to the first player's and is shown to both): its text
+    /// (MyMessage.StringMessage) in the language of this machine's copy of the game (`lockstep_local_text`), so that the script
+    /// cuts it into lines as that language's game does. Only the drawing reads it: its times (EndOfLife, Lifetime) never depend
+    /// on the text, and the game stays the same on both machines.
+    pub(crate) fn lockstep_local_message(&mut self, f: crate::types::FuncId, this: ObjId) {
+        if self.lockstep.is_none() || !self.functions[f].name.eq_ignore_ascii_case("ProcessMessage") {
+            return;
+        }
+        // The objectives keep the session's text (lockstep_objectives.rs).
+        if self.is_a(this, "HudObjectifMessage") {
+            return;
+        }
+        let Value::Struct(name, mut fields) = self.prop(this, "MyMessage") else { return };
+        let Some(i) = self.struct_def(name.as_str()).and_then(|d| d.index.get("stringmessage").copied()) else { return };
+        let Some(local) = self.lockstep_local_text(&fields[i].as_name()) else { return };
+        fields[i] = Value::Str(local.into());
+        self.set_prop(this, "MyMessage", Value::Struct(name, fields));
     }
 
     /// A travel asked for by the controller `pc` (ClientTravel, a console OPEN / START /
@@ -883,6 +1067,7 @@ impl Vm {
         if let Some(l) = self.lockstep.as_mut() {
             l.profiles = profiles;
             l.applied.clear();
+            l.predict_keys.bindings_changed();
         }
     }
 
@@ -1000,6 +1185,35 @@ impl Vm {
                 Some(l) => format!("{:?}", self.call_named(l, "ServerTravel", vec![Value::Str(rest.to_string()), Value::Bool(true)]).map(|_| ())),
                 None => "no level".into(),
             },
+            // "lethal": this player's pawn put above the middle of the nearest LethalVolume (a
+            // fall into the void), inside it.
+            "lethal" => match self.coop.players.get(rank).and_then(|&pc| self.prop(pc, "Pawn").as_object()) {
+                Some(pawn) => {
+                    let at = self.prop(pawn, "Location").as_vector();
+                    let mut best: Option<(f32, [f32; 3])> = None;
+                    for v in self.actors.clone() {
+                        if self.objects.get(v).is_none_or(|o| o.is_none()) || !self.is_a(v, "LethalVolume") {
+                            continue;
+                        }
+                        let Some((lo, hi)) = self.brush_box(v) else { continue };
+                        let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, hi[2] - 60.0];
+                        let d = (c[0] - at[0]).powi(2) + (c[1] - at[1]).powi(2) + (c[2] - at[2]).powi(2);
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, c));
+                        }
+                    }
+                    match best {
+                        Some((_, c)) => format!("{c:?} {:?}", self.call_named(pawn, "SetLocation", vec![Value::vector(c[0], c[1], c[2])]).map(|v| v.as_bool())),
+                        None => "no LethalVolume".into(),
+                    }
+                }
+                None => "no pawn".into(),
+            },
+            // "die": this player alone killed (their controller's Suicide), the other one alive.
+            "die" => match self.coop.players.get(rank).copied() {
+                Some(pc) => format!("{:?}", self.call_named(pc, "Suicide", vec![]).map(|_| ())),
+                None => "no player".into(),
+            },
             "kill" => {
                 let players = self.coop.players.clone();
                 players.iter().map(|&pc| format!("{:?}", self.call_named(pc, "Suicide", vec![]).map(|_| ()))).collect::<Vec<_>>().join(",")
@@ -1049,6 +1263,39 @@ impl Vm {
                         format!("{moved:?}")
                     }
                     _ => "no pawns".into(),
+                }
+            }
+            // "tp X Y Z YAW": this player's pawn put at (X, Y, Z), falling, turned to YAW degrees
+            // (as the window's "tp=" key does on one machine; here on every machine at this step).
+            "tp" => {
+                let v: Vec<f32> = rest.split([' ', ',']).filter_map(|x| x.trim().parse().ok()).collect();
+                let me = self.coop.players.get(rank).copied().and_then(|pc| self.prop(pc, "Pawn").as_object().map(|p| (pc, p)));
+                match (me, v.len() >= 3) {
+                    (Some((pc, pawn)), true) => {
+                        let moved = self.call_named(pawn, "SetLocation", vec![Value::vector(v[0], v[1], v[2])]).map(|v| v.as_bool());
+                        self.set_prop(pawn, "Velocity", Value::vector(0.0, 0.0, 0.0));
+                        self.set_prop(pawn, "Physics", Value::Byte(2));
+                        if let Some(&yaw) = v.get(3) {
+                            self.set_prop(pc, "Rotation", Value::rotator(0, (yaw * 65536.0 / 360.0) as i32, 0));
+                        }
+                        format!("{moved:?}")
+                    }
+                    _ => "no pawn".into(),
+                }
+            }
+            // "inset N": the level's Nth CWndSFXTrigger set off by this player (comic-panel cameras).
+            "inset" => {
+                let all: Vec<ObjId> = self.actors.iter().copied().filter(|&a| self.objects.get(a).is_some_and(|o| o.is_some()) && self.is_a(a, "CWndSFXTrigger")).collect();
+                let pc = self.coop.players.get(rank).copied().or_else(|| self.actors.iter().copied().find(|&a| self.objects.get(a).is_some_and(|o| o.is_some()) && self.is_a(a, "PlayerController")));
+                let pawn = pc.map(|pc| self.prop(pc, "Pawn"));
+                match (all.get(rest.parse().unwrap_or(0)), pawn) {
+                    (Some(&t), Some(pawn)) => {
+                        self.set_prop(t, "Instigator", pawn.clone());
+                        self.set_prop(t, "iPhase", Value::Int(-1));
+                        let r = self.call_named(t, "Timer", vec![]).map(|_| ());
+                        format!("{} of {} tag {} event {} {r:?}", self.path_name(t), all.len(), self.prop(t, "Tag").as_name(), self.prop(t, "Event").as_name())
+                    }
+                    _ => format!("{} triggers", all.len()),
                 }
             }
             // "behind NAME DIST": this player's pawn put DIST units behind the actor NAME (a
@@ -1214,6 +1461,9 @@ impl Vm {
                 l.sizes.resize(player + 1, size);
             }
             l.sizes[player] = size;
+            if let Some(asked) = l.page_size_asked.get_mut(player) {
+                *asked = None;
+            }
             self.engine.client.lockstep_sizes = Some(l.sizes.clone());
         }
     }
@@ -1474,11 +1724,18 @@ impl Vm {
             }
             if self.win_input.active {
                 c.events.extend(crate::windrv_input::update_input_mouse(&mut self.win_input));
+                c.events.extend(self.win_input.released_keys());
             }
             // The chat line takes its keys on this machine; only a sent line goes in the command.
             let (events, say) = self.lockstep_chat_filter(std::mem::take(&mut c.events));
             c.events = events;
             c.say = say;
+            // This machine's player's in-game menu, open here, takes its input here (it runs on
+            // this machine only, lockstep_local_menu.rs).
+            let wmouse = self.lockstep.as_ref().and_then(|l| l.local_wmouse.0);
+            let real = self.lockstep.as_ref().and_then(|l| l.real_pads.as_ref()).map_or(self.pads.states, |r| r.0);
+            let first = if pad { real.iter().flatten().next().copied() } else { None };
+            c.events = self.lockstep_menu_input(std::mem::take(&mut c.events), wmouse, first.as_ref());
             c.look = self.look_stick;
             c.look_tune = self.look_stick_tune;
             if let Some(l) = self.lockstep.as_mut() {
@@ -1504,6 +1761,8 @@ impl Vm {
                 c.reset = std::mem::take(&mut l.local_reset);
                 c.size = l.local_size.take();
             }
+            c.machine = self.lockstep_machine_cmd();
+            (c.menu, c.menu_acts) = self.lockstep_menu_cmd();
         } else {
             c.look_tune = self.look_stick_tune;
         }
@@ -1519,6 +1778,15 @@ impl Vm {
             } else {
                 c.pad = first;
             }
+        }
+        // While this machine's player's menu is open here, their devices are at rest for the game
+        // (the menu took them, lockstep_local_menu.rs).
+        if self.lockstep.as_ref().is_some_and(|l| l.local_menu) {
+            if c.pad.is_some() {
+                c.pad = Some(PadState::default());
+            }
+            c.mv = None;
+            c.look = None;
         }
         c
     }
@@ -1550,6 +1818,8 @@ impl Vm {
         }
         // Screen sizes changed at this step.
         let sizes: Vec<(usize, (i32, i32))> = cmds.iter().enumerate().filter_map(|(i, c)| c.size.map(|s| (i, s))).collect();
+        let machines: Vec<(usize, crate::lockstep_machine::MachineSettings)> = cmds.iter().enumerate().filter_map(|(i, c)| c.machine.clone().map(|m| (i, m))).collect();
+        let menus: Vec<(usize, Option<bool>, Vec<String>)> = cmds.iter().enumerate().filter(|(_, c)| c.menu.is_some() || !c.menu_acts.is_empty()).map(|(i, c)| (i, c.menu, c.menu_acts.clone())).collect();
         let mut states = [None; 4];
         for (i, c) in cmds.iter().enumerate().take(4) {
             states[i] = c.pad;
@@ -1558,7 +1828,13 @@ impl Vm {
         for (i, size) in sizes {
             self.lockstep_set_size(i, size);
         }
+        for (i, m) in machines {
+            self.lockstep_set_machine(i, m);
+        }
         self.lockstep_apply_profiles();
+        for (i, open, acts) in menus {
+            self.lockstep_menu_apply(i, open, acts);
+        }
         // An emitter's last frame drawn once (its animation ended): drawn by the frames after the
         // step that ended it, cleared here on every machine (particles.rs, particle_frame).
         for s in self.particles.states.values_mut() {
@@ -1595,6 +1871,7 @@ impl Vm {
         l.cmds.clear();
         // The actors' places of this step, for the frames drawn until the next one.
         self.lockstep_interp_keep();
+        self.audio_hear_others();
     }
 
     /// This machine draws its own player's view (a frame, not a step): what drawing draws at
@@ -1734,6 +2011,15 @@ impl Vm {
         self.coop.players.get(rank).copied().filter(|&pc| self.objects.get(pc).is_some_and(Option::is_some))
     }
 
+    /// Render texture `material` is the comic panel of a player whose view this machine does not
+    /// show: no frame draws its picture, its camera's scene only matters for what the game reads
+    /// back (as that player's view, `view_state_only`). A level's own render textures, and every
+    /// panel outside a session, are drawn.
+    pub fn lockstep_target_unseen(&self, material: ObjId) -> bool {
+        let Some(shown) = self.lockstep.as_ref().and_then(|l| l.shown_rank).and_then(|r| self.coop.players.get(r).copied()) else { return false };
+        self.split_target_viewer(material).is_some_and(|pc| pc != shown)
+    }
+
     /// A device switch of this machine's player gave aim assist values (aim_device.rs): they go
     /// into its next command instead of the controller.
     pub(crate) fn lockstep_local_aim(&mut self, mode: i32, rotation: bool) -> bool {
@@ -1776,6 +2062,14 @@ impl Vm {
             only_post_render: self.only_post_render,
             precache_render: self.precache_render,
         }
+    }
+
+    /// How many live actors there are, and the names of the `n` made last: written with a
+    /// difference, one line to compare with the other machine's log.
+    pub fn lockstep_last_actors(&self, n: usize) -> (usize, Vec<String>) {
+        let live: Vec<ObjId> = self.actors.iter().copied().filter(|&a| self.objects.get(a).is_some_and(|o| o.is_some())).collect();
+        let names = live.iter().rev().take(n).map(|&a| self.obj_label(a)).collect();
+        (live.len(), names)
     }
 
     /// Cheap fingerprint of the game state, by kind ([`FP_KINDS`]): random generators; level
@@ -1924,6 +2218,10 @@ pub struct Stats {
     pub received: u64,
     /// Fingerprints compared with the other machine's.
     pub compared: u64,
+    /// Those that differed, and the last step that did: a passing difference (a few steps) is
+    /// told from two games gone apart.
+    pub differed: u64,
+    pub last_differed: u64,
     /// Bytes of the datagrams sent and received, commands carried in the datagrams sent (each
     /// unacknowledged command counts once per datagram that carries it), the largest datagram
     /// sent (bytes), and the datagrams sent because one arrived (none since protocol 4: new
@@ -1966,17 +2264,28 @@ const RECEIVE_WAKE: Duration = Duration::from_millis(50);
 /// notes when each one arrived, so that the round trips measured (and the input delay they ask
 /// for) are the link's, not the time a datagram waited for this machine's next frame. None: the
 /// socket could not be shared, the datagrams are read at each pump.
-fn spawn_receiver(sock: &UdpSocket, peer: SocketAddr, stop: Arc<AtomicBool>) -> Option<(Receiver<(Instant, Vec<u8>)>, std::thread::JoinHandle<()>)> {
+type Received = (Receiver<(Instant, Vec<u8>)>, Receiver<(Vec<u8>, SocketAddr)>, std::thread::JoinHandle<()>);
+
+/// Visitors' datagrams kept until read.
+const VISITORS_MAX: usize = 64;
+
+fn spawn_receiver(sock: &UdpSocket, peer: SocketAddr, stop: Arc<AtomicBool>) -> Option<Received> {
     let copy = sock.try_clone().ok()?;
     copy.set_nonblocking(false).ok()?;
     copy.set_read_timeout(Some(RECEIVE_WAKE)).ok()?;
     let (tx, rx) = std::sync::mpsc::channel();
+    let (visitors, seen) = std::sync::mpsc::sync_channel(VISITORS_MAX);
     let thread = std::thread::Builder::new()
         .name("lockstep receive".into())
         .spawn(move || {
             let mut buf = [0u8; 2048];
             while !stop.load(Ordering::Relaxed) {
                 match copy.recv_from(&mut buf) {
+                    // A machine looking for games or joining this one: not the session's (the
+                    // guest's game started again may use the address it had).
+                    Ok((n, from)) if crate::lockstep_find::is_find(&buf[..n]) || crate::lockstep_lobby::Lobby::is_lobby(&buf[..n]) => {
+                        let _ = visitors.try_send((buf[..n].to_vec(), from));
+                    }
                     Ok((n, from)) if from == peer => {
                         if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
                             return;
@@ -1992,7 +2301,7 @@ fn spawn_receiver(sock: &UdpSocket, peer: SocketAddr, stop: Arc<AtomicBool>) -> 
             }
         })
         .ok()?;
-    Some((rx, thread))
+    Some((rx, seen, thread))
 }
 
 /// Testing (NetSim): a thread that sends each held datagram at its time, so that a simulated
@@ -2034,6 +2343,8 @@ pub struct Session {
     sock: UdpSocket,
     /// Datagrams and their arrival time, from the receiving thread (`spawn_receiver`).
     incoming: Option<Receiver<(Instant, Vec<u8>)>>,
+    /// Datagrams of machines looking for a game or joining one ([`Session::visitors`]).
+    visitors: Option<Receiver<(Vec<u8>, SocketAddr)>>,
     receiver_stop: Arc<AtomicBool>,
     receiver: Option<std::thread::JoinHandle<()>>,
     peer: SocketAddr,
@@ -2119,6 +2430,17 @@ pub struct Session {
 }
 
 impl Session {
+    /// Datagrams that came since the last call from machines looking for a game or joining one
+    /// (the host waiting for its guest answers them, lockstep_lobby.rs `LobbyLink::over`).
+    pub fn visitors(&mut self) -> Vec<(Vec<u8>, SocketAddr)> {
+        self.visitors.as_ref().map(|r| r.try_iter().collect()).unwrap_or_default()
+    }
+
+    /// The session's socket, shared.
+    pub fn socket(&self) -> Option<UdpSocket> {
+        self.sock.try_clone().ok()
+    }
+
     fn now(&self) -> f64 {
         self.start.elapsed().as_secs_f64()
     }
@@ -2127,13 +2449,14 @@ impl Session {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(2)));
         let receiver_stop = Arc::new(AtomicBool::new(false));
         let at_pump = false;
-        let (incoming, receiver) = match if at_pump { None } else { spawn_receiver(&sock, peer, receiver_stop.clone()) } {
-            Some((rx, thread)) => (Some(rx), Some(thread)),
-            None => (None, None),
+        let (incoming, visitors, receiver) = match if at_pump { None } else { spawn_receiver(&sock, peer, receiver_stop.clone()) } {
+            Some((rx, seen, thread)) => (Some(rx), Some(seen), Some(thread)),
+            None => (None, None, None),
         };
         Session {
             sock,
             incoming,
+            visitors,
             receiver_stop,
             receiver,
             peer,
@@ -2258,6 +2581,12 @@ impl Session {
         self.dirty = true;
     }
 
+    /// This machine's own commands for step `step` and the steps after it (sent, not run yet),
+    /// in step order (lockstep_predict.rs).
+    pub fn local_from(&self, step: u64) -> Vec<PlayerCmd> {
+        self.local_cmds.range(step.max(self.first_delay)..).filter_map(|(_, b)| PlayerCmd::decode(&mut Reader::new(b))).collect()
+    }
+
     /// Commands of every player for `step`, if known. The session's first steps (before the
     /// first delay) have no command of anybody.
     pub fn commands(&self, step: u64) -> Option<Vec<PlayerCmd>> {
@@ -2362,6 +2691,10 @@ impl Session {
             return;
         }
         self.stats.compared += 1;
+        if l != r {
+            self.stats.differed += 1;
+            self.stats.last_differed = self.stats.last_differed.max(step);
+        }
         if l != r && self.desync.is_none() {
             let kind = (0..4).find(|&i| l[i] != r[i]).map_or("?", |i| FP_KINDS[i]);
             self.desync = Some(Desync { step, kind, local: *l, remote: *r });
@@ -2870,7 +3203,7 @@ mod tests {
         p.axes = [1, -30000, 7, 0, 32767, -32768];
         p.buttons[3] = true;
         p.buttons[15] = true;
-        let c = PlayerCmd { events: vec![(0x57, 1, 0.0), (0xe4, 4, -12.5)], pad: Some(p), look: Some((0.25, -1.0)), look_tune: (1.5, true), mv: Some((0.0, 0.5)), aim: Some((2, true)), reset: true, size: Some((1920, 1080)), dev: Some("endlevel Banque01".into()), turn: Some((12.5, -3.0)), wmouse: Some((Some((3.0, 4.5)), Some(true))), stick_turned: true, say: Some("Say hello".into()) };
+        let c = PlayerCmd { events: vec![(0x57, 1, 0.0), (0xe4, 4, -12.5)], pad: Some(p), look: Some((0.25, -1.0)), look_tune: (1.5, true), mv: Some((0.0, 0.5)), aim: Some((2, true)), reset: true, size: Some((1920, 1080)), dev: Some("endlevel Banque01".into()), turn: Some((12.5, -3.0)), wmouse: Some((Some((3.0, 4.5)), Some(true))), stick_turned: true, say: Some("Say hello".into()), machine: Some(crate::lockstep_machine::MachineSettings { graphics: 2, custom: Some(0x0123_4567_89ab_cdef), vsync: [1, 0], fullscreen: true, borderless: true, window: (1920, 1080), display_modes: vec![(640, 480, 32), (3840, 2160, 32)], native: Some((3840, 2160)), color: [0.5, 0.7, 1.9] }), menu: Some(true), menu_acts: vec!["travel 0 0 MapMenu".into(), "exec SET Input W MoveForward".into()] };
         let mut b = Vec::new();
         c.encode(&mut b);
         assert_eq!(PlayerCmd::decode(&mut Reader::new(&b)), Some(c));
@@ -2988,29 +3321,36 @@ mod tests {
         let mut h = Session::new(a, pb, Role::Host, 2);
         let mut g = Session::new(b, pa, Role::Guest, 2);
         let usual = Duration::from_secs(20);
+        // A datagram takes longer than usual on a busy machine: heard within 5 s.
+        let hears = |h: &mut Session, paused: bool| {
+            let t0 = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                h.pump();
+                if h.peer_paused == paused || t0.elapsed() > Duration::from_secs(5) {
+                    return;
+                }
+            }
+        };
         assert_eq!(h.timeout_now(usual), usual);
         g.tell_paused(true);
-        std::thread::sleep(Duration::from_millis(20));
-        h.pump();
+        hears(&mut h, true);
         assert!(h.peer_paused, "the guest's notice heard");
         assert_eq!(h.timeout_now(usual), PAUSED_TIMEOUT);
         g.tell_paused(false);
-        std::thread::sleep(Duration::from_millis(20));
-        h.pump();
+        hears(&mut h, false);
         assert_eq!(h.timeout_now(usual), usual, "back");
         // Paused again: commands sent at once after the notice (the system has not stopped the
         // game yet) leave it paused; commands after a silence say it is back.
         g.tell_paused(true);
         g.push_local(0, PlayerCmd::default());
         g.pump();
-        std::thread::sleep(Duration::from_millis(20));
-        h.pump();
+        hears(&mut h, true);
         assert!(h.peer_paused, "commands right after the notice");
         std::thread::sleep(Duration::from_millis(1200));
         g.push_local(1, PlayerCmd::default());
         g.pump();
-        std::thread::sleep(Duration::from_millis(20));
-        h.pump();
+        hears(&mut h, false);
         assert!(!h.peer_paused, "its commands after a silence say it is back");
     }
 

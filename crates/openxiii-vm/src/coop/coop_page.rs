@@ -35,7 +35,7 @@ use crate::{Result, Vm};
 /// is offered on the page. While it is not, the page has no step to choose how to play together:
 /// it opens on the split-screen game step, and Escape there closes it. The network co-op code
 /// stays in the game, out of the menus.
-pub const LAN_COOP_READY: bool = false;
+pub const LAN_COOP_READY: bool = true;
 
 /// File keeping the last host address typed to join (set by the game window; None: not kept).
 static JOIN_FILE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -65,8 +65,73 @@ pub fn last_join_address() -> String {
         .unwrap_or_default()
 }
 
+/// Every host address joined, the last one first ("Addresses=..." in the join file, the older
+/// "Address=..." too): all are asked on the Join page, so that a host joined once through a VPN is
+/// still found after a game joined on a Wi-Fi.
+pub fn joined_addresses() -> Vec<String> {
+    let path = JOIN_FILE.lock().ok().and_then(|f| f.clone());
+    let text = path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    joined_addresses_in(&text)
+}
+
+/// Addresses kept, at most.
+const JOINED_MAX: usize = 8;
+
+fn joined_addresses_in(text: &str) -> Vec<String> {
+    let field = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).map(str::to_string));
+    // The hosts actually joined (the address in the box, "Address=", is asked as the box's text).
+    let list = field("Addresses=").unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for a in list.split(',').map(str::trim) {
+        if !a.is_empty() && !out.iter().any(|o| o == a) && out.len() < JOINED_MAX {
+            out.push(a.to_string());
+        }
+    }
+    out
+}
+
+/// The address in the box, shown again next time.
 fn keep_join_address(address: &str) {
-    keep_page_value("Address", address);
+    keep_page_value("Address", address.trim());
+}
+
+/// A host joined (its lobby answered): asked directly on the Join page from now on. An address
+/// that never answered (a typing slip) is not kept.
+pub fn keep_joined_address(address: &str) {
+    // The session's address without its options ("192.168.1.20?OXIIICoop").
+    let address = address.split('?').next().unwrap_or_default().trim();
+    if address.is_empty() {
+        return;
+    }
+    let mut all = vec![address.to_string()];
+    all.extend(joined_addresses().into_iter().filter(|a| a != address));
+    all.truncate(JOINED_MAX);
+    keep_page_value("Addresses", &all.join(","));
+}
+
+/// The guests that came to this machine's games ("Guests=..." in the join file) and the hosts it
+/// joined: a host calls them (lockstep_lobby.rs), the last one first.
+pub fn guest_addresses() -> Vec<std::net::Ipv4Addr> {
+    let mut out: Vec<std::net::Ipv4Addr> = Vec::new();
+    let guests = page_value("Guests").unwrap_or_default();
+    let joined = joined_addresses();
+    for a in guests.split(',').chain(joined.iter().map(String::as_str)) {
+        let ip = a.trim().split(':').next().and_then(|h| h.parse().ok());
+        if let Some(ip) = ip.filter(|ip: &std::net::Ipv4Addr| !out.contains(ip)) {
+            out.push(ip);
+        }
+    }
+    out.truncate(JOINED_MAX * 2);
+    out
+}
+
+/// A guest came to this machine's game: called first next time.
+pub fn keep_guest_address(ip: std::net::Ipv4Addr) {
+    let old = page_value("Guests").unwrap_or_default();
+    let mut all = vec![ip.to_string()];
+    all.extend(old.split(',').map(str::trim).filter(|a| !a.is_empty() && *a != ip.to_string()).map(str::to_string));
+    all.truncate(JOINED_MAX);
+    keep_page_value("Guests", &all.join(","));
 }
 
 /// Characters the co-op name box takes, and its longest name.
@@ -208,6 +273,9 @@ pub const FOUND_ROWS: usize = 5;
 const FINDER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 /// The join step: the address box, its Join row, then the games found.
 const JOIN_ENTRIES: [Entry; 2 + FOUND_ROWS] = [Entry::Address, Entry::JoinNow, Entry::Found(0), Entry::Found(1), Entry::Found(2), Entry::Found(3), Entry::Found(4)];
+/// The join step once a game this build can join is found: its row takes the Join row's place
+/// (two buttons to join one game left the player unsure which one to press).
+const JOIN_FOUND_ENTRIES: [Entry; 1 + FOUND_ROWS] = [Entry::Address, Entry::Found(0), Entry::Found(1), Entry::Found(2), Entry::Found(3), Entry::Found(4)];
 
 /// The game step of a split-screen session: the extra enemies, then how the screen is cut.
 const GAME_SPLIT_ENTRIES: [Entry; 6] = [Entry::NewGame, Entry::Continue, Entry::Load, Entry::SelectLevel, Entry::ExtraEnemies, Entry::SplitLayout];
@@ -284,13 +352,16 @@ pub struct Nav {
     pub split_layout: SplitLayout,
     /// Joining: the games found on the network shown (at most FOUND_ROWS).
     pub found: usize,
+    /// Joining: the Join row is shown even with a game found (one of them joinable): the player
+    /// typed another address than the games found.
+    pub by_address: bool,
     /// The page has its first step (how to play together); without it, split screen only.
     pub mode_step: bool,
 }
 
 impl Nav {
     pub fn new(greyed: Vec<Entry>) -> Nav {
-        let mut n = Nav { step: Step::Mode, focus: 0, greyed, mode: None, extra_enemies: 0, split_layout: SplitLayout::Auto, found: 0, mode_step: true };
+        let mut n = Nav { step: Step::Mode, focus: 0, greyed, mode: None, extra_enemies: 0, split_layout: SplitLayout::Auto, found: 0, by_address: true, mode_step: true };
         n.focus = n.first_enabled();
         n
     }
@@ -309,19 +380,27 @@ impl Nav {
         match (self.step, self.mode) {
             (Step::Game, Some(CoopMode::SplitScreen)) => &GAME_SPLIT_ENTRIES,
             (Step::Game, Some(CoopMode::LanHost)) => &GAME_HOST_ENTRIES,
+            (Step::Join, _) if !self.by_address => &JOIN_FOUND_ENTRIES[..1 + self.found.min(FOUND_ROWS)],
             (Step::Join, _) => &JOIN_ENTRIES[..2 + self.found.min(FOUND_ROWS)],
             _ => self.step.entries(),
         }
     }
 
     /// Joining: the games found on the network now, by whether this build can join each one
-    /// (the others are shown greyed). The focus stays on its row while there is one.
-    pub fn set_found(&mut self, joinable: &[bool]) {
+    /// (the others say so in their text, and can still be chosen: the host's refusal then
+    /// names what differs), and whether the address typed is another one than theirs
+    /// (`typed_other`). A joinable game found takes the Join row's place unless another address
+    /// was typed. The focus stays on its row while there is one.
+    pub fn set_found(&mut self, joinable: &[bool], typed_other: bool) {
+        let before = if self.step == Step::Join { self.focused() } else { None };
         self.found = joinable.len().min(FOUND_ROWS);
+        self.by_address = typed_other || !joinable.iter().take(FOUND_ROWS).any(|&ok| ok);
         self.greyed.retain(|e| !matches!(e, Entry::Found(_)));
-        self.greyed.extend(joinable.iter().take(FOUND_ROWS).enumerate().filter(|(_, &ok)| !ok).map(|(i, _)| Entry::Found(i as u8)));
         if self.step == Step::Join {
             let n = self.entries().len();
+            if let Some(i) = before.and_then(|e| self.entries().iter().position(|&x| x == e)) {
+                self.focus = i;
+            }
             if self.focus >= n || !self.enabled(self.entries()[self.focus]) {
                 self.focus = 1.min(n - 1);
             }
@@ -342,7 +421,7 @@ impl Nav {
 
     /// Where a step starts: on its first game (New game) when it has one, the settings above it
     /// being changed only when wanted; otherwise on its first enabled row.
-    fn first_choice(&self) -> usize {
+    pub(crate) fn first_choice(&self) -> usize {
         self.entries().iter().position(|&e| e == Entry::NewGame && self.enabled(e)).unwrap_or_else(|| self.first_enabled())
     }
 
@@ -513,6 +592,26 @@ const PRESS_START: [&str; 4] = ["XIIIMenuStart.presstart01", "XIIIMenuStart.pres
 /// Texture name of the picture (a number added for each one registered).
 const PRESS_START_TEXTURE: &str = "Mod.CoopPage.PressStart";
 
+/// An IPv4 address typed or kept ("a.b.c.d" or "a.b.c.d:port", the game's port by default) as
+/// a host to ask directly for its game; None for a host name or anything else.
+fn direct_address(text: &str) -> Option<std::net::SocketAddr> {
+    let (ip, port) = match text.trim().split_once(':') {
+        Some((ip, port)) => (ip, port.trim().parse::<u16>().ok()?),
+        None => (text.trim(), crate::coop_address::DEFAULT_PORT),
+    };
+    let ip = ip.trim().parse::<std::net::Ipv4Addr>().ok()?;
+    (!ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()).then(|| std::net::SocketAddr::V4(std::net::SocketAddrV4::new(ip, port)))
+}
+
+/// The address typed (`typed`, "192.0.2.20" or "192.0.2.20:7778") is the game found at `addr`.
+fn same_address(typed: &str, addr: std::net::SocketAddrV4) -> bool {
+    let (ip, port) = match typed.split_once(':') {
+        Some((ip, port)) => (ip, port.trim().parse::<u16>().ok()),
+        None => (typed, Some(crate::coop_address::DEFAULT_PORT)),
+    };
+    ip.trim().parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip == *addr.ip()) && port == Some(addr.port())
+}
+
 /// Row `i`'s rectangle (640 x 480 units, unscaled heights): x, y, width, height.
 fn row_rect(i: usize) -> [f32; 4] {
     [BAND_X, BAND_Y + i as f32 * (BAND_H + BAND_GAP), BAND_W, BAND_H]
@@ -562,6 +661,10 @@ pub struct CoopPage {
     press_start: Option<(Value, (u32, u32))>,
     /// The host's address box (XIIIEditCtrl), shown in place of the first row to join.
     address: Option<ObjId>,
+    /// The address the box had when it was made (the last one joined).
+    address_kept: Option<String>,
+    /// Every address joined before (the last one first), asked directly too.
+    addresses_kept: Vec<String>,
     /// The co-op name box (XIIIEditCtrl), shown in place of its row on the first step, and the
     /// name last kept from it.
     name: Option<ObjId>,
@@ -769,7 +872,10 @@ impl Vm {
                 self.set_prop(edit, "FirstBoxWidth", Value::Float(130.0));
                 self.set_prop(edit, "AllowedCharSet", Value::Str(ADDRESS_CHARS.to_string()));
                 self.set_prop(edit, "MaxWidth", Value::Int(ADDRESS_MAX));
-                let _ = self.call_named(edit, "SetText", vec![Value::Str(last_join_address())]);
+                let kept = last_join_address();
+                let _ = self.call_named(edit, "SetText", vec![Value::Str(kept.clone())]);
+                self.improved.menu_boxes.coop_page.address_kept = Some(kept.trim().to_string());
+                self.improved.menu_boxes.coop_page.addresses_kept = joined_addresses();
                 self.set_prop(edit, "bVisible", Value::Bool(false));
                 self.set_prop(edit, "bNeverFocus", Value::Bool(true));
                 self.improved.menu_boxes.coop_page.address = Some(edit);
@@ -970,7 +1076,7 @@ impl Vm {
     }
 
     /// This computer's addresses on the local network, as the other player types them.
-    fn coop_page_find_addresses(&mut self) {
+    pub(crate) fn coop_page_find_addresses(&mut self) {
         let found: Vec<String> = crate::coop_address::lan_addresses().into_iter().map(|a| crate::coop_address::address_text(a, None)).collect();
         self.log.push(format!("Log: Co-op: this computer's addresses {found:?}"));
         self.improved.menu_boxes.coop_page.lan_addresses = found;
@@ -995,12 +1101,14 @@ impl Vm {
                 }
                 keep_join_address(&address);
                 let _ = self.call_named(root, "CloseAll", vec![Value::Bool(true)]);
+                self.note_menus_left();
             }
             Some(CoopStart::NewGame) if mode == CoopMode::LanHost && crate::lockstep::wanted() => {
                 // Hosting over the network: the first level is asked for at once (XIIIMenu's
                 // EndOfVideo), its video played on both machines once they met (the window's
                 // lockstep_play.rs), so that the player who joins sees it too.
                 let _ = self.call_named(root, "CloseAll", vec![Value::Bool(true)]);
+                self.note_menus_left();
                 self.coop_host_new_game();
             }
             Some(CoopStart::NewGame) => {
@@ -1026,6 +1134,55 @@ impl Vm {
         }
     }
 
+    /// Continue from the Co-op page while hosting over the network, on a profile without a save:
+    /// the game's Continue page (XIIIMenuContinue, state STA_GetSlotDescription: no slot with a
+    /// date) plays the New game video (cine00) then travels to Plage00 (EndOfVideo), as its New
+    /// game. In split screen both players are in that game; over the network the host went into
+    /// the video alone. Here it is the network New game instead (`coop_host_new_game`, the first
+    /// level whose video both machines play once they met): when the page opens its video
+    /// (VideoPlayer.Open, `name`), the menus close and that level is asked for; the page's Play
+    /// of the video is left out. Some(result) of the native when it is replaced.
+    pub(crate) fn coop_continue_video(&mut self, name: &str) -> Option<Value> {
+        let page = self.coop_continue_page()?;
+        if name == "Open" {
+            if let Some(root) = self.propr(page, "myRoot").as_object() {
+                let _ = self.call_named(root, "CloseAll", vec![Value::Bool(true)]);
+                let _ = self.call_named(root, "GotoState", vec![Value::Name("".into())]);
+            }
+            self.note_menus_left();
+            self.log.push("Log: Co-op: Continue without a save is a new game for both players".into());
+            self.coop_host_new_game();
+            return Some(Value::Bool(false));
+        }
+        (name == "Play").then_some(Value::Void)
+    }
+
+    /// The Continue page's EndOfVideo after `coop_continue_video` (its PlayingVideo state ticks
+    /// until the level is loaded): left out, the level is already asked for. True: replaced.
+    pub(crate) fn coop_continue_end_of_video(&mut self, f: crate::types::FuncId, this: ObjId) -> bool {
+        let playing = self.objects.get(this).and_then(|o| o.as_ref()).and_then(|o| o.state.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("PlayingVideo"));
+        playing && self.functions[f].name.eq_ignore_ascii_case("EndOfVideo") && self.is_a(this, "XIIIMenuContinue") && self.coop_continue_hosting()
+    }
+
+    /// Continue chosen on the Co-op page while hosting over the network.
+    fn coop_continue_hosting(&self) -> bool {
+        let lp = self.local_play();
+        let hosting = lp.coop.is_some_and(|s| s.mode == CoopMode::LanHost && s.start == Some(CoopStart::Continue));
+        hosting && crate::lockstep::wanted()
+    }
+
+    /// The Continue page looking for the last save (state STA_GetSlotDescription, whose state
+    /// code opens the video: the VideoPlayer alone is on the call stack then), while hosting.
+    fn coop_continue_page(&self) -> Option<ObjId> {
+        if !self.coop_continue_hosting() {
+            return None;
+        }
+        self.objects.iter().enumerate().find_map(|(o, x)| {
+            let looking = x.as_ref()?.state.as_deref()?.eq_ignore_ascii_case("STA_GetSlotDescription");
+            (looking && self.is_a(o, "XIIIMenuContinue")).then_some(o)
+        })
+    }
+
     /// The host's New game over the network (lockstep co-op): the first level without the main
     /// menu's video ("Plage00?OXIIIIntro"); the window plays the video on both machines once they
     /// met, then loads the level.
@@ -1036,7 +1193,7 @@ impl Vm {
     }
 
     /// The focused row of the navigation given the input focus.
-    fn coop_page_sync_focus(&mut self) {
+    pub(crate) fn coop_page_sync_focus(&mut self) {
         let Some(nav) = &self.improved.menu_boxes.coop_page.nav else { return };
         let want = Some(nav.focus).filter(|v| *v < self.improved.menu_boxes.coop_page.rows.len());
         if let Some(v) = want {
@@ -1082,7 +1239,9 @@ impl Vm {
             Entry::Found(k) => match self.improved.menu_boxes.coop_page.found.get(usize::from(k)) {
                 Some(f) => {
                     let addr = crate::coop_address::address_text(*f.addr.ip(), Some(f.addr.port()));
-                    let line = format!("{} - {} ({addr})", f.listing.name, f.listing.map);
+                    // No map while its host is still choosing the game.
+                    let map = if f.listing.map.is_empty() { String::new() } else { format!(" - {}", f.listing.map) };
+                    let line = format!("{}{map} ({addr})", f.listing.name);
                     if f.same_game { line } else { format!("{line} {}", text(lang, Text::CoopFoundOtherVersion)) }
                 }
                 None => String::new(),
@@ -1099,7 +1258,7 @@ impl Vm {
             if p.finder.take().is_some() {
                 p.found.clear();
                 if let Some(nav) = &mut p.nav {
-                    nav.set_found(&[]);
+                    nav.set_found(&[], false);
                 }
             }
             return;
@@ -1127,13 +1286,34 @@ impl Vm {
                 }
             }
         }
+        // The address typed in the box and every one joined before are asked directly too.
+        let mut kept = p.addresses_kept.clone();
+        kept.extend(p.address_kept.clone());
+        let box_ = p.address;
+        let typed = box_.map(|e| self.propr(e, "TextStr").as_name().trim().to_string()).unwrap_or_default();
+        let mut direct: Vec<std::net::SocketAddr> = Vec::new();
+        for a in std::iter::once(typed.as_str()).chain(kept.iter().map(String::as_str)) {
+            if let Some(addr) = direct_address(a) {
+                if !direct.contains(&addr) {
+                    direct.push(addr);
+                }
+            }
+        }
         let p = &mut self.improved.menu_boxes.coop_page;
         let Some(finder) = p.finder.as_mut() else { return };
+        finder.set_direct(direct);
         let before: Vec<_> = p.found.iter().map(|f| f.addr).collect();
         p.found = finder.poll().to_vec();
         let joinable: Vec<bool> = p.found.iter().map(|f| f.same_game).collect();
+        // The address in the box, when the player typed one: another than the games found keeps
+        // the Join row (the one kept from the last time does not).
+        let typed = p.address.map(|e| self.propr(e, "TextStr").as_name().trim().to_string()).unwrap_or_default();
+        let p = &mut self.improved.menu_boxes.coop_page;
+        let typed_other = p.address_kept.as_deref().is_some_and(|k| k != typed)
+            && !typed.is_empty()
+            && !p.found.iter().any(|f| same_address(&typed, f.addr));
         if let Some(nav) = &mut p.nav {
-            nav.set_found(&joinable);
+            nav.set_found(&joinable, typed_other);
         }
         let now: Vec<_> = p.found.iter().map(|f| f.addr).collect();
         if now != before {
@@ -1696,7 +1876,8 @@ mod tests {
     }
 
     /// The games found on the network come under the address box and its Join row: one is
-    /// joined with Enter or a click, one of another version is greyed and never chosen, and the
+    /// joined with Enter or a click, one of another version too (its refusal says why: greyed and
+    /// out of reach, it was a blank row on a phone that nothing could choose), and the
     /// focus goes back to Join when its game leaves the list.
     #[test]
     fn join_lists_the_games_found() {
@@ -1704,23 +1885,57 @@ mod tests {
         n.focus = 2;
         assert_eq!(n.key(NavKey::Enter), Outcome::Mode(CoopMode::LanJoin));
         assert_eq!(n.entries(), &[Entry::Address, Entry::JoinNow], "nothing found yet");
-        n.set_found(&[true, false, true]);
+        // Another address typed: the Join row stays, the games under it.
+        n.set_found(&[true, false, true], true);
         assert_eq!(n.entries(), &[Entry::Address, Entry::JoinNow, Entry::Found(0), Entry::Found(1), Entry::Found(2)]);
         n.key(NavKey::End);
         assert_eq!(n.focused(), Some(Entry::Found(2)));
         assert_eq!(n.key(NavKey::Enter), Outcome::JoinFound(2));
         n.key(NavKey::Up);
-        assert_eq!(n.focused(), Some(Entry::Found(0)), "the other version is skipped");
-        assert_eq!(n.key(NavKey::Click(1 + 2)), Outcome::None, "greyed: not chosen");
+        assert_eq!(n.focused(), Some(Entry::Found(1)), "the other version is reached");
+        assert_eq!(n.key(NavKey::Click(1 + 2)), Outcome::JoinFound(1), "and chosen");
+        assert!(n.enabled(Entry::Found(1)));
         assert_eq!(n.key(NavKey::Click(2)), Outcome::JoinFound(0));
         n.key(NavKey::End);
-        n.set_found(&[true]);
+        n.set_found(&[true], true);
         assert_eq!(n.focused(), Some(Entry::JoinNow), "its game left the list");
-        n.set_found(&[true; 9]);
+        n.set_found(&[true; 9], true);
         assert_eq!(n.entries().len(), 2 + FOUND_ROWS, "at most FOUND_ROWS games");
         // Leaving the step: the list is not shown on the first step.
         assert_eq!(n.key(NavKey::Back), Outcome::BackToMode);
         assert!(!n.entries().contains(&Entry::Found(0)));
+    }
+
+    /// A game this build can join found: its row takes the Join row's place (no two buttons for
+    /// one game), the focus on it; only greyed games (another version) keep the Join row, and so
+    /// does an address typed that is none of the games found. Negative control: with the Join
+    /// row kept whatever was found, the first assertion fails.
+    #[test]
+    fn join_row_replaced_by_the_game_found() {
+        let mut n = Nav::new(Vec::new());
+        n.focus = 2;
+        assert_eq!(n.key(NavKey::Enter), Outcome::Mode(CoopMode::LanJoin));
+        n.key(NavKey::Down);
+        assert_eq!(n.focused(), Some(Entry::JoinNow));
+        n.set_found(&[true], false);
+        assert_eq!(n.entries(), &[Entry::Address, Entry::Found(0)]);
+        assert_eq!(n.focused(), Some(Entry::Found(0)));
+        assert_eq!(n.key(NavKey::Enter), Outcome::JoinFound(0));
+        n.set_found(&[false], false);
+        assert_eq!(n.entries(), &[Entry::Address, Entry::JoinNow, Entry::Found(0)], "another version only: Join stays");
+        n.set_found(&[false, true], false);
+        n.key(NavKey::End);
+        assert_eq!(n.focused(), Some(Entry::Found(1)));
+        n.set_found(&[false, true], true);
+        assert_eq!(n.focused(), Some(Entry::Found(1)), "the focus follows its game when Join comes back");
+        assert_eq!(n.entries(), &[Entry::Address, Entry::JoinNow, Entry::Found(0), Entry::Found(1)]);
+        n.set_found(&[], false);
+        assert_eq!(n.entries(), &[Entry::Address, Entry::JoinNow], "nothing found: as before");
+        let found = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 20), crate::coop_address::DEFAULT_PORT);
+        assert!(super::same_address("192.0.2.20", found));
+        assert!(super::same_address(" 192.0.2.20:7777 ", found));
+        assert!(!super::same_address("192.0.2.20:7778", found));
+        assert!(!super::same_address("192.0.2.21", found));
     }
 
     #[test]
@@ -1733,8 +1948,34 @@ mod tests {
         assert_eq!(last_join_address(), "192.0.2.20:7778");
         keep_join_address("127.0.0.1");
         assert_eq!(last_join_address(), "127.0.0.1");
+        // A typing slip never answered is not kept: the hosts joined are.
+        assert!(joined_addresses().is_empty(), "nothing joined yet");
+        keep_joined_address("127.0.0.1");
+        keep_join_address("10.55.20.12");
+        assert_eq!(joined_addresses(), ["127.0.0.1"], "the box's text alone is not a host joined");
+        // A host joined on a Wi-Fi does not make the one joined through a VPN forgotten.
+        keep_joined_address("10.55.0.2");
+        keep_joined_address("192.168.1.20?OXIIICoop");
+        assert_eq!(joined_addresses(), ["192.168.1.20", "10.55.0.2", "127.0.0.1"]);
+        keep_joined_address("10.55.0.2");
+        assert_eq!(joined_addresses(), ["10.55.0.2", "192.168.1.20", "127.0.0.1"], "joined again: first");
+        for i in 0..20 {
+            keep_joined_address(&format!("192.0.2.{i}"));
+        }
+        assert_eq!(joined_addresses().len(), JOINED_MAX);
+        assert_eq!(joined_addresses()[0], "192.0.2.19");
+        // The guests that came are called by this machine's next game, with the hosts it joined.
+        keep_guest_address(std::net::Ipv4Addr::new(10, 55, 20, 73));
+        keep_guest_address(std::net::Ipv4Addr::new(192, 168, 1, 30));
+        keep_guest_address(std::net::Ipv4Addr::new(10, 55, 20, 73));
+        let g = guest_addresses();
+        assert_eq!(&g[..3], &["10.55.20.73".parse::<std::net::Ipv4Addr>().unwrap(), "192.168.1.30".parse().unwrap(), "192.0.2.19".parse().unwrap()]);
+        assert_eq!(last_join_address(), "10.55.20.12", "the box keeps its text");
         set_join_file(None);
         assert_eq!(last_join_address(), "", "not kept without a file");
+        assert!(joined_addresses().is_empty());
+        // The box's text alone is no host joined.
+        assert!(joined_addresses_in("[CoopJoin]\r\nAddress=10.0.0.2\r\n").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         // The box takes an address with its port and a host name.
         assert!("192.0.2.20:7778".chars().chain("my-pc".chars()).all(|c| ADDRESS_CHARS.contains(c)));

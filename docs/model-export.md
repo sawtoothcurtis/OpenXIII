@@ -16,7 +16,12 @@ oxiii browse [XIII folder] [--out <folder>]
 A page opens in your web browser. On the left, choose a category (objects, characters and
 weapons, maps), a file and a model. The model is shown in 3D: left drag turns it, right drag
 moves it, the wheel zooms, a double click recentres it. Textures and wireframe can be switched
-on and off. Under the toolbar, pick the format and press **Export this model** or **Export the
+on and off. **Axes + grid** draws the axes through the model's origin (X red, Y green, Z blue,
+brighter on the positive side), a grid on the X-Y plane and a compass in the corner; the view list
+offers Perspective and flat Top (X-Y), Front (X-Z) and Side (Y-Z) views, and the axes can be named
+as in XIIIEd (the game's axes) or as in Blender after importing an OBJ, glTF or FBX export
+(Blender's Y = the game's -Y). The list of animations to export has a search box; All and None
+act on the animations it shows. Under the toolbar, pick the format and press **Export this model** or **Export the
 whole file**. The files go to the `Exports` folder next to `oxiii.exe` (or `--out`).
 
 The page is served by `oxiii` itself on 127.0.0.1 only, with a random key in its address; close

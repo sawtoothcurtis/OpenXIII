@@ -33,12 +33,15 @@ edition_hooks! {
         MenuBoxes ["Created", "Paint", "AfterPaint", "InternalOnClick", "InternalOnKeyEvent", "StartPressed"];
         Controls ["Created", "Paint", "BeforePaint", "InternalOnClick", "InternalOnKeyEvent"];
         PauseVideo ["Created", "Paint", "InternalOnClick"];
+        CoopContinue ["EndOfVideo"];
         VideoMenu ["BeforePaint", "Created", "Paint", "ShowWindow", "InternalOnKeyEvent"];
+        LocalTexts ["ProcessMessage", "DrawHudCartoonSFXMsg"];
         DialogLayout ["DrawDlg"];
         ObjectiveLayout ["DrawMsg"];
         ComboResize ["Update"];
         OpeningPanels ["DrawCartoonWindowBis"];
         PanelShot ["Timer"];
+        EditBoxWidth ["BeforePaint"];
         HeldAgain ["ServerChangedItem"];
     }
 }
@@ -117,11 +120,41 @@ impl Hook {
                     Err(args) => args,
                 };
             }
+            Self::CoopContinue => {
+                if vm.coop_continue_end_of_video(f, this) {
+                    return Break(Ok((Value::Void, vec![None; args.len()])));
+                }
+            }
+            Self::EditBoxWidth => {
+                if let Some(kept) = vm.edit_box_unending_begin(this) {
+                    let r = vm.call(f, this, args);
+                    vm.edit_box_unending_end(this, kept);
+                    return Break(r);
+                }
+            }
             Self::VideoMenu => {
-                args = match vm.video_menu_call(f, this, args) {
+                // Lockstep co-op: a page of the other machine's player, its script body included,
+                // reads that player's display settings (lockstep_machine.rs).
+                let foreign = vm.lockstep_on() && vm.page_owner(this).is_some_and(|pc| vm.lockstep_foreign(pc));
+                let scope = vm.video_page_scope_begin(this);
+                let page = foreign && vm.is_a(this, "XIIIMenuVideoClientWindow");
+                let r = match vm.video_menu_call(f, this, args) {
+                    Ok(r) => Ok(r),
+                    Err(args) if page => Ok(vm.call_inner(f, this, args)),
+                    Err(args) => Err(args),
+                };
+                vm.video_page_scope_end(scope);
+                args = match r {
                     Ok(r) => return Break(r),
                     Err(args) => args,
                 };
+            }
+            Self::LocalTexts => {
+                args = match vm.lockstep_objective_call(f, this, args) {
+                    Ok(r) => return Break(r),
+                    Err(args) => args,
+                };
+                vm.lockstep_local_message(f, this);
             }
             Self::DialogLayout => {
                 // Co-op has its own hook (CoopDialog) around the same layout.

@@ -35,6 +35,11 @@ enum Input {
     OpenConsole,
     /// Android Back over the open console: the line dropped and the console closed.
     CloseConsole,
+    /// The chat line's All / Team switch: the open line said to the team or to everyone.
+    ChatTeam(bool),
+    /// The Scores button: the HUD's ShowScores (which shows or hides the scoreboard), never
+    /// HideScores on release as the F1 key's binding does: one tap shows, the next one hides.
+    ShowScores,
 }
 
 static FILE: Mutex<Vec<Input>> = Mutex::new(Vec::new());
@@ -145,9 +150,46 @@ pub extern "system" fn Java_org_openxiii_NativeInput_autoAim(_env: *mut c_void, 
     i32::from(AIM.load(Ordering::Relaxed))
 }
 
+/// The local player's game in the last frame (Vm::multiplayer_hud): 0 not multiplayer, 1
+/// multiplayer, 2 multiplayer in teams. The Scores and Chat buttons show only in multiplayer,
+/// the Team chat button only in a team game.
+static MULTIPLAYER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The local player's scoreboard shown (HUD.bShowScores) in the last frame: the Scores button
+/// is drawn held while it is.
+static SCORES_SHOWN: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_scoresShown(_env: *mut c_void, _cls: *mut c_void) -> u8 {
+    u8::from(SCORES_SHOWN.load(Ordering::Relaxed))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_showScores(_env: *mut c_void, _cls: *mut c_void) {
+    push_value(Input::ShowScores);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_multiplayer(_env: *mut c_void, _cls: *mut c_void) -> i32 {
+    i32::from(MULTIPLAYER.load(Ordering::Relaxed))
+}
+
 /// Mouse captured by the game in the last frame: in game, the touch controls are shown;
 /// in menus, the finger acts as the cursor.
 static CAPTURE: AtomicBool = AtomicBool::new(false);
+
+/// Network co-op lobby: the two players can write to each other over the menus (the Chat button).
+static LOBBY_CHAT: AtomicBool = AtomicBool::new(false);
+
+/// A load starts (no frame to say so until it ends): the Chat button goes now.
+pub(crate) fn chat_button_off() {
+    LOBBY_CHAT.store(false, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_lobbyChat(_env: *mut c_void, _cls: *mut c_void) -> u8 {
+    u8::from(LOBBY_CHAT.load(Ordering::Relaxed))
+}
 
 #[no_mangle]
 pub extern "system" fn Java_org_openxiii_NativeInput_captured(_env: *mut c_void, _cls: *mut c_void) -> u8 {
@@ -222,6 +264,11 @@ pub extern "system" fn Java_org_openxiii_NativeInput_closeConsole(_env: *mut c_v
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_chatTeam(_env: *mut c_void, _cls: *mut c_void, team: u8) {
+    push_value(Input::ChatTeam(team != 0));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_openxiii_NativeInput_consoleTyping(_env: *mut c_void, _cls: *mut c_void) -> u8 {
     u8::from(CONSOLE.lock().is_ok_and(|c| c.is_some()))
 }
@@ -259,9 +306,15 @@ fn game_console(vm: &openxiii_vm::Vm) -> Option<openxiii_vm::value::ObjId> {
     vm.propr(master, "Console").as_object().filter(|&c| vm.objects.get(c).is_some_and(|o| o.is_some()))
 }
 
+use super::console_recall::chat_state;
+
 /// The console's line and its recent lines while it types one (Engine.Console's bTyping).
 fn console_state(vm: &openxiii_vm::Vm) -> Option<(String, Vec<String>)> {
     use openxiii_vm::value::Value;
+    // A network co-op session: this machine's own line (the VM's lockstep_chat.rs).
+    if let Some(line) = vm.lockstep.as_ref().map(|l| &l.chat).filter(|c| c.open) {
+        return Some(chat_state(line));
+    }
     let console = game_console(vm).filter(|&c| vm.propr(c, "bTyping").as_bool())?;
     let typed = match vm.propr(console, "TypedStr") {
         Value::Str(s) => s.clone(),
@@ -271,6 +324,10 @@ fn console_state(vm: &openxiii_vm::Vm) -> Option<(String, Vec<String>)> {
         Value::Array(items) => items.iter().map(|v| if let Value::Str(s) = v { s.clone() } else { String::new() }).collect(),
         _ => Vec::new(),
     };
+    // A chat line (the Chat button) suggests nothing: only the console's own line recalls.
+    if super::chat_line::is_chat(&typed) {
+        return Some((typed, Vec::new()));
+    }
     let top = vm.propr(console, "HistoryTop").as_int();
     let bot = vm.propr(console, "HistoryBot").as_int();
     Some((typed, super::console_recall::recent(&history, top, bot, super::console_recall::RECALLED)))
@@ -485,12 +542,17 @@ impl super::App {
         let menu = self.game.as_ref().and_then(|g| g.vm.cursor_menu(self.touch_controls.menu));
         self.touch_controls.menu = menu.map(|m| m.0);
         let capture = self.game.as_ref().is_some_and(|g| g.vm.win_input.capture != 0);
-        CAPTURE.store(capture && menu.is_none(), Ordering::Relaxed);
+        // Nor are there game controls over the co-op lobby, which is no page of the game.
+        CAPTURE.store(capture && menu.is_none() && !self.lobby_open(), Ordering::Relaxed);
         let field = menu.and_then(|m| self.game.as_ref().and_then(|g| g.vm.menu_text_field(m.0)));
         if let Ok(mut f) = TEXT_FIELD.lock() {
             *f = field;
         }
-        let console = self.game.as_ref().and_then(|g| console_state(&g.vm));
+        // The lobby's line over the menus, else the game's.
+        let console = self.lobby_chat_line().map(chat_state).or_else(|| self.game.as_ref().and_then(|g| console_state(&g.vm)));
+        // The Chat button: the lobby's chat, or a network co-op game's.
+        let in_game = self.game.as_ref().is_some_and(|g| g.vm.lockstep_on()) && menu.is_none();
+        LOBBY_CHAT.store(self.lobby_chat_ready() || in_game, Ordering::Relaxed);
         if let Ok(mut c) = CONSOLE.lock() {
             *c = console;
         }
@@ -527,6 +589,14 @@ impl super::App {
         // (Lockstep co-op: this machine's player's controller, not the session's first player's.)
         let aim = self.game.as_ref().and_then(|g| g.vm.lockstep_local_controller().or(g.controller).map(|pc| u8::from(g.vm.propr(pc, "iAutoAimMode").as_int() != 0)));
         AIM.store(aim.unwrap_or(2), Ordering::Relaxed);
+        let multiplayer = self.game.as_ref().and_then(|g| g.vm.lockstep_local_controller().or(g.controller).map(|pc| g.vm.multiplayer_hud(pc)));
+        MULTIPLAYER.store(multiplayer.unwrap_or(0), Ordering::Relaxed);
+        let scores = self.game.as_ref().and_then(|g| {
+            let pc = g.vm.lockstep_local_controller().or(g.controller)?;
+            let hud = g.vm.propr(pc, "myHUD").as_object()?;
+            Some(g.vm.propr(hud, "bShowScores").as_bool())
+        });
+        SCORES_SHOWN.store(multiplayer.unwrap_or(0) != 0 && scores.unwrap_or(false), Ordering::Relaxed);
         if self.touch_controls.aim_save {
             if let Some(d) = self.game.as_mut().and_then(|g| g.vm.save_device()) {
                 if d.is_memory_card_ready() && d.has_profile() {
@@ -555,6 +625,11 @@ impl super::App {
                     }
                 }
                 Input::Key(vk, down) => self.key_windows(vk, down),
+                // The lobby's chat line takes the characters (0xE7, VK_PACKET: no key of its own).
+                Input::Char(ch) if self.lobby_chat_line().is_some() => {
+                    let text = char::from_u32(ch).map(String::from);
+                    self.lobby_key(0xE7, true, false, text.as_deref());
+                }
                 Input::Char(ch) => {
                     if let Some(g) = &mut self.game {
                         g.vm.win_message(0x102, ch, 1);
@@ -562,6 +637,8 @@ impl super::App {
                 }
                 Input::OpenConsole => self.open_console(),
                 Input::CloseConsole => self.close_console(),
+                Input::ChatTeam(team) => self.chat_team(team),
+                Input::ShowScores => self.show_scores(),
                 Input::Speed(m) => {
                     self.cheats.speed_value = Some(m);
                     println!("touch: movement speed ×{m}");
@@ -652,6 +729,15 @@ impl super::App {
     /// The Edit panel's "Open console": the console's key (Console.ConsoleKey, F2 by default)
     /// pressed and released, so the game opens its console as the PC's key does.
     fn open_console(&mut self) {
+        if self.lobby_chat_ready() {
+            self.lobby_chat_from_panel();
+            println!("touch: lobby chat line opened");
+            return;
+        }
+        if let Some(g) = self.game.as_mut().filter(|g| g.vm.lockstep_on()) {
+            println!("touch: chat line opened ({})", g.vm.lockstep_chat_open());
+            return;
+        }
         let Some(key) = self.game.as_ref().and_then(|g| {
             let c = game_console(&g.vm)?;
             (!g.vm.propr(c, "bTyping").as_bool()).then(|| match g.vm.propr(c, "ConsoleKey").as_byte() {
@@ -666,11 +752,44 @@ impl super::App {
         self.key_windows(key, false);
     }
 
+    /// The chat line's All / Team switch: the open console line gets the other prefix (Say /
+    /// TeamSay), what was typed after it kept. Set on the line itself rather than retyped: the
+    /// phone keyboard's characters and Backspaces do not reach the console in the order sent.
+    fn chat_team(&mut self, team: bool) {
+        let Some(g) = &mut self.game else { return };
+        let Some(c) = game_console(&g.vm).filter(|&c| g.vm.propr(c, "bTyping").as_bool()) else { return };
+        let openxiii_vm::value::Value::Str(line) = g.vm.propr(c, "TypedStr") else { return };
+        if let Some(next) = super::chat_line::switched(&line.clone(), team) {
+            g.vm.set_prop(c, "TypedStr", openxiii_vm::value::Value::Str(next));
+        }
+    }
+
+    /// The Scores button: the ShowScores command of the local player, as the F1 key's press
+    /// gives it (HUD.ShowScores toggles bShowScores), without the release's HideScores.
+    fn show_scores(&mut self) {
+        let Some(g) = &mut self.game else { return };
+        let Some(pc) = g.vm.lockstep_local_controller().or(g.controller) else { return };
+        if g.vm.multiplayer_hud(pc) == 0 {
+            return;
+        }
+        let (ok, _) = g.vm.console_command_out(pc, "ShowScores");
+        println!("touch: scores toggled ({ok})");
+    }
+
     /// Android Back over the console: Escape, which closes it once its line is empty (the
     /// Typing state only empties a non-empty line), so the line is emptied first: one Back
     /// always closes the console and never reaches the game's menu.
     fn close_console(&mut self) {
+        if self.lobby_chat_drop() {
+            println!("touch: lobby chat line closed");
+            return;
+        }
         let Some(g) = &mut self.game else { return };
+        if let Some(line) = g.vm.lockstep.as_mut().map(|l| &mut l.chat).filter(|c| c.open) {
+            line.drop_line();
+            println!("touch: chat line closed");
+            return;
+        }
         let Some(c) = game_console(&g.vm).filter(|&c| g.vm.propr(c, "bTyping").as_bool()) else { return };
         g.vm.set_prop(c, "TypedStr", openxiii_vm::value::Value::Str(String::new()));
         println!("touch: console closed");

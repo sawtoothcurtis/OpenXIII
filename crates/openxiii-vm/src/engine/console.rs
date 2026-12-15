@@ -113,8 +113,20 @@ impl Vm {
         if !self.command_from_pc && !allow_cheat && BLOCKED.iter().any(|w| parse_command(command, w).is_some()) {
             return (false, String::new());
         }
+        // Lockstep co-op: a player's Controls page reads and sets that player's own keys.
+        if let Some(out) = self.lockstep_player_keys(pc, command) {
+            return (true, out);
+        }
         let mut out = String::new();
-        if self.viewport_exec(pc, command, &mut out) {
+        // Lockstep co-op: the other machine's player's brightness, contrast and gamma (their Video
+        // page's sliders) are their own display's; this machine's stay (the command's message
+        // and what the game does with it happen on every machine).
+        let color_kept = (self.lockstep_foreign(pc) && ["BRIGHTNESS", "CONTRAST", "GAMMA"].iter().any(|w| parse_command(command, w).is_some())).then(|| self.display_color_kept());
+        let exec = self.viewport_exec(pc, command, &mut out);
+        if let Some(kept) = color_kept {
+            self.display_color_restore(kept);
+        }
+        if exec {
             return (true, out);
         }
         // Lockstep co-op: the other machine's player's window commands are that machine's
@@ -579,6 +591,43 @@ impl Vm {
         true
     }
 
+    /// Lockstep co-op: KEYBINDING and SET Input of a player's controller (their Controls page)
+    /// read and change that player's own keys (`Profile::bindings`, known by every machine), from
+    /// which their UInput is built (`input_init`, OptimizeInputBindings). The settings file is
+    /// written on their own machine only. None: not such a command, or no session.
+    pub(crate) fn lockstep_player_keys(&mut self, pc: ObjId, command: &str) -> Option<String> {
+        if self.lockstep.is_none() {
+            return None;
+        }
+        let rank = self.coop.players.iter().position(|&p| p == pc)?;
+        self.lockstep.as_ref()?.profiles.get(rank)?.as_ref()?;
+        if let Some(rest) = parse_command(command, "KEYBINDING") {
+            let l = self.lockstep.as_ref()?;
+            let b = &l.profiles.get(rank)?.as_ref()?.bindings;
+            return Some(if Vm::key_code(rest).is_some() { b.command(rest).unwrap_or_default().to_string() } else { String::new() });
+        }
+        let rest = parse_command(command, "SET")?;
+        let (cname, rest) = parse_token(rest)?;
+        if !cname.eq_ignore_ascii_case("Input") && !cname.eq_ignore_ascii_case("Engine.Input") {
+            return None;
+        }
+        let Some((key, value)) = parse_token(rest).and_then(|(k, v)| Some((Self::key_name(i32::from(Vm::key_code(&k)?)).to_string(), v))) else {
+            // Unknown key: as UInput's own SET.
+            return None;
+        };
+        let value = value.trim_start_matches(' ');
+        let value = value.strip_prefix('"').map_or(value, |v| v.split('"').next().unwrap_or("")).to_string();
+        if let Some(b) = self.lockstep.as_mut()?.profiles.get_mut(rank)?.as_mut() {
+            b.bindings.set_key(&key, &value);
+        }
+        if !self.lockstep_foreign(pc) {
+            if let Some(c) = self.config.as_mut() {
+                c.set_string("Engine.Input", &key, &value, "User");
+            }
+        }
+        Some(String::new())
+    }
+
     /// UObject::GlobalSetProperty reaching the live UHXAUDIOSubsystem: ImportText of the
     /// new value into the object's field, then its PostEditChange (vtable +0x4C), which
     /// clamps the settings and applies the music position and the master volume line. Without it the
@@ -1013,6 +1062,52 @@ mod settings_exec_tests {
         let mut vm = Vm::new();
         vm.config = Some(crate::config::ConfigCache::with_user_dir(dir.clone(), None));
         (vm, dir)
+    }
+
+    /// Lockstep co-op: each player's Controls page reads and changes that player's own keys, on
+    /// every machine alike; only their own machine's settings file is written.
+    #[test]
+    fn session_keys_are_each_players_own() {
+        let (mut vm, dir) = vm_with_user_ini("session-keys", "[Engine.Input]
+Space=Jump
+E=Use
+");
+        vm.lockstep_start(vec![(640, 480), (640, 480)]);
+        let (mine, theirs): (crate::value::ObjId, crate::value::ObjId) = (1, 2);
+        vm.coop.players = vec![mine, theirs];
+        let l = vm.lockstep.as_mut().unwrap();
+        l.local_rank = Some(0);
+        l.profiles = vec![
+            Some(crate::lockstep::Profile::from_texts("[Engine.Input]
+Space=Jump
+E=Use
+", "")),
+            Some(crate::lockstep::Profile::from_texts("[Engine.Input]
+X=Jump
+E=Duck
+", "")),
+        ];
+        let key = |vm: &mut Vm, pc: crate::value::ObjId, k: &str| vm.lockstep_player_keys(pc, &format!("KEYBINDING {k}"));
+        assert_eq!(key(&mut vm, mine, "E").as_deref(), Some("Use"));
+        assert_eq!(key(&mut vm, theirs, "E").as_deref(), Some("Duck"), "their page shows their keys");
+        assert_eq!(key(&mut vm, theirs, "Space").as_deref(), Some(""));
+        // The other machine's player binds F to Jump: their keys change, this machine's file stays.
+        assert_eq!(vm.lockstep_player_keys(theirs, "SET Input F Jump").as_deref(), Some(""));
+        assert_eq!(key(&mut vm, theirs, "F").as_deref(), Some("Jump"));
+        assert_eq!(key(&mut vm, mine, "F").as_deref(), Some(""), "not this machine's player's");
+        let user = vm.config.as_mut().unwrap().file_text("User");
+        assert_eq!(crate::input::Bindings::parse(&user).command("F"), None, "this machine's file untouched");
+        // This machine's player: their keys and their own file.
+        assert_eq!(vm.lockstep_player_keys(mine, "SET Input Space").as_deref(), Some(""));
+        assert_eq!(key(&mut vm, mine, "Space").as_deref(), Some(""));
+        let user = vm.config.as_mut().unwrap().file_text("User");
+        assert_eq!(crate::input::Bindings::parse(&user).command("Space"), None);
+        assert_eq!(vm.lockstep_profile_bindings(theirs).map(|b| b.1.command("X").map(str::to_string)), Some(Some("Jump".into())));
+        // Not a key command, or no session: the usual way.
+        assert_eq!(vm.lockstep_player_keys(mine, "SET Input NotAKey Fire"), None);
+        vm.lockstep = None;
+        assert_eq!(key(&mut vm, mine, "E"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

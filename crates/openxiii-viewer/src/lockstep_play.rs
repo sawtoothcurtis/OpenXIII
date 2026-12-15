@@ -61,6 +61,86 @@ pub struct Runner {
     pub profiles: Vec<Option<Profile>>,
     /// Instant look: this machine's mouse moves sent but not simulated yet.
     pub look: LookAhead,
+    /// Long frames of this machine written in the log (at most STALL_NOTES_MAX).
+    long_frames: u64,
+    /// This machine's player drawn where its own commands take it (lockstep_predict.rs).
+    pub predict: Prediction,
+}
+
+/// Seconds a prediction's correction takes to fade (to 1/e).
+const PREDICT_SMOOTH: f32 = 0.08;
+/// A correction longer than this (Unreal units) is shown at once.
+const PREDICT_SNAP: f32 = 96.0;
+
+/// This machine's player drawn ahead (drawing only, lockstep_predict.rs): its view drawn where
+/// the commands it sent and the game has not run yet take its pawn, by the solo's walking; what
+/// the game then makes of them, when it differs, is reached smoothly.
+#[derive(Default)]
+pub struct Prediction {
+    /// The last frame's place for its last command: (step after which it holds, pawn place).
+    last: Option<(u64, [f32; 3])>,
+    /// Correction still to fade (added to the predicted place).
+    err: [f32; 3],
+    /// Last frame's offset of the drawn camera from the one drawn without prediction.
+    applied: [f32; 3],
+    at: Option<Instant>,
+}
+
+fn predict_on() -> bool {
+    return true;
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn len3(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+impl Prediction {
+    /// The drawn camera's place this frame: `places` (the pawn after the last step `base`, then
+    /// after each command sent), `step_camera` the last step's camera place, `normal` the
+    /// camera drawn without prediction; None: `normal` as it is.
+    fn camera(&mut self, places: Option<&[[f32; 3]]>, base: u64, step_camera: Option<[f32; 3]>, normal: Option<[f32; 3]>, alpha: f32) -> Option<[f32; 3]> {
+        let now = Instant::now();
+        let dt = self.at.replace(now).map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.25));
+        let decay = (-dt / PREDICT_SMOOTH).exp();
+        let reference = normal.or(step_camera);
+        let (Some(places), Some(cam), Some(reference)) = (places.filter(|p| !p.is_empty()), step_camera, reference) else {
+            // Back to the steps' camera: what was ahead fades.
+            self.last = None;
+            self.err = [0.0; 3];
+            self.applied = self.applied.map(|v| v * decay);
+            if len3(self.applied) < 0.05 || len3(self.applied) > PREDICT_SNAP {
+                self.applied = [0.0; 3];
+                return None;
+            }
+            return reference.map(|r| add3(r, self.applied));
+        };
+        let n = places.len() - 1;
+        // What this frame's commands make of the last frame's last place: the difference fades.
+        if let Some((step, place)) = self.last {
+            if step >= base && step - base <= n as u64 {
+                self.err = add3(self.err, sub3(place, places[(step - base) as usize]));
+            }
+        }
+        self.err = self.err.map(|v| v * decay);
+        if len3(self.err) > PREDICT_SNAP {
+            self.err = [0.0; 3];
+        }
+        self.last = Some((base + n as u64, places[n]));
+        let off = |k: usize| sub3(places[k], places[0]);
+        let ahead = if n == 0 { [0.0; 3] } else { [0, 1, 2].map(|i| off(n - 1)[i] + (off(n)[i] - off(n - 1)[i]) * alpha) };
+        let drawn = add3(add3(cam, ahead), self.err);
+        self.applied = sub3(drawn, reference);
+        Some(drawn)
+    }
+
 }
 
 /// Instant look (drawing only): the view turns of this machine's player that the session has
@@ -123,7 +203,15 @@ impl LookAhead {
 
 impl Runner {
     pub fn new(source: Source, sizes: Vec<(i32, i32)>) -> Runner {
-        Runner { session: None, source, sizes, step: 0, open: false, reported: false, full_reported: false, timeout: Duration::from_secs(20), waiting: 0.0, patience: 0.0, prepared: None, wait_from: std::time::Instant::now(), hashed: None, lost: false, profiles: Vec::new(), look: LookAhead::default() }
+        Runner { session: None, source, sizes, step: 0, open: false, reported: false, full_reported: false, timeout: Duration::from_secs(20), waiting: 0.0, patience: 0.0, prepared: None, wait_from: std::time::Instant::now(), hashed: None, lost: false, profiles: Vec::new(), look: LookAhead::default(), long_frames: 0, predict: Prediction::default() }
+    }
+
+    /// The host's session, when this machine hosts one.
+    pub(crate) fn host_session(&mut self) -> Option<&mut openxiii_vm::lockstep::Session> {
+        match &mut self.source {
+            Source::Net(s) if s.role == openxiii_vm::lockstep::Role::Host => Some(s),
+            _ => None,
+        }
     }
 
     /// This machine's player (0: player 1).
@@ -219,6 +307,19 @@ impl Runner {
         if self.waiting > 0.0 {
             let waited = self.wait_from.elapsed().as_secs_f64();
             if waited > 1.0 / f64::from(openxiii_vm::lockstep::STEP_HZ) {
+                // The log (every build): each wait long enough to be seen, with what the other
+                // machine was doing meanwhile: silent (no datagram: its game or the link held)
+                // or still sending (its steps behind: its frames slower than the session's).
+                if waited >= STALL_NOTE_MIN && s.stats.stalls < STALL_NOTES_MAX {
+                    let behind = s.remote_simulated().map_or(String::from("none yet"), |r| format!("{}", step as i64 - r as i64));
+                    eprintln!(
+                        "lockstep: waited {:.0} ms at step {step} (last datagram {:.0} ms ago, its steps behind by {behind}, rtt {:.0} ms, delay {})",
+                        waited * 1000.0,
+                        s.silent_for() * 1000.0,
+                        s.stats.rtt * 1000.0,
+                        s.effective_delay(step)
+                    );
+                }
                 s.stats.stalls += 1;
                 s.note_wait();
                 s.stats.stall_time += waited;
@@ -374,14 +475,22 @@ pub fn map_checksum(game: &std::path::Path, map: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let name = map.split(['?', '#']).next().unwrap_or(map).to_ascii_lowercase();
     let name = name.strip_suffix(".unr").unwrap_or(&name).to_string();
+    let mut found = false;
     if let Ok(dir) = std::fs::read_dir(game.join("Maps")) {
         for e in dir.flatten() {
             let f = e.file_name().to_string_lossy().to_ascii_lowercase();
             if f == format!("{name}.unr") {
                 if let Ok(b) = std::fs::read(e.path()) {
                     fnv(&mut h, &b);
+                    found = true;
                 }
             }
+        }
+    }
+    // Not one of the game's maps: a mod's (its level, as the game finds it).
+    if !found {
+        if let Ok(b) = std::fs::read(openxiii_package::library::map_path(game, &format!("{name}.unr"))) {
+            fnv(&mut h, &b);
         }
     }
     h
@@ -394,47 +503,175 @@ pub fn map_checksum(game: &std::path::Path, map: &str) -> u64 {
 /// family: the lockstep simulation uses portable math.
 pub const BUILD_ID: &str = env!("OXIII_BUILD_ID");
 
-pub fn data_checksum(game: &std::path::Path, mods: &[String]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut eat = |b: &[u8]| fnv(&mut h, b);
-    eat(env!("CARGO_PKG_VERSION").as_bytes());
-    eat(&openxiii_vm::lockstep::PROTOCOL.to_le_bytes());
-    if let Ok(dir) = std::fs::read_dir(openxiii_package::system_dir(game)) {
-        let mut v: Vec<(String, u64)> = dir
-            .flatten()
-            .filter_map(|e| {
-                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                n.ends_with(".u").then(|| (n, e.metadata().map_or(0, |m| m.len())))
-            })
-            .collect();
-        v.sort();
-        for (n, l) in v {
-            eat(n.as_bytes());
-            eat(&l.to_le_bytes());
-        }
+/// What the data checksum both machines must share ([`DataParts::checksum`]) is made of: this
+/// build's version, the game's code packages (System\*.u), its sound banks and voice packages
+/// (Sounds\*.uax, Sounds\PC\*.hxc/*.hsc), each with its size, and the mods in use.
+pub struct DataParts {
+    pub system: std::path::PathBuf,
+    /// (lowercase name, size), sorted.
+    pub code: Vec<(String, u64)>,
+    /// The two sound folders, each with its (lowercase name, size), sorted.
+    pub sounds: Vec<(std::path::PathBuf, Vec<(String, u64)>)>,
+    pub mods: Vec<String>,
+}
+
+/// The entry `name` of `dir` whatever its case (the folders of a copy made on another system
+/// may be named "sounds" or "pc"), `dir/name` when none.
+fn sub_any_case(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let exact = dir.join(name);
+    if exact.is_dir() {
+        return exact;
     }
-    // The sound banks and voice packages (Sounds\PC\*.hxc/*.hsc, Sounds\*.uax): a voice of
-    // another length or language would time the scenes differently.
-    for sub in ["Sounds", "Sounds/PC"] {
-        if let Ok(dir) = std::fs::read_dir(game.join(sub)) {
-            let mut v: Vec<(String, u64)> = dir
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) && e.path().is_dir())
+        .map_or(exact, |e| e.path())
+}
+
+impl DataParts {
+    pub fn read(game: &std::path::Path, mods: &[String]) -> DataParts {
+        let files = |dir: &std::path::Path, keep: &dyn Fn(&str) -> bool| -> Vec<(String, u64)> {
+            let mut v: Vec<(String, u64)> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
                 .flatten()
                 .filter_map(|e| {
                     let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                    (n.ends_with(".uax") || n.ends_with(".hxc") || n.ends_with(".hsc")).then(|| (n, e.metadata().map_or(0, |m| m.len())))
+                    keep(&n).then(|| (n, e.metadata().map_or(0, |m| m.len())))
                 })
                 .collect();
             v.sort();
+            v
+        };
+        let system = openxiii_package::system_dir(game);
+        let code = files(&system, &|n| n.ends_with(".u"));
+        // The sound banks and voice packages: a voice of another length or language would time
+        // the scenes differently.
+        let sounds_dir = sub_any_case(game, "Sounds");
+        let pc = sub_any_case(&sounds_dir, "PC");
+        let sound = |n: &str| n.ends_with(".uax") || n.ends_with(".hxc") || n.ends_with(".hsc");
+        let sounds = vec![(sounds_dir.clone(), files(&sounds_dir, &sound)), (pc.clone(), files(&pc, &sound))];
+        DataParts { system, code, sounds, mods: mods.to_vec() }
+    }
+
+    /// The checksum both machines compare.
+    pub fn checksum(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        fnv(&mut h, openxiii_vm::lockstep::GAME_VERSION.as_bytes());
+        fnv(&mut h, &openxiii_vm::lockstep::PROTOCOL.to_le_bytes());
+        for (n, l) in self.code.iter().chain(self.sounds.iter().flat_map(|(_, v)| v.iter())) {
+            fnv(&mut h, n.as_bytes());
+            fnv(&mut h, &l.to_le_bytes());
+        }
+        for m in &self.mods {
+            fnv(&mut h, m.as_bytes());
+        }
+        h
+    }
+
+    /// The version, then each part's own checksum, "version=…;code=…;sounds=…;mods=…"
+    /// (Meeting::set_parts): every input of the checksum is in one part.
+    pub fn parts(&self) -> String {
+        let sum = |items: &mut dyn Iterator<Item = &(String, u64)>| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for (n, l) in items {
+                fnv(&mut h, n.as_bytes());
+                fnv(&mut h, &l.to_le_bytes());
+            }
+            h
+        };
+        let mut m = 0xcbf2_9ce4_8422_2325u64;
+        for x in &self.mods {
+            fnv(&mut m, x.as_bytes());
+            fnv(&mut m, b"\n");
+        }
+        format!("version={}.{};code={:016x};sounds={:016x};mods={m:016x}", openxiii_vm::lockstep::GAME_VERSION, openxiii_vm::lockstep::PROTOCOL, sum(&mut self.code.iter()), sum(&mut self.sounds.iter().flat_map(|(_, v)| v.iter())))
+    }
+
+    /// The text of the co-op fingerprint file: every file and mod taken into account.
+    pub fn report(&self, game: &std::path::Path, role: &str) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(s, "OpenXIII network co-op fingerprint, written when a co-op game is hosted or joined.");
+        let _ = writeln!(s, "Both machines must have the same fingerprint. Compare this file with the other machine's.");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "Written: {secs} (seconds since 1970, UTC)");
+        let _ = writeln!(s, "Role: {role}");
+        let _ = writeln!(s, "Version: {} (protocol {})", openxiii_vm::lockstep::GAME_VERSION, openxiii_vm::lockstep::PROTOCOL);
+        let _ = writeln!(s, "Build: {BUILD_ID}");
+        let _ = writeln!(s, "Game folder: {}", game.display());
+        let _ = writeln!(s, "Fingerprint: {:016x}", self.checksum());
+        let _ = writeln!(s, "Parts: {}", self.parts());
+        let _ = writeln!(s);
+        let _ = writeln!(s, "[code] {} ({} file(s))", self.system.display(), self.code.len());
+        for (n, l) in &self.code {
+            let _ = writeln!(s, "{n}\t{l}");
+        }
+        for (dir, v) in &self.sounds {
+            let _ = writeln!(s);
+            let _ = writeln!(s, "[sounds] {} ({} file(s){})", dir.display(), v.len(), if dir.is_dir() { "" } else { ", folder not found" });
             for (n, l) in v {
-                eat(n.as_bytes());
-                eat(&l.to_le_bytes());
+                let _ = writeln!(s, "{n}\t{l}");
             }
         }
+        let _ = writeln!(s);
+        #[cfg(feature = "mods")]
+        let folder = openxiii_mods::mods_folder().map_or_else(|| "none".to_string(), |d| d.display().to_string());
+        #[cfg(not(feature = "mods"))]
+        let folder = "none (this build has no mods)".to_string();
+        let _ = writeln!(s, "[mods] {folder} ({} mod(s) in use)", self.mods.len());
+        for m in &self.mods {
+            let _ = writeln!(s, "{m}");
+        }
+        s
     }
-    for m in mods {
-        eat(m.as_bytes());
+}
+
+/// Name of the co-op fingerprint file.
+const FINGERPRINT_FILE: &str = "co-op-fingerprint.txt";
+
+/// Where the co-op fingerprint file goes: next to XIII.exe (Android: the OpenXIII folder of
+/// shared storage, where the Mods folder is, so that it can be copied over USB).
+fn fingerprint_places() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "android")]
+    {
+        #[cfg(feature = "mods")]
+        if let Some(d) = openxiii_mods::mods_folder().and_then(|m| m.parent().map(std::path::Path::to_path_buf)) {
+            out.push(d);
+        }
+        out.push(std::path::PathBuf::from("/sdcard/OpenXIII"));
     }
-    h
+    #[cfg(not(target_os = "android"))]
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+        out.push(d);
+    }
+    out.push(crate::launcher::folder_data());
+    out
+}
+
+/// Writes the co-op fingerprint file (see [`DataParts::report`]); its path, if written.
+fn write_fingerprint(text: &str) -> Option<std::path::PathBuf> {
+    for d in fingerprint_places() {
+        let _ = std::fs::create_dir_all(&d);
+        let file = d.join(FINGERPRINT_FILE);
+        if std::fs::write(&file, text).is_ok() {
+            eprintln!("lockstep: co-op fingerprint written to {}", file.display());
+            return Some(file);
+        }
+    }
+    None
+}
+
+/// Adds `line` at the end of the co-op fingerprint file written last (a refusal).
+fn note_in_fingerprint(file: &std::path::Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(file) {
+        let _ = writeln!(f, "\n{line}");
+    }
 }
 
 /// It is always written to stderr and to the session's log.
@@ -462,7 +699,7 @@ pub fn report(r: &Runner) -> String {
                 st.sent,
                 st.received,
                 st.compared,
-                s.desync.as_ref().map_or("none".to_string(), |d| format!("step {} ({})", d.step, d.kind)),
+                s.desync.as_ref().map_or("none".to_string(), |d| format!("step {} ({}; {} steps, the last {})", d.step, d.kind, st.differed, st.last_differed)),
                 s.full_compared,
                 s.full_desync.map_or("none".to_string(), |(p, part)| format!("period {p}, {part}"))
             )
@@ -478,6 +715,9 @@ const MEET_WAIT: u64 = 600;
 /// Seconds a step must have waited for the other machine before Escape opens the Wait / Quit
 /// choice (shorter waits are the network's rhythm; Escape then opens the in-game menu as usual).
 const GONE_CHOICE_AFTER: f64 = 0.5;
+/// The host lists its game in progress again after waiting this long for its guest (a moment's
+/// wait is the link's).
+const GONE_LISTED_AFTER: f64 = 3.0;
 /// Real time a late machine may owe the session, in steps (beyond it, the session slows down).
 const CATCH_UP: u32 = 8;
 /// Clock sync: steps of advance over the other machine left alone (the estimate's own noise),
@@ -491,6 +731,11 @@ fn clock_sync_on() -> bool {
         true
     }
 }
+/// Waits for the other machine and frames of this one written one by one in the log: from this
+/// long (seconds), at most this many in a session.
+const STALL_NOTE_MIN: f64 = 0.05;
+const STALL_NOTES_MAX: u64 = 300;
+
 /// Steps the window may run in one frame to catch up: a slow machine that ran more drew longer
 /// and longer frames, each owing more steps to the next (a spiral of 5 to 8 steps a frame).
 const STEPS_PER_FRAME: u32 = 3;
@@ -505,11 +750,33 @@ fn undrawn_in_a_row() -> u32 {
     UNDRAWN_IN_A_ROW
 }
 
-/// The mods this machine plays with (both machines must have the same).
-fn mods_in_use() -> Vec<String> {
+/// The mods this machine plays with: the ones both machines must have the same (`common`,
+/// "<folder>:<sum>", counted in the data checksum), and the levels the map-only mods bring
+/// (`levels`: lowercase map, mod folder, sum), compared level by level (a session ends when it
+/// goes to a level the two machines do not share).
+#[derive(Default)]
+pub struct ModsInUse {
+    pub common: Vec<String>,
+    pub levels: Vec<(String, String, String)>,
+}
+
+impl ModsInUse {
+    /// The list a meeting sends (Meeting::set_mods).
+    pub fn wire(&self) -> String {
+        let clean = |s: &str| s.replace([';', '\n'], "_");
+        let common = self.common.iter().map(|c| format!("c:{}", clean(c)));
+        let levels = self.levels.iter().map(|(m, f, s)| format!("m:{}:{}:{s}", clean(m).replace(':', "_"), clean(f)));
+        common.chain(levels).collect::<Vec<_>>().join(";")
+    }
+}
+
+/// The mods this machine plays with (see [`ModsInUse`]), the ones the game loaded: not the
+/// examples, the guide or an earlier package's examples folder, nor a mod turned off
+/// (openxiii_mods::discover); none when the mods are turned off (--no-mods, OXIII_NO_MODS=1).
+fn mods_in_use(game: &std::path::Path) -> ModsInUse {
     #[cfg(feature = "mods")]
     {
-        // Each mod's folder name and a checksum of its files (relative names and sizes).
+        // Each mod's checksum: its files' relative names and sizes.
         fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, u64)>) {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let p = e.path();
@@ -521,32 +788,92 @@ fn mods_in_use() -> Vec<String> {
                 }
             }
         }
-        let mut v: Vec<String> = openxiii_mods::mods_folder()
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .map(|d| {
-                d.flatten()
-                    .filter(|e| e.path().is_dir())
-                    .map(|e| (e.file_name().to_string_lossy().to_ascii_lowercase(), e.path()))
-                    .filter(|(n, _)| !n.starts_with('_'))
-                    .map(|(n, p)| {
-                        let mut files = Vec::new();
-                        walk(&p, &p, &mut files);
-                        files.sort();
-                        let mut h = 0xcbf2_9ce4_8422_2325u64;
-                        for (f, l) in files {
-                            fnv(&mut h, f.as_bytes());
-                            fnv(&mut h, &l.to_le_bytes());
-                        }
-                        format!("{n}:{h:016x}")
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort();
-        v
+        let sum = |p: &std::path::Path| {
+            let mut files = Vec::new();
+            walk(p, p, &mut files);
+            files.sort();
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for (f, l) in files {
+                fnv(&mut h, f.as_bytes());
+                fnv(&mut h, &l.to_le_bytes());
+            }
+            format!("{h:016x}")
+        };
+        let mut out = ModsInUse::default();
+        if openxiii_mods::disabled(&std::env::args().collect::<Vec<_>>()) {
+            return out;
+        }
+        let Some(folder) = openxiii_mods::mods_folder() else { return out };
+        let found = openxiii_mods::discover(&folder);
+        let mut library = None;
+        for m in &found.mods {
+            let name = m.folder_name.to_ascii_lowercase();
+            match map_only_levels(m, game, &mut library) {
+                Some(levels) => {
+                    let s = sum(&m.folder);
+                    out.levels.extend(levels.into_iter().map(|l| (l, name.clone(), s.clone())));
+                }
+                None => out.common.push(format!("{name}:{}", sum(&m.folder))),
+            }
+        }
+        // The classic mods change the game's own files: always counted.
+        for c in &found.classic {
+            out.common.push(format!("{}:{}", c.folder_name.to_ascii_lowercase(), sum(&folder.join(&c.folder_name))));
+        }
+        out.common.sort();
+        out.levels.sort();
+        out
     }
     #[cfg(not(feature = "mods"))]
-    Vec::new()
+    {
+        let _ = game;
+        ModsInUse::default()
+    }
+}
+
+/// The levels (lowercase map names) of mod `m` when all it does stays in its own levels, so
+/// that a session that never goes to them plays the same with or without it: it brings maps
+/// (and packages they use), and everything else it changes is on those maps only (models,
+/// sounds and textures replaced may also be ones the game does not have, its own packages').
+/// None (the mod counts in the
+/// data checksum) for anything else: keys, characters, packages or banks to load, first-person
+/// arms, new classes, scripts, changes on other maps or on a selector ("*", "solo"), and values
+/// or replacements of what the game has. `library`: the game's packages, read when first needed.
+#[cfg(feature = "mods")]
+fn map_only_levels(m: &openxiii_mods::Mod, game: &std::path::Path, library: &mut Option<Option<openxiii_package::library::Library>>) -> Option<Vec<String>> {
+    let own = openxiii_mods::own_maps::find(&m.folder, &m.folder_name);
+    let levels: Vec<String> = own.iter().filter(|p| p.map).map(|p| p.name.to_ascii_lowercase()).collect();
+    if levels.is_empty() || !m.actions.is_empty() || !m.characters.is_empty() || !m.loads.is_empty() || !m.arms.is_empty() || !m.new_classes.is_empty() || !m.scripts.is_empty() {
+        return None;
+    }
+    let own_level = |map: &str| levels.iter().any(|l| l.eq_ignore_ascii_case(map));
+    if !m.edits.iter().all(|e| own_level(&e.map)) || !m.select_levels.iter().all(|s| own_level(&s.map)) {
+        return None;
+    }
+    // "Package.Object": an object the game does not have, in one of the mod's own packages or
+    // in a package of the game (a PS2 package that stands in for the game's on the mod's map).
+    let mut outside_game = |path: &str| {
+        let Some((package, _)) = path.split_once('.') else { return false };
+        let ours = own.iter().any(|p| !p.map && p.name.eq_ignore_ascii_case(package));
+        let lib = library.get_or_insert_with(|| openxiii_package::library::Library::new(game).ok());
+        let Some(lib) = lib.as_mut() else { return false };
+        let in_game = lib.file_of(package).is_some_and(|f| !f.starts_with(&m.folder));
+        (ours || in_game) && !(in_game && lib.resolve(path).is_some())
+    };
+    // Class values only on the mod's own maps: a value given for every map loads its class's
+    // package on every map (mod_preload.rs), even a class of the mod's own packages (Barfight's
+    // XIDPawnPS2 brings its PS2 classes into every level, and the full fingerprint of a session
+    // with it on one machine only differed from the first period on).
+    let values = m.overrides.iter().all(|o| o.map.as_deref().is_some_and(own_level));
+    let replaced = m.sounds.iter().filter_map(|s| s.replace.as_deref()).chain(m.textures.iter().filter_map(|t| t.replace.as_deref())).chain(m.models.iter().filter_map(|x| x.replace.as_deref())).collect::<Vec<_>>();
+    (values && replaced.into_iter().all(|r| outside_game(r))).then_some(levels)
+}
+
+/// The reason a session cannot go to `map`: a level a mod brings on one machine only, or in
+/// another version on each (`levels`: lowercase map, mod folder, from the meeting).
+fn other_level(levels: &[(String, String)], map: &str) -> Option<String> {
+    let (_, folder) = levels.iter().find(|(m, _)| m.eq_ignore_ascii_case(map))?;
+    Some(format!("other level: {map} (mod {folder})"))
 }
 
 /// A lockstep meeting under way in the window (it keeps drawing while it waits).
@@ -559,11 +886,8 @@ pub struct MeetState {
     pub extra: u32,
     pub start_mode: Option<openxiii_vm::local_play::CoopStart>,
     pub mine: Vec<(String, Vec<u8>)>,
-}
-
-/// The game's texts in language `ext` ("int", "frt"…) are installed (Core.<ext> in System).
-pub fn language_installed(game: &std::path::Path, ext: &str) -> bool {
-    std::fs::read_dir(openxiii_package::system_dir(game)).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&format!("Core.{ext}"))))
+    /// The co-op fingerprint file written for this meeting (a refusal is added to it).
+    pub fingerprint: Option<std::path::PathBuf>,
 }
 
 /// "Chars=1.0,3.2" of a start's settings: both players' (roster index, variant).
@@ -683,6 +1007,21 @@ impl crate::App {
     }
 
     /// Draw this machine's most recent lockstep view into the current frame.
+    /// The camera place of this machine's view drawn ahead (`Prediction`), None: the steps'.
+    fn lockstep_predicted_camera(&mut self, view: Option<(Option<openxiii_vm::value::ObjId>, [f32; 3], [i32; 3])>, normal: Option<[f32; 3]>, look_yaw: i32, own: bool, alpha: f32) -> Option<[f32; 3]> {
+        let (Some(g), Some(l)) = (self.game.as_mut(), self.lockstep.as_mut()) else { return None };
+        let base = l.step.wrapping_sub(1);
+        let places = match (own, view, &l.source) {
+            (true, Some((_, _, rot)), Source::Net(s)) => {
+                let pending = s.local_from(l.step);
+                let places = g.vm.lockstep_predict(&pending, rot[1].wrapping_add(look_yaw));
+                places
+            }
+            _ => None,
+        };
+        l.predict.camera(places.as_deref(), base, view.map(|v| v.1), normal, alpha)
+    }
+
     pub(super) fn draw_lockstep_view(
         &mut self,
         lockstep_view: Option<(openxiii_vm::client::ViewportFrame, Vec<openxiii_vm::screen_fx::FxPass>)>,
@@ -726,7 +1065,16 @@ impl crate::App {
             (Some(from), Some((_, now, _))) => Some([0, 1, 2].map(|i| from[i] + (now[i] - from[i]) * alpha)),
             _ => None,
         };
-        let moved = camera_place.zip(lockstep_view.as_ref().and_then(|(f, _)| f.view)).is_some_and(|(p, v)| p != v.1);
+        // This machine's player drawn where the commands it sent take it (Prediction).
+        let camera_place = if predict_on() { self.lockstep_predicted_camera(lockstep_view.as_ref().and_then(|(f, _)| f.view), camera_place, look.0, shown == local_rank && follows, alpha).or(camera_place) } else { camera_place };
+        let step_turn = false;
+        let camera_turn = match (camera_from, self.lockstep_view_prev, lockstep_view.as_ref().and_then(|(f, _)| f.view)) {
+            (Some(_), Some((_, _, _, from_rot)), Some((_, _, now_rot))) if !step_turn && (!follows || shown != local_rank) => {
+                view_turn_between(from_rot, now_rot, alpha)
+            }
+            _ => None,
+        };
+        let moved = camera_place.zip(lockstep_view.as_ref().and_then(|(f, _)| f.view)).is_some_and(|(p, v)| p != v.1) || camera_turn.is_some_and(|r| lockstep_view.as_ref().and_then(|(f, _)| f.view).is_some_and(|v| v.2 != r));
         let arms_turned = false;
         let first_person = lockstep_view.as_ref().and_then(|(f, _)| f.view).filter(|_| (look != (0, 0) || moved) && !arms_turned).map(|(_, location, rotation)| Camera {
             position: location,
@@ -740,6 +1088,9 @@ impl crate::App {
         let mut anchored = (0usize, 0usize);
         let lockstep_view = lockstep_view.map(|(mut f, fx)| {
             if let Some(v) = f.view.as_mut() {
+                if let Some(r) = camera_turn {
+                    v.2 = r;
+                }
                 v.2[1] = v.2[1].wrapping_add(look.0);
                 // XIIIPlayerController.UpdateRotation's limits of the pitch (15500 up, 50000 down).
                 let pitch = v.2[0].wrapping_add(look.1) & 65535;
@@ -814,10 +1165,33 @@ impl crate::App {
                     g.vm.lockstep_interp_first_person(&mut interp, &offsets, now, alpha);
                 }
             }
+            // The view drawn ahead (Prediction): this player's pawn and what it draws in the
+            // world with it.
+            if let (false, true, Some(pc), Some(l)) = (no_interp, predict_on(), f.player, self.lockstep.as_ref()) {
+                if let Some(pawn) = g.vm.native_prop(pc, openxiii_vm::NativeField::Pawn).as_object().filter(|_| l.local_player().unwrap_or(0) == shown) {
+                    g.vm.lockstep_interp_shift(&mut interp, pawn, l.predict.applied);
+                }
+            }
+            // The grapples in use: the winch and the rope's near end in front of the drawn camera
+            // when it is their player's, the rope one straight line from its hook.
+            if !no_interp {
+                let own = match (f.player, f.view, step_camera) {
+                    (Some(pc), Some((actor, place, rotation)), Some(last)) => g
+                        .vm
+                        .native_prop(pc, openxiii_vm::NativeField::Pawn)
+                        .as_object()
+                        .filter(|&pawn| actor.is_some_and(|a| a == pawn || a == pc))
+                        .map(|pawn| (pawn, openxiii_vm::lockstep_interp::GrappleView { prev: self.lockstep_view_prev.filter(|_| whole).map(|v| (v.2, v.3)), last, drawn: (place, rotation) })),
+                    _ => None,
+                };
+                g.vm.lockstep_grapples_lay(&mut interp, alpha, own.map(|o| o.0), own.map(|o| o.1));
+            }
             let preview = match (f.player, f.view) {
                 // This player's own field of view (Enhancements page): the step's scene was seen
-                // with the game's angle, the picture is wider.
-                (Some(pc), Some((actor, location, rotation))) if (look != (0, 0) || moved || other_output || interp.is_some() || g.vm.player_world_widen(Some(pc)).is_some()) && kept.is_some() && f.scene.is_none() && !g.vm.only_post_render && !no_preview => {
+                // with the game's angle, the picture is wider. This machine's own look
+                // (Graphics Original, Effects at all angles off): the step's scene was seen with
+                // the session's.
+                (Some(pc), Some((actor, location, rotation))) if (look != (0, 0) || moved || other_output || interp.is_some() || g.vm.player_world_widen(Some(pc)).is_some() || g.vm.lockstep_own_look_differs()) && kept.is_some() && f.scene.is_none() && !g.vm.only_post_render && !no_preview => {
                     let step = g.vm.view_output();
                     g.vm.preview_scene(slot, pc, actor, location, rotation, f.fov);
                     LOCKSTEP_STEP_SCENE.with(|l| *l.borrow_mut() = Some(step));
@@ -875,8 +1249,10 @@ impl crate::App {
     pub(crate) fn lockstep_meet_cancel(&mut self) -> bool {
         let Some(state) = self.lockstep_meeting.take() else { return false };
         let MeetState { meeting, guest, .. } = *state;
+        let after = meeting.elapsed();
         meeting.cancel();
-        eprintln!("lockstep: the meeting was given up by this player ({})", if guest { "joining" } else { "hosting" });
+        self.lobby_stopped();
+        eprintln!("lockstep: the meeting was given up by this player ({}) after {after:.1} s", if guest { "joining" } else { "hosting" });
         self.lockstep_title("");
         self.lockstep_menus_back();
         true
@@ -884,6 +1260,9 @@ impl crate::App {
 
     /// A network game that did not start: this machine's menus again.
     fn lockstep_menus_back(&mut self) {
+        if self.lobby_guest_characters_back() {
+            return;
+        }
         if let Some(g) = self.game.as_mut() {
             g.vm.lockstep_menu_back_wanted();
             if !g.vm.url.map.to_ascii_lowercase().starts_with("mapmenu") {
@@ -918,6 +1297,8 @@ impl crate::App {
     /// ends. False: no travel now.
     pub(crate) fn lockstep_travel(&mut self, req: &mut openxiii_vm::travel::TravelRequest) -> bool {
         use openxiii_vm::coop_address::COOP_OPTION;
+        // The other machine learns where this one goes before the load blocks it.
+        self.lobby_frame();
         let map = crate::map_stem(&req.url).to_ascii_lowercase();
         let menu = map.starts_with("mapmenu") || map.is_empty() && req.url.host.is_empty();
         if self.lockstep.is_some() {
@@ -928,6 +1309,12 @@ impl crate::App {
                 let by = self.game.as_ref().and_then(|g| g.vm.lockstep_leaving_player());
                 self.lockstep_end("");
                 self.note_departing_player(by, local);
+            } else if let Some(why) = other_level(&self.lockstep_mod_levels, &map) {
+                // A level a mod brings on one machine only: both machines reach this travel at
+                // the same step and both stop there, back to their menus.
+                self.lockstep_end(&why);
+                self.lockstep_fail(&why);
+                return false;
             }
             return true;
         }
@@ -953,8 +1340,20 @@ impl crate::App {
         // session).
         self.lockstep_menus = self.game.as_ref().and_then(|g| g.vm.saved_menu_stack());
         let game_dir = self.options.game.clone();
-        let mods = mods_in_use();
-        let checksum = data_checksum(&game_dir, &mods);
+        let mods = mods_in_use(&game_dir);
+        let data = DataParts::read(&game_dir, &mods.common);
+        let mods_wire = mods.wire();
+        let checksum = data.checksum();
+        // Every file and mod taken into account, in a file the player can send (both machines
+        // must have the same).
+        let fingerprint = write_fingerprint(&data.report(&game_dir, if req.url.host.is_empty() { "host" } else { "guest" }));
+        // The levels the map-only mods bring: not in the fingerprint, compared when a session
+        // goes to one of them.
+        if let Some(file) = fingerprint.as_deref().filter(|_| !mods.levels.is_empty()) {
+            let levels: Vec<String> = mods.levels.iter().map(|(m, f, s)| format!("{m} (mod {f}, {s})")).collect();
+            note_in_fingerprint(file, &format!("Levels of mods, compared only when played: {}", levels.join(", ")));
+        }
+        let parts = data.parts();
         let extra = self.game.as_ref().map_or(0, |g| g.vm.coop_extra_enemies());
         let start_mode = self.local_play.coop.and_then(|c| c.start);
         let pads = self.gamepad_config;
@@ -980,8 +1379,21 @@ impl crate::App {
                 self.lockstep_fail("the host's address is not valid");
                 return false;
             };
-            let wish = self.local_play.characters.map_or(String::new(), |c| format!("Chars={}.{}", c[0].0, c[0].1));
-            Meeting::join(addr, Agreement { checksum, start: wish, map_sum: 0, build: BUILD_ID.into() }, size, pack(&mine), wait)
+            let mut wish = self.local_play.characters.map_or(String::new(), |c| format!("Chars={}.{}", c[0].0, c[0].1));
+            // The shapes of this copy's text languages: the host chooses the language both
+            // machines simulate with (lockstep_texts.rs).
+            let texts = openxiii_vm::lockstep_texts::shapes_wire(&openxiii_package::system_dir(&game_dir));
+            if !texts.is_empty() {
+                if !wish.is_empty() {
+                    wish.push(';');
+                }
+                wish.push_str(&format!("Texts={texts}"));
+            }
+            let ours = Agreement { checksum, start: wish, map_sum: 0, build: BUILD_ID.into() };
+            match self.lobby_socket(true) {
+                Some(sock) => Ok(Meeting::join_on(sock, addr, ours, size, pack(&mine), wait)),
+                None => Meeting::join(addr, ours, size, pack(&mine), wait),
+            }
         } else {
             // Host: the map without the server-client options, with its difficulty (GameInfo's
             // globalconfig Difficulty, which InitGame reads from the URL first).
@@ -1004,7 +1416,9 @@ impl crate::App {
                 Some(openxiii_vm::local_play::CoopStart::SelectLevel) => "SelectLevel",
                 None => "None",
             };
-            let start = format!("{}|ExtraEnemies={extra};Lang={text_lang},{sound_lang};Start={start_word};Clock={}", req.url.string(), openxiii_vm::lockstep::local_clock_now());
+            let start = format!("{}|ExtraEnemies={extra};Start={start_word};Clock={}", req.url.string(), openxiii_vm::lockstep::local_clock_now());
+            let system = openxiii_package::system_dir(&game_dir);
+            let our_texts = openxiii_vm::lockstep_texts::parse_shapes(&openxiii_vm::lockstep_texts::shapes_wire(&system));
             let ours = Agreement { checksum, start: start.clone(), map_sum: map_checksum(&game_dir, &map), build: BUILD_ID.into() };
             // Player 1's character is this machine's, player 2's the guest's (both or none).
             let own_char = self.local_play.characters.map(|c| c[0]);
@@ -1016,19 +1430,36 @@ impl crate::App {
                 // Always both (the default one for a player who chose none): a character screen
                 // must never come back on one machine only.
                 let (a, b) = (own_char.unwrap_or((0, 0)), theirs.unwrap_or((0, 0)));
-                format!("{start};Chars={}.{},{}.{}", a.0, a.1, b.0, b.1)
+                // The texts both machines simulate with (the host's language or English), the
+                // voices the host's; each machine shows its own language.
+                let their_texts = openxiii_vm::lockstep_texts::parse_shapes(wishes.split(';').find_map(|kv| kv.strip_prefix("Texts=")).unwrap_or(""));
+                let texts = match openxiii_vm::lockstep_texts::session_language(&text_lang, &our_texts, &their_texts) {
+                    Ok((lang, why)) => {
+                        let shape = our_texts.iter().find(|(l, _)| *l == lang).map_or(0, |x| x.1);
+                        format!("Lang={lang},{sound_lang};Texts={why};Shape={shape:016x}")
+                    }
+                    // Refused at once, the guest told why (it goes on waiting for a guest).
+                    Err(why) => return format!("{}{why}", openxiii_vm::lockstep_meet::COMPOSE_REFUSAL),
+                };
+                format!("{start};{texts};Chars={}.{},{}.{}", a.0, a.1, b.0, b.1)
             };
-            let mut m = Meeting::host(port, ours, Box::new(compose), size, Some(2), pack(&mine), wait);
+            let mut m = match self.lobby_socket(false) {
+                Some(sock) => Ok(Meeting::host_on(sock, ours, Box::new(compose), size, Some(2), pack(&mine), wait)),
+                None => Meeting::host(port, ours, Box::new(compose), size, Some(2), pack(&mine), wait),
+            };
             if let (Ok(m), Some(g)) = (m.as_mut(), self.game.as_mut()) {
                 list_coop_host(m, &mut g.vm, &crate::map_stem(&req.url));
             }
             m
         };
         match meeting {
-            Ok(m) => {
+            Ok(mut m) => {
+                m.set_parts(&parts);
+                m.set_mods(&mods_wire);
                 let guest = !req.url.host.is_empty();
-                self.lockstep_meeting = Some(Box::new(MeetState { meeting: m, req: req.clone(), guest, size, extra, start_mode, mine }));
+                self.lockstep_meeting = Some(Box::new(MeetState { meeting: m, req: req.clone(), guest, size, extra, start_mode, mine, fingerprint }));
                 self.lockstep_title(if guest { "joining the host..." } else { "waiting for the other player..." });
+                crate::mem_report::note("co-op meeting", self.renderer.as_ref().and_then(|r| r.gpu_memory()));
             }
             Err(e) => self.lockstep_fail(&e),
         }
@@ -1040,20 +1471,56 @@ impl crate::App {
     pub(crate) fn lockstep_meet_poll(&mut self) {
         use openxiii_vm::local_play::{CoopMode, CoopSession};
         let Some(state) = self.lockstep_meeting.as_mut() else { return };
-        let met = match state.meeting.poll() {
+        let polled = state.meeting.poll();
+        self.lobby_feed();
+        let Some(state) = self.lockstep_meeting.as_mut() else { return };
+        // The host's refusal of a guest, and the guest's refusal by its host, go into this
+        // machine's fingerprint file.
+        let refused = state.meeting.take_refusal();
+        if let (Some(why), Some(file)) = (refused.as_ref(), state.fingerprint.as_deref()) {
+            note_in_fingerprint(file, &format!("Refused a guest: {why}"));
+        }
+        // The game's texts differ (lockstep_texts.rs): the host is told too, and stops waiting.
+        if let Some(why) = refused.filter(|w| w.contains(openxiii_vm::lockstep_texts::TEXTS_DIFFER)) {
+            if let Some(state) = self.lockstep_meeting.take() {
+                state.meeting.cancel();
+            }
+            self.lockstep_fail(&why);
+            return;
+        }
+        let met = match polled {
             MeetPoll::Waiting => return,
             MeetPoll::Failed(e) => {
+                if let Some(file) = state.fingerprint.as_deref().filter(|_| e.contains("other game files")) {
+                    note_in_fingerprint(file, &format!("Meeting failed: {e}"));
+                }
                 self.lockstep_meeting = None;
-                self.lockstep_fail(&e);
+                if !self.lobby_host_gave_up(&e) {
+                    self.lockstep_fail(&e);
+                }
                 return;
             }
             MeetPoll::Ready(m) => m,
         };
         let Some(state) = self.lockstep_meeting.take() else { return };
         let MeetState { mut req, guest, size, extra, start_mode, mine, .. } = *state;
-        let Met { mut session, peer_size, start, blob } = met;
+        let Met { mut session, peer_size, start, blob, mod_levels } = met;
         let theirs = unpack(&blob).unwrap_or_default();
         let game_dir = self.options.game.clone();
+        // A level a mod brings on one machine only (or in another version): the session never
+        // goes there (lockstep_travel), and never starts there.
+        let start_map = if guest {
+            let url = start.start.split_once('|').map_or(start.start.as_str(), |x| x.0);
+            crate::map_stem(&openxiii_vm::travel::Url::parse(None, url, openxiii_vm::travel::TRAVEL_ABSOLUTE))
+        } else {
+            crate::map_stem(&req.url)
+        };
+        if let Some(why) = other_level(&mod_levels, &start_map) {
+            session.bye();
+            self.lockstep_fail(&why);
+            return;
+        }
+        self.lockstep_mod_levels = mod_levels;
         let (sizes, extra, settings) = if guest {
             let (url, settings) = start.start.split_once('|').unwrap_or((start.start.as_str(), ""));
             let url = openxiii_vm::travel::Url::parse(None, url, openxiii_vm::travel::TRAVEL_ABSOLUTE);
@@ -1078,14 +1545,19 @@ impl crate::App {
             Some(_) => None,
             None => start_mode,
         };
-        // The host's language for both machines (texts and voices are part of the game).
+        // The texts both machines simulate with, as the host chose them (lockstep_texts.rs), and
+        // the host's voices.
         let language = settings.split(';').find_map(|kv| kv.strip_prefix("Lang=")).and_then(|v| v.split_once(',')).map(|(t, s)| (t.to_string(), s.to_string()));
-        if let Some((text, _)) = language.as_ref().filter(|_| guest) {
-            if !language_installed(&game_dir, text) {
+        let texts_why = settings.split(';').find_map(|kv| kv.strip_prefix("Texts=")).unwrap_or("");
+        if let Some((text, _)) = language.as_ref() {
+            let shape = settings.split(';').find_map(|kv| kv.strip_prefix("Shape=")).and_then(|v| u64::from_str_radix(v, 16).ok());
+            if openxiii_vm::lockstep_texts::text_shape(&openxiii_package::system_dir(&game_dir), text) != shape {
                 session.bye();
-                self.lockstep_fail(&format!("the host plays in another language ({text}), not installed here"));
+                self.lockstep_fail(&format!("{}: the {text} texts differ in what the game reads (speakers, number of lines, empty texts)", openxiii_vm::lockstep_texts::TEXTS_DIFFER));
                 return;
             }
+            let reason = if texts_why == "host" { "the host's language, the same on both machines" } else { "English: the guest has not the host's language, or it differs" };
+            eprintln!("lockstep: simulation texts: {text} ({reason}); voices: {}", language.as_ref().map_or("", |l| l.1.as_str()));
         }
         // The host's clock at the meeting, LevelInfo's date on both machines.
         let session_clock = settings.split(';').find_map(|kv| kv.strip_prefix("Clock=")).and_then(|v| v.parse().ok());
@@ -1340,24 +1812,32 @@ impl crate::App {
         let warmed = self.lockstep_hold_warm >= HOLD_WARM_FRAMES;
         if arrived && warmed {
             eprintln!("lockstep: both machines a second into the level, the loading picture goes (from step {first}, now {}, {} frames warmed)", self.lockstep.as_ref().map_or(0, |r| r.step), self.lockstep_hold_warm);
+            // The load told at the travel's start is over: the usual timeout again.
+            if let Some(r) = self.lockstep.as_mut() {
+                r.tell_paused(false);
+            }
             self.lockstep_reveal();
             return;
         }
         // Drawn off screen at every frame of the hold once a view exists (at least
         // HOLD_WARM_FRAMES of them): what the level's first second brings out (the weapon raised
         // in hand, the characters coming in) is made behind the picture too.
-        let draw = self.lockstep_view.is_some();
+        // One frame a step: while the other machine is waited for, the same step drawn again
+        // would bring nothing out.
+        let step = self.lockstep.as_ref().map(|r| r.step);
+        let fresh = !warmed || self.lockstep_hold_drawn != step;
+        let draw = self.lockstep_view.is_some() && fresh;
         if let Some(r) = self.renderer.as_mut() {
             r.warming = draw;
         }
         if draw {
             // Drawn off screen this frame (Renderer::warming: the surface is the picture's).
             self.lockstep_hold_warm += 1;
+            self.lockstep_hold_drawn = step;
             self.lockstep_skip_draw = false;
             if self.lockstep_hold_warm == HOLD_WARM_FRAMES {
                 eprintln!("lockstep: the level drawn {HOLD_WARM_FRAMES} times behind the loading picture");
             }
-            let _ = warmed;
             return;
         }
         // The picture is shown by its own thread: this frame draws nothing, and waits a little
@@ -1370,8 +1850,9 @@ impl crate::App {
     /// session ended).
     pub(crate) fn lockstep_reveal(&mut self) {
         if let Some((hold, _)) = self.lockstep_hold.take() {
+            self.lockstep_hold_drawn = None;
             if let Some(r) = self.renderer.as_mut() {
-                r.warming = false;
+                r.end_warming();
                 if let Some(a) = r.hold_stop(hold) {
                     self.loading_anim = Some(a);
                 }
@@ -1413,6 +1894,16 @@ impl crate::App {
         // A load's warm-up step (no time): not a step of the session.
         if dt <= 0.0 {
             return;
+        }
+        // The log (every build): a frame long enough to hold the other machine too (this
+        // machine's own hitch: a load, a picture being made, the system).
+        if f64::from(dt) >= STALL_NOTE_MIN {
+            if let Some(r) = self.lockstep.as_mut().filter(|r| r.long_frames < STALL_NOTES_MAX) {
+                r.long_frames += 1;
+                eprintln!("lockstep: frame of {:.0} ms before step {}", f64::from(dt) * 1000.0, r.step);
+                let renderer = &self.renderer;
+                crate::mem_report::at_most_every(std::time::Duration::from_millis(500), "after a long frame", || renderer.as_ref().and_then(|r| r.gpu_memory()));
+            }
         }
         // This frame's mouse look of this machine's player, for its next command.
         if let (Some(g), Some(r)) = (&mut self.game, &mut self.lockstep) {
@@ -1463,6 +1954,10 @@ impl crate::App {
                     lost = true;
                     break;
                 }
+            }
+            let shown = shown_rank(g, r);
+            if let Some(l) = g.vm.lockstep.as_mut() {
+                l.shown_rank = Some(shown);
             }
             g.update(STEP as f32);
             let travel = g.vm.engine_travel_tick_start(STEP as f32);
@@ -1521,6 +2016,8 @@ impl crate::App {
             let _ = (&g, &r);
             if let Some(d) = desync {
                 eprintln!("lockstep: DESYNC at step {} ({}): here {:08x?}, other machine {:08x?}", d.step, d.kind, d.local, d.remote);
+                let (count, last) = g.vm.lockstep_last_actors(12);
+                eprintln!("lockstep: after step {}: {count} actors here, the last ones made: {}", r.step.saturating_sub(1), last.join(" "));
                 if differ_shown() {
                     self.lockstep_title(&format!("the two games differ (step {}, {})", d.step, d.kind));
                 }
@@ -1570,17 +2067,23 @@ impl crate::App {
             } else {
                 "the other machine stopped answering"
             };
+            if !differed && self.lockstep_lost_guest(why) {
+                return;
+            }
             self.lockstep_end(why);
             self.lockstep_fail(why);
             return;
         }
         let waiting = self.lockstep.as_ref().map_or(0.0, |r| r.waiting);
+        self.rejoin_frame(waiting > GONE_LISTED_AFTER);
         // The other machine is back: the Wait / Quit choice goes away by itself.
         if waiting <= GONE_CHOICE_AFTER {
             self.lockstep_gone_choice = None;
         }
         if waiting > 0.25 {
             self.lockstep_title("waiting for the other player...");
+            let renderer = &self.renderer;
+            crate::mem_report::at_most_every(std::time::Duration::from_secs(1), "waiting for the other player", || renderer.as_ref().and_then(|r| r.gpu_memory()));
         } else if self.lockstep_note.starts_with("waiting") {
             self.lockstep_title("");
         }
@@ -1588,3 +2091,114 @@ impl crate::App {
 }
 
 register_viewer_layer!("lockstep_menu");
+register_viewer_layer!("lobby");
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::DataParts;
+
+    fn game(root: &std::path::Path, system: &str, sounds: &str, pc: &str, bank: usize) {
+        std::fs::create_dir_all(root.join(system)).unwrap();
+        std::fs::create_dir_all(root.join(sounds).join(pc)).unwrap();
+        std::fs::write(root.join(system).join("Engine.u"), vec![0u8; 100]).unwrap();
+        std::fs::write(root.join(system).join("XIII.ini"), b"x").unwrap();
+        std::fs::write(root.join(sounds).join("Voices.uax"), vec![0u8; 30]).unwrap();
+        std::fs::write(root.join(sounds).join(pc).join("Bank.hxc"), vec![0u8; bank]).unwrap();
+    }
+
+    /// The same game files in folders named in another case give the same fingerprint (a copy
+    /// made on another system); a sound bank of another size changes it, and only its part.
+    /// Mods count in their own part.
+    #[test]
+    fn fingerprint_parts() {
+        let base = std::env::temp_dir().join(format!("oxiii-fingerprint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+        game(&a, "System", "Sounds", "PC", 50);
+        game(&b, "system", "sounds", "pc", 50);
+        game(&c, "System", "Sounds", "PC", 51);
+        let (pa, pb, pc) = (DataParts::read(&a, &[]), DataParts::read(&b, &[]), DataParts::read(&c, &[]));
+        assert_eq!(pa.sounds[1].1, vec![("bank.hxc".to_string(), 50)]);
+        // The version in the checksum is the game crates' (the same in the Android library, a
+        // package of its own), and it is a part of its own.
+        assert_eq!(openxiii_vm::lockstep::GAME_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(pa.parts().starts_with(&format!("version={}.{};code=", openxiii_vm::lockstep::GAME_VERSION, openxiii_vm::lockstep::PROTOCOL)), "{}", pa.parts());
+        assert_eq!(pa.checksum(), pb.checksum());
+        assert_eq!(pa.parts(), pb.parts());
+        assert_ne!(pa.checksum(), pc.checksum());
+        assert_eq!(openxiii_vm::lockstep_meet::differing_parts(&pa.parts(), &pc.parts()), vec!["sounds".to_string()]);
+        let pm = DataParts::read(&a, &["flamethrower:0123".to_string()]);
+        assert_ne!(pa.checksum(), pm.checksum());
+        assert_eq!(openxiii_vm::lockstep_meet::differing_parts(&pa.parts(), &pm.parts()), vec!["mods".to_string()]);
+        let report = pm.report(&a, "host");
+        assert!(report.contains("engine.u\t100") && report.contains("bank.hxc\t50") && report.contains("voices.uax\t30") && report.contains("flamethrower:0123"), "{report}");
+        assert!(report.contains(&format!("Fingerprint: {:016x}", pm.checksum())));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A mod that brings levels and changes nothing outside them is compared level by level; a
+    /// mod that also changes a class of the game everywhere, or brings no level, counts for the
+    /// whole game. Negative control: the same map-only mod with one value set on every map
+    /// counts for the whole game.
+    #[cfg(feature = "mods")]
+    #[test]
+    fn map_only_mods() {
+        let base = std::env::temp_dir().join(format!("oxiii-map-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let make = |name: &str, toml: &str, map: bool| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(dir.join("maps")).unwrap();
+            std::fs::write(dir.join("mod.toml"), format!("[mod]\nname = \"{name}\"\nversion = \"1.0\"\n\n{toml}")).unwrap();
+            if map {
+                std::fs::write(dir.join("maps").join("Arena01.unr"), b"map").unwrap();
+                std::fs::write(dir.join("maps").join("ArenaProps.usx"), b"props").unwrap();
+            }
+        };
+        make("Arena", "[map.Arena01.class.\"XIDCine.Fenetre\"]\nbVulnerableToFist = true\n", true);
+        make("ArenaEverywhere", "[class.\"Engine.Pawn\"]\nHealth = 200\n", true);
+        make("NoLevel", "[map.Plage01.class.\"XIDCine.Fenetre\"]\nbVulnerableToFist = true\n", false);
+        // A value of a class of the mod's own package, for every map (Barfight's attachments).
+        make("ArenaPropsEverywhere", "[class.\"ArenaProps.Stool\"]\nDrawScale = 1.0\n", true);
+        let found = openxiii_mods::discover(&base);
+        let game = base.join("no-game");
+        let levels = |name: &str| {
+            let m = found.mods.iter().find(|m| m.folder_name == name).unwrap_or_else(|| panic!("{name}: {:?}", found.problems));
+            super::map_only_levels(m, &game, &mut None)
+        };
+        assert_eq!(levels("Arena"), Some(vec!["arena01".to_string()]));
+        assert_eq!(levels("ArenaEverywhere"), None);
+        assert_eq!(levels("NoLevel"), None);
+        // With the game's packages read (OXIII_GAME), its class is one the game does not have.
+        let real = openxiii_package::env::var("OXIII_GAME").map(std::path::PathBuf::from).unwrap_or_else(|_| game.clone());
+        let m = found.mods.iter().find(|m| m.folder_name == "ArenaPropsEverywhere").expect("ArenaPropsEverywhere");
+        assert_eq!(super::map_only_levels(m, &real, &mut None), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// The rotation `alpha` (0 to 1) of the way from the previous step's view rotation `from` to the
+/// last step's `now`, by the shortest way; None when one axis turned more than an eighth of a
+/// circle in the step (a cut: the new angle shown at once).
+fn view_turn_between(from: [i32; 3], now: [i32; 3], alpha: f32) -> Option<[i32; 3]> {
+    if (0..3).any(|i| (now[i].wrapping_sub(from[i]) as i16).unsigned_abs() > 8192) {
+        return None;
+    }
+    Some(openxiii_vm::lockstep_interp::between(([0.0; 3], from), ([0.0; 3], now), alpha).1)
+}
+
+#[cfg(test)]
+mod view_turn_tests {
+    use super::view_turn_between;
+
+    #[test]
+    fn a_panning_view_turns_between_the_steps() {
+        // Halfway through a pan of 600 units of yaw and 100 of pitch.
+        assert_eq!(view_turn_between([0, 1000, 0], [100, 1600, 0], 0.5), Some([50, 1300, 0]));
+        // Across 0: 65400 to 200 goes forward through 0 (336 units).
+        assert_eq!(view_turn_between([0, 65400, 0], [0, 200, 0], 0.5), Some([0, 65568, 0]));
+        // The ends.
+        assert_eq!(view_turn_between([0, 1000, 0], [0, 1600, 0], 1.0), Some([0, 1600, 0]));
+        // A cut (a quarter turn in one step): no turn between.
+        assert_eq!(view_turn_between([0, 1000, 0], [0, 17384, 0], 0.5), None);
+    }
+}

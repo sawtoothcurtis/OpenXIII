@@ -1171,6 +1171,7 @@ impl Vm {
         self.improved.character_screen = Screen { on, places: on.then(places), held, reopen_coop, ..Default::default() };
         // Two players choose side by side, at every screen shape (client.rs, viewport_rect).
         self.engine.client.character_screen_side_by_side = on;
+        self.engine.client.character_screen_swapped = on && self.lobby_role() == Some(crate::lobby_hooks::Role::Guest);
     }
 
     /// Once per level tick (improved build): the preview character faces the player until the
@@ -1464,7 +1465,8 @@ impl Vm {
             else {
                 continue;
             };
-            let hidden = p != me;
+            // Nor a character chosen by nobody yet (a lobby still without its other player).
+            let hidden = p != me || (self.lobby_remote_page(p) && !self.improved.lobby.present);
             if self.native_prop(pawn, Field::Hidden).as_bool() != hidden {
                 self.set_prop(pawn, "bHidden", Value::Bool(hidden));
                 if let Some(shadow) = self.prop(pawn, "Shadow").as_object() {
@@ -1524,6 +1526,13 @@ impl Vm {
         if let Some(shadow) = self.prop(pawn, "Shadow").as_object() {
             self.set_prop(shadow, "bHidden", Value::Bool(!shown));
             self.set_prop(shadow, "bAlwaysTick", Value::Bool(shown));
+            // Detached at once, as UpdateShadow does for a hidden owner: it is only
+            // called for a drawn actor, and while the level is paused nothing else detaches it. A
+            // character replaced before the frame's character_screen_frame (the other machine's
+            // choice) kept its last silhouette on the floor, under the new one's.
+            if !shown {
+                self.projector_detach(shadow, true);
+            }
         }
         let _ = self.call_named(pawn, "RefreshDisplaying", vec![]);
         // Its weapons show with the pose that holds them (screen_hold).

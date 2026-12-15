@@ -30,23 +30,27 @@ pub(crate) fn effective(session: video_settings::SessionGraphics) -> bool {
     if let Some(on) = video_settings::graphics_override() {
         return on;
     }
-    if let Some(on) = session.host {
-        return on;
+    if session.in_step {
+        return true;
     }
     video_settings::ENHANCED.load(Ordering::Relaxed)
 }
 
-/// The host's Enhancements in a session (its Graphics alone from an older machine), between steps
-/// too; otherwise this machine's.
+/// Only the story recaps (whether the game shows them, a choice of how the game goes) stay the
+/// host's. Between steps (drawing, shadows, the HUD's and menus' pictures) and out of a session,
+/// this machine's own.
 pub(crate) fn effective_enhancements(session: video_settings::SessionGraphics) -> Enhancements {
     if let Some(on) = video_settings::graphics_override() {
         return if on { Enhancements::enhanced() } else { Enhancements::ORIGINAL };
     }
-    if let Some(v) = session.host_enhancements {
-        return Enhancements::unpack(v);
-    }
-    if let Some(on) = session.host {
-        return if on { Enhancements::enhanced() } else { Enhancements::ORIGINAL };
+    let host = match (session.host_enhancements, session.host) {
+        (Some(v), _) => Some(Enhancements::unpack(v)),
+        (None, Some(on)) => Some(if on { Enhancements::enhanced() } else { Enhancements::ORIGINAL }),
+        (None, None) => None,
+    };
+    if session.in_step {
+        let recaps = host.map_or_else(|| crate::enhancements::local().story_recaps, |h| h.story_recaps);
+        return Enhancements { story_recaps: recaps, ..Enhancements::enhanced() };
     }
     crate::enhancements::local()
 }
@@ -57,6 +61,16 @@ pub(crate) fn refresh(on: bool, values: Enhancements) {
 }
 
 impl Vm {
+    /// The Video page whose menus' layout is held is the other machine's player's: that layout
+    /// is theirs, not this machine's (`refresh_graphics`).
+    pub(crate) fn video_held_page_foreign(&self) -> bool {
+        if self.lockstep.is_none() {
+            return false;
+        }
+        let page = self.improved.video_menu.page.or(self.improved.enhancements_page.page);
+        page.and_then(|p| self.page_owner(p)).is_some_and(|pc| self.lockstep_foreign(pc))
+    }
+
     /// The menus' layout held while the Video page or its Enhancements page is in front (wide
     /// display, menus scaled: as when the page was shown); None, and forgotten, otherwise: the
     /// menus take their new size once the page is closed.
@@ -75,6 +89,13 @@ impl Vm {
     /// The Video page is shown: the layout to hold while it is open (kept if already held).
     pub(crate) fn video_layout_hold_begin(&mut self) {
         if self.improved.video_menu.layout_hold.is_none() {
+            // Lockstep co-op: a page of the other machine's player holds that player's layout.
+            if let Some(m) = self.video_page_machine() {
+                let mode = m.graphics_mode();
+                let scaled = Enhancements::of_mode(mode, m.custom_values()).menus_scaled;
+                self.improved.video_menu.layout_hold = Some((mode.improved(), scaled));
+                return;
+            }
             let on = video_settings::ENHANCED.load(Ordering::Relaxed);
             self.improved.video_menu.layout_hold = Some((on, crate::enhancements::local().menus_scaled));
         }
@@ -83,7 +104,13 @@ impl Vm {
     /// Effects at all angles turned on or off during a level: the emitters and sprites change
     /// lists at once (they are stored with the movable actors only while the fix is on,
     /// visibility.rs static_display), not at the next level only.
+    /// Lockstep co-op: never, the steps' value is fixed for the session (`effective_enhancements`)
+    /// and the lists are the game's; a player's own setting changed in their menu, on one
+    /// machine only, must not change them there.
     pub(crate) fn angle_effects_follow(&mut self) {
+        if self.lockstep.is_some() {
+            return;
+        }
         let on = crate::effects_angle::active_value(self.engine.client.session_graphics);
         if self.improved.angle_effects_applied.replace(on).is_none_or(|was| was == on) {
             return;

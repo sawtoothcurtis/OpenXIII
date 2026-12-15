@@ -2,4 +2,7 @@
 <resources>
     <string name="change_folder_short">Game folder</string>
     <string name="change_folder_long">Change the game folder</string>
+    <!-- Notification shown while the game waits in the background (GameKeepAlive). -->
+    <string name="keep_alive_channel">Game in the background</string>
+    <string name="keep_alive_text">Game kept in memory. Tap to return.</string>
 </resources>

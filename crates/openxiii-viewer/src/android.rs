@@ -10,12 +10,26 @@ use winit::event_loop::EventLoop;
 use winit::platform::android::activity::AndroidApp;
 use winit::platform::android::EventLoopBuilderExtAndroid;
 
+/// The OpenXIII folder of shared storage, where the Mods folder is (LauncherActivity).
+const SHARED_FOLDER: &str = "/storage/emulated/0/OpenXIII";
+
 #[no_mangle]
 fn android_main(app: AndroidApp) {
     let data_value = app.internal_data_path().unwrap_or_else(|| "/data/local/tmp".into());
     // Test builds: the log also goes, with its timings, to a file the tester can send back.
     let timed = cfg!(feature = "test-env-file").then(|| std::path::Path::new("/sdcard/Download/OpenXIII-log.txt"));
-    super::android_log::redirect(&data_value.join("OpenXIII").join("OpenXIII.log"), timed);
+    // The log in Android/data/org.openxiii/files (a player reaches it from a computer and sends
+    // it back), the previous launch's kept next to it: the one that ended badly, once reopened.
+    let log_dir = app.external_data_path().unwrap_or_else(|| data_value.join("OpenXIII"));
+    let _ = std::fs::rename(log_dir.join("OpenXIII.log"), log_dir.join("OpenXIII-previous.log"));
+    // A copy in the shared OpenXIII folder (that of Mods and co-op-fingerprint.txt): some phones
+    // do not show Android/data over USB.
+    let shared = std::path::Path::new(SHARED_FOLDER);
+    let mirror = (shared.is_dir() || std::fs::create_dir_all(shared).is_ok()).then(|| {
+        let _ = std::fs::rename(shared.join("OpenXIII.log"), shared.join("OpenXIII-previous.log"));
+        shared.join("OpenXIII.log")
+    });
+    super::android_log::redirect(&log_dir.join("OpenXIII.log"), mirror.as_deref(), timed);
     std::env::set_var("APPDATA", &data_value);
     ffmpeg_from_apk();
     #[cfg(feature = "mods")]

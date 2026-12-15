@@ -241,7 +241,7 @@ pub fn graphics_enhanced_local() -> bool {
     graphics::local()
 }
 
-/// The host's graphics preference for the simulation, including menus between steps.
+/// The host's graphics preference, for what a session's steps compute.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionGraphics {
     /// The host's Graphics is not Original.
@@ -719,12 +719,21 @@ impl Vm {
     /// [`graphics_enhanced`] and the Enhancements in use brought to the ini (read by the display
     /// before each frame).
     pub fn refresh_graphics(&mut self) {
+        // This machine's own settings, also from a page of the other machine's player.
+        let kept = self.lockstep.as_mut().map(|l| (l.page_rank.take(), l.page_owner.take()));
+        self.refresh_graphics_own();
+        if let (Some(l), Some(kept)) = (self.lockstep.as_mut(), kept) {
+            (l.page_rank, l.page_owner) = kept;
+        }
+    }
+
+    fn refresh_graphics_own(&mut self) {
         let mode = self.graphics_mode();
         let mut values = self.graphics_enhancements();
         let mut improved = mode.improved();
         // While the Video page (or its Enhancements page) is open, the menus keep the layout they
         // were opened with: a page measures its boxes once, when it is made.
-        if let Some((held_improved, held_scaled)) = self.video_layout_hold() {
+        if let Some((held_improved, held_scaled)) = self.video_layout_hold().filter(|_| !self.video_held_page_foreign()) {
             improved = held_improved;
             values.menus_scaled = held_scaled;
         }
@@ -739,6 +748,9 @@ impl Vm {
     }
 
     pub(crate) fn profile_vsync(&mut self, enhanced: bool) -> VsyncMode {
+        if let Some(m) = self.video_page_machine() {
+            return m.vsync_of(enhanced);
+        }
         let (section, key) = graphics::vsync_ini(enhanced);
         let v = self.config.as_mut().and_then(|c| c.get_string(section, key, FILE));
         if key != KEY_ORIGINAL_VSYNC {
@@ -768,7 +780,11 @@ impl Vm {
 
     /// [`vsync_mode`] brought to the ini's key (read by the display before each frame).
     pub fn refresh_vsync(&mut self) {
+        let kept = self.lockstep.as_mut().map(|l| (l.page_rank.take(), l.page_owner.take()));
         let mode = self.vsync_setting();
+        if let (Some(l), Some(kept)) = (self.lockstep.as_mut(), kept) {
+            (l.page_rank, l.page_owner) = kept;
+        }
         store_vsync(mode);
     }
 
@@ -790,6 +806,9 @@ impl Vm {
     /// in `display_modes`. With Graphics: Original the menu keeps the original's 4:3 ones
     /// ([`original_resolutions`], video_menu.rs).
     pub fn menu_resolutions(&self) -> Vec<(u32, u32)> {
+        if let Some(m) = self.video_page_machine() {
+            return up_to_native(screen_resolutions(&m.display_modes), m.native);
+        }
         up_to_native(screen_resolutions(&self.display_modes), self.screen_native)
     }
 
@@ -822,12 +841,15 @@ impl Vm {
 
     /// FullscreenMode=Borderless in [OpenXIII.Video], whatever Graphics.
     pub(crate) fn borderless_key(&mut self) -> bool {
+        if let Some(m) = self.video_page_machine() {
+            return m.borderless;
+        }
         self.video_ini(KEY_FULLSCREEN_MODE).and_then(|s| FullscreenMode::parse(&s)) == Some(FullscreenMode::Borderless)
     }
 
     /// The mode the window is in now.
     pub fn current_fullscreen_mode(&mut self) -> FullscreenMode {
-        if !self.fullscreen {
+        if !self.video_page_machine().map_or(self.fullscreen, |m| m.fullscreen) {
             FullscreenMode::Windowed
         } else if self.borderless_fullscreen() {
             FullscreenMode::Borderless
@@ -839,7 +861,7 @@ impl Vm {
     /// The Display mode line's value (a line of Graphics: Enhanced only): the window's mode with
     /// Enhanced, a Borderless key staying Borderless while Original runs it exclusive.
     pub fn menu_fullscreen_mode(&mut self) -> FullscreenMode {
-        if !self.fullscreen {
+        if !self.video_page_machine().map_or(self.fullscreen, |m| m.fullscreen) {
             FullscreenMode::Windowed
         } else if self.borderless_key() {
             FullscreenMode::Borderless
@@ -861,22 +883,32 @@ pub fn original_fullscreen_size(display_modes: &[(u32, u32, u32)], size: (u32, u
 mod tests {
     use super::*;
 
-    /// Lockstep co-op: in a session the game's Graphics is the host's, between steps too (the HUD
-    /// and menus drawn, laid out with it), while the renderer's quality keeps this machine's; out
-    /// of a session, this machine's.
+    /// Lockstep co-op: during a session's steps the game's graphics are one fixed setting
+    /// (Enhanced, the host's story recaps), whatever the host's (what the game computes is the
+    /// same on every machine and costs the same); between steps (drawing, shadows) and out of
+    /// a session, this machine's own: each player keeps their own profile.
     #[cfg(feature = "improved")]
     #[test]
-    fn session_graphics_is_the_hosts_between_steps() {
+    fn session_graphics_is_the_hosts_in_steps_only() {
         let mine = ENHANCED.load(std::sync::atomic::Ordering::Relaxed);
         set_graphics_enhanced(false);
-        let shared = SessionGraphics { host: Some(true), host_enhancements: None, in_step: false };
-        let (game, local) = (shared.enhanced(), graphics_enhanced_local());
+        let between = SessionGraphics { host: Some(true), host_enhancements: None, in_step: false };
+        let in_step = SessionGraphics { in_step: true, ..between };
+        let (drawn, game, local) = (between.enhanced(), in_step.enhanced(), graphics_enhanced_local());
         let after = graphics_enhanced();
         set_graphics_enhanced(mine);
         {
-            assert!(game, "the host's Enhanced between steps");
+            assert!(game, "the host's Enhanced in a step");
+            assert!(!drawn, "this machine's Original between steps");
             assert!(!local, "this machine's Original for its renderer");
             assert!(!after, "no session: this machine's");
+            // The host on Original, with the story recaps: the steps still compute Enhanced.
+            let mut host = crate::enhancements::Enhancements::ORIGINAL;
+            host.story_recaps = true;
+            let original = SessionGraphics { host: Some(false), host_enhancements: Some(host.pack()), in_step: true };
+            let fixed = crate::enhancements::Enhancements { story_recaps: true, ..crate::enhancements::Enhancements::enhanced() };
+            assert!(original.enhanced(), "Enhanced in a step whatever the host's");
+            assert_eq!(original.enhancements(), fixed, "the fixed Enhancements, the host's recaps");
         }
     }
 

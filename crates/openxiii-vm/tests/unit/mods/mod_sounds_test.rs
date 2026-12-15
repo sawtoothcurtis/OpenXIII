@@ -231,8 +231,17 @@ fn sounds_of_the_classes_a_mod_brings() {
             assert!(loaded(&mut vm, &s), "{class}: {s} not loaded\n{messages}");
         }
     }
-    // The rifle's shot comes with its bank (named after the class that names it first).
-    assert!(messages.contains("sound bank Hual04a loaded for XIII.FusilSnipe"), "{messages}");
+    // The rifle's shot comes from its bank (named after the class that names it first): that
+    // sound and what it uses only, not the whole bank (Hual04a holds hundreds of resources; a
+    // whole bank per weapon or co-op voice was some 360 MB of samples on a phone, which
+    // Android closed).
+    assert!(messages.contains("sound bank Hual04a: ") && messages.contains("objects loaded for XIII.FusilSnipe"), "{messages}");
+    let (resources, waves) = {
+        let hx = vm.audio.as_ref().unwrap();
+        let b = hx.engine.banks.iter().find(|b| b.0.eq_ignore_ascii_case("Hual04a")).expect("Hual04a loaded");
+        (b.1.len(), b.2.len())
+    };
+    assert!(resources + waves <= 40, "Hual04a: {resources} resources and {waves} waves loaded for a few weapon sounds");
     // A pickup's respawn sound is only heard in multiplayer: no bank for it in solo.
     assert!(!messages.contains("hRespawnSound"), "{messages}");
 

@@ -26,8 +26,17 @@ public final class NativeInput {
     /** Opens the game's console, as the PC's console key does (nothing if it is open). */
     public static native void openConsole();
 
+    /** Network co-op, over the menus: the two players can write to each other. */
+    public static native boolean lobbyChat();
+
     /** Empties the console's line and closes the console. */
     public static native void closeConsole();
+
+    /**
+     * The open chat line said to the team ("TeamSay ") or to everyone ("Say "), what was typed
+     * after the prefix kept (nothing for another console line).
+     */
+    public static native void chatTeam(boolean team);
 
     /** True while the game's console types a line. */
     public static native boolean consoleTyping();
@@ -55,6 +64,18 @@ public final class NativeInput {
      * of a new version), -1 once the game shows its own image.
      */
     public static native int loading();
+
+    /**
+     * The local player's game: 0 not multiplayer (solo, co-op, menus), 1 multiplayer, 2
+     * multiplayer in teams.
+     */
+    public static native int multiplayer();
+
+    /** The Scores button: shows the scoreboard, or hides it when shown (the HUD's ShowScores). */
+    public static native void showScores();
+
+    /** True while the local player's scoreboard is shown (multiplayer). */
+    public static native boolean scoresShown();
 
     /** True when the game captures the mouse (playing); false in the menus and while loading. */
     public static native boolean captured();
@@ -140,4 +161,7 @@ public final class NativeInput {
      * of the chosen folder's one .iso disc image, or -1.
      */
     public static native void pickedFolderEnd(boolean chosen, int image);
+
+    /** The system asked to trim memory (onTrimMemory level): the game notes it in its log. */
+    public static native void trimMemory(int level);
 }

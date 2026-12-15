@@ -807,14 +807,14 @@ pub struct Follow {
     pub frames: std::collections::VecDeque<[f32; 2]>,
     /// Fraction of an output frame left from the last advance.
     carry: f64,
-    /// Output side only (what the speakers get, never read by the game): read position between
-    /// the first two frames, the output waiting for the frames to reach [`FOLLOW_TARGET`] again
-    /// (at the start, or after running dry), and the gain of the short fade back in.
-    out_pos: f64,
+    /// Output side only (what the speakers get, never read by the game): the output waiting for
+    /// the frames to reach [`FOLLOW_TARGET`] again (at the start, or after running dry), the gain
+    /// of the short fade back in, and the frames played since the last `splice`.
+    since_splice: usize,
     starved: bool,
     played: bool,
     fade: f32,
-    /// Frames kept ahead, smoothed (the reading speed follows it).
+    /// Frames kept ahead, smoothed (the splices follow it).
     level: f64,
 }
 
@@ -826,6 +826,11 @@ const FOLLOW_MAX: usize = 24_000;
 /// shorter than this (the other machine's commands a little late on a Wi-Fi link) is not heard,
 /// since the steps that catch up afterwards give the missing frames back.
 const FOLLOW_TARGET: usize = 8_820;
+
+/// Frames of a segment played twice or left out by a follow-mode output (23 ms at 44.1 kHz), and
+/// the least frames played between two such splices (100 ms).
+const SPLICE: usize = 1_024;
+const SPLICE_GAP: usize = 4_410;
 
 /// Times a follow-mode output ran dry, and frames it played as silence meanwhile.
 static FOLLOW_DRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -846,15 +851,15 @@ fn follow_direct() -> bool {
 
 impl Follow {
     fn new(rate: u32) -> Follow {
-        Follow { rate, frames: std::collections::VecDeque::new(), carry: 0.0, out_pos: 0.0, starved: true, played: false, fade: 1.0, level: 0.0 }
+        Follow { rate, frames: std::collections::VecDeque::new(), carry: 0.0, since_splice: 0, starved: true, played: false, fade: 1.0, level: 0.0 }
     }
 
     /// Real output of a follow-mode channel: `frames` frames read from the frames the game
-    /// passed over, a little behind them. The reading speed bends (8 % slower, 5 % faster at most)
-    /// to keep about [`FOLLOW_TARGET`] frames ahead; running dry, the output waits for that many
-    /// again and fades back in. `draining`: the channel no longer produces (its tail is played
-    /// without waiting). Output only: the game's cursor, halves and events are moved by
-    /// `advance`, whatever is read here.
+    /// passed over, a little behind them, always at their own speed (the pitch never changes).
+    /// To keep about [`FOLLOW_TARGET`] frames ahead, a short segment is played twice or left out,
+    /// crossfaded (`splice`); running dry, the output waits for half that many again and fades
+    /// back in. `draining`: the channel no longer produces (its tail is played without waiting).
+    /// Output only: the game's cursor, halves and events are moved by `advance`, whatever is read here.
     fn render(&mut self, out: &mut Vec<[f32; 2]>, frames: usize, draining: bool) {
         if follow_direct() {
             for _ in 0..frames {
@@ -874,15 +879,22 @@ impl Follow {
             self.fade = 0.0;
         }
         let len = self.frames.len();
-        // The reading speed follows the frames kept ahead, smoothed over about a third of a
-        // second (the game gives them by frames, a slow machine's frames are long): a session
-        // that runs a little slower than 60 steps a second (a slow machine) is played a little
-        // slower, instead of running dry again and again.
+        // Frames kept ahead, smoothed over about a third of a second (the game gives them by
+        // frames, a slow machine's frames are long).
         self.level = if self.played { self.level + (len as f64 - self.level) * 0.02 } else { len as f64 };
-        let ratio = (1.0 + (self.level - FOLLOW_TARGET as f64) / FOLLOW_TARGET as f64 * 0.1).clamp(0.92, 1.05);
+        if self.played && !self.starved && !draining && self.since_splice >= SPLICE_GAP {
+            // A session a little slower than 60 steps a second (a slow machine) gets segments
+            // played twice rather than running dry again and again; a little faster, segments left out.
+            if self.level < FOLLOW_TARGET as f64 * 0.6 && len >= 2 * SPLICE {
+                self.splice(true);
+            } else if self.level > FOLLOW_TARGET as f64 * 1.6 && len >= 2 * SPLICE + FOLLOW_TARGET {
+                self.splice(false);
+            }
+        }
         for _ in 0..frames {
+            self.since_splice = self.since_splice.saturating_add(1);
             if self.starved {
-                // (Back after running dry: half the target is enough, the speed rebuilds the rest.)
+                // (Back after running dry: half the target is enough, the splices rebuild the rest.)
                 let enough = if self.played { FOLLOW_TARGET / 2 } else { FOLLOW_TARGET };
                 if self.frames.len() >= enough || (draining && !self.frames.is_empty()) {
                     self.starved = false;
@@ -895,27 +907,48 @@ impl Follow {
                     continue;
                 }
             }
-            if self.frames.len() < 2 {
-                out.push(self.frames.pop_front().map_or([0.0, 0.0], |s| [s[0] * self.fade, s[1] * self.fade]));
-                self.out_pos = 0.0;
+            let Some(a) = self.frames.pop_front() else {
+                out.push([0.0, 0.0]);
                 self.starved = true;
                 if !draining {
                     FOLLOW_DRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 continue;
-            }
-            let (a, b) = (self.frames[0], self.frames[1]);
-            let t = self.out_pos as f32;
-            out.push([(a[0] + (b[0] - a[0]) * t) * self.fade, (a[1] + (b[1] - a[1]) * t) * self.fade]);
+            };
+            out.push([a[0] * self.fade, a[1] * self.fade]);
             self.played = true;
             // 5 ms back to full volume after a dry spell or a jump.
             self.fade = (self.fade + 1.0 / 220.0).min(1.0);
-            self.out_pos += ratio;
-            while self.out_pos >= 1.0 && !self.frames.is_empty() {
-                self.frames.pop_front();
-                self.out_pos -= 1.0;
-            }
         }
+    }
+
+    /// The next [`SPLICE`] frames played twice (`longer`) or left out, without changing the
+    /// speed: with A and B the next two segments, A B becomes A (B→A) B or (A→B), where (X→Y)
+    /// fades X out and Y in (equal power), so each seam joins frames that follow each other.
+    fn splice(&mut self, longer: bool) {
+        let a: Vec<[f32; 2]> = self.frames.drain(..SPLICE).collect();
+        let b: Vec<[f32; 2]> = self.frames.iter().take(SPLICE).copied().collect();
+        let mix = |x: &[[f32; 2]], y: &[[f32; 2]]| -> Vec<[f32; 2]> {
+            (0..SPLICE)
+                .map(|k| {
+                    let w = (k as f32 + 0.5) / SPLICE as f32 * std::f32::consts::FRAC_PI_2;
+                    let (gx, gy) = (w.cos(), w.sin());
+                    [x[k][0] * gx + y[k][0] * gy, x[k][1] * gx + y[k][1] * gy]
+                })
+                .collect()
+        };
+        let head = if longer {
+            let mut h = a.clone();
+            h.extend(mix(&b, &a));
+            h
+        } else {
+            self.frames.drain(..SPLICE);
+            mix(&a, &b)
+        };
+        for s in head.into_iter().rev() {
+            self.frames.push_front(s);
+        }
+        self.since_splice = 0;
     }
 }
 
@@ -934,6 +967,8 @@ pub struct Ds8Stream {
     pub volume: f32,
     pub pitch: f32,
     pub pan: f32,
+    /// Network co-op, output only: this machine's own player's differences (`Voice::local`).
+    pub local: Option<[f32; 2]>,
     /// Wave sample rate.
     pub rate: u32,
     pub channels: usize,
@@ -976,6 +1011,7 @@ impl Ds8Stream {
             volume: 1.0,
             pitch: 1.0,
             pan: 0.5,
+            local: None,
             rate,
             channels: ch,
             buffer: vec![0; 2 * HALF * ch],
@@ -2454,13 +2490,14 @@ impl Engine {
         for &o in &objs {
             let Some(v) = self.wave_obj(o).and_then(|w| w.voice) else { continue };
             let Some(x) = self.voices.get(v as usize).and_then(|x| x.as_ref()) else { continue };
-            let (gain, pitch, pan) = (x.gain, x.pitch, x.pan);
+            let (gain, pitch, pan, local) = (x.gain, x.pitch, x.pan, x.local);
             if let Some(h) = self.stream(o).and_then(|s| s.shared.clone()) {
                 if let Ok(mut s) = h.lock() {
                     if s.chan.source {
                         s.chan.volume = gain;
                         s.chan.pitch = pitch;
                         s.chan.pan = pan;
+                        s.chan.local = local;
                     }
                 }
             }
@@ -2573,6 +2610,58 @@ pub fn frequency_ds(rate: u32, pitch: f32) -> u32 {
 #[cfg(test)]
 mod follow_tests {
     use super::*;
+
+    /// Follow mode's output never changes the speed of the sound (the music was heard lower, as
+    /// slowed down, when the output bent its reading speed): a session 4 % slower than real time
+    /// (a slow machine) is played at its own pitch, every frame one after the other except in the
+    /// crossfades of the segments played twice, and without running dry. The frames are a ramp
+    /// (frame n = n), so a speed of exactly 1 shows as a step of exactly 1.
+    /// Negative control: without the splices (`with_splices` false), the output runs dry.
+    #[test]
+    fn a_slow_session_keeps_its_pitch() {
+        fn run(with_splices: bool) -> (usize, usize, usize) {
+            let mut f = Follow::new(44_100);
+            let mut out = Vec::new();
+            let mut made = 0usize;
+            let (mut steps, mut other, mut silent) = (0usize, 0usize, 0usize);
+            let mut last: Option<f32> = None;
+            let mut t = 0.0f64;
+            while t < 20.0 {
+                let due = (t * 44_100.0 * 0.96) as usize + 735;
+                while made < due {
+                    for _ in 0..735 {
+                        let v = (made % 1_000_000 + 1) as f32;
+                        f.frames.push_back([v, v]);
+                        made += 1;
+                    }
+                }
+                out.clear();
+                if !with_splices {
+                    f.since_splice = 0;
+                }
+                f.render(&mut out, 256, false);
+                for s in &out {
+                    if s == &[0.0, 0.0] {
+                        silent += usize::from(last.is_some());
+                        continue;
+                    }
+                    if let Some(l) = last {
+                        if t > 1.0 && f.fade >= 1.0 {
+                            if s[0] - l == 1.0 { steps += 1 } else { other += 1 }
+                        }
+                    }
+                    last = Some(s[0]);
+                }
+                t += 256.0 / 44_100.0;
+            }
+            (steps, other, silent)
+        }
+        let (steps, other, silent) = run(true);
+        assert_eq!(silent, 0, "ran dry");
+        assert!(other * 100 < (steps + other) * 6, "{other} frames out of {} not at speed 1", steps + other);
+        let (_, _, silent) = run(false);
+        assert!(silent > 0, "without the splices the output did not run dry");
+    }
 
     /// Follow mode's output: the game's frames come by steps of 735 (1/60 s), the output reads
     /// blocks of 256. A hold of the steps shorter than the frames kept ahead (50 ms, then the

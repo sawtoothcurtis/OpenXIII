@@ -496,10 +496,31 @@ const OUTLINE_PUSH: &str = "        wp = wp + (pu.l2w * vec4<f32>(normalize(n) *
 pub fn main_shader() -> std::borrow::Cow<'static, str> {
     #[cfg(feature = "mods")]
     {
-        return SHADER.replacen(OUTLINE_PUSH, "        if (dot(n, n) > 1.0e-4) { wp = wp + (pu.l2w * vec4<f32>(normalize(n) * pu.c4.w, 0.0)).xyz; }", 1).into();
+        return for_opengl(SHADER.replacen(OUTLINE_PUSH, "        if (dot(n, n) > 1.0e-4) { wp = wp + (pu.l2w * vec4<f32>(normalize(n) * pu.c4.w, 0.0)).xyz; }", 1).into());
     }
     #[allow(unreachable_code)]
-    SHADER.into()
+    for_opengl(SHADER.into())
+}
+
+/// The sharp read of large pictures (`sample_fine`) asks the texture its mip level count and the
+/// size of a level. OpenGL ES shaders cannot ask the count (no textureQueryLevels): there, and only
+/// there, the count and sizes are those of a full mip chain from the base size. Other APIs keep
+/// the shader as written.
+const FINE_LEVELS: &str = "    let last = f32(textureNumLevels(t0) - 1u);";
+const FINE_LEVELS_GLES: &str = "    let last = floor(log2(max(dims0.x, dims0.y)));";
+const FINE_SIZE: &str = "    let dims = vec2<f32>(textureDimensions(t0, u32(lvl)));";
+const FINE_SIZE_GLES: &str = "    let dims = max(floor(dims0 / exp2(lvl)), vec2<f32>(1.0));";
+
+/// Only OpenGL ES on Android needs the variant: desktop OpenGL keeps the shader as it was.
+pub fn for_opengl(source: std::borrow::Cow<'static, str>) -> std::borrow::Cow<'static, str> {
+    shader_for(source, cfg!(target_os = "android") && crate::renderer::opengl_device())
+}
+
+fn shader_for(source: std::borrow::Cow<'static, str>, opengl: bool) -> std::borrow::Cow<'static, str> {
+    if !opengl || !source.contains(FINE_LEVELS) {
+        return source;
+    }
+    source.replace(FINE_LEVELS, FINE_LEVELS_GLES).replace(FINE_SIZE, FINE_SIZE_GLES).into()
 }
 
 pub const IMPACT_SHADER: &str = r#"
@@ -1392,6 +1413,37 @@ pub fn address(a: u32) -> wgpu::AddressMode {
         1 => wgpu::AddressMode::Repeat,
         2 => wgpu::AddressMode::MirrorRepeat,
         _ => wgpu::AddressMode::ClampToEdge,
+    }
+}
+
+#[cfg(test)]
+mod opengl_shaders {
+    use std::borrow::Cow;
+
+    /// Other APIs than OpenGL keep every shader exactly as written.
+    #[test]
+    fn other_apis_unchanged() {
+        for s in [super::SHADER, super::IMPACT_SHADER] {
+            let kept = super::shader_for(Cow::Borrowed(s), false);
+            assert!(matches!(kept, Cow::Borrowed(_)) && kept == s);
+        }
+    }
+
+    /// OpenGL ES: no textureNumLevels left, the fine read's two lines replaced, valid WGSL.
+    #[test]
+    fn opengl_variant_valid() {
+        for s in [super::SHADER, super::IMPACT_SHADER] {
+            assert_eq!(s.matches(super::FINE_LEVELS).count(), 1);
+            assert_eq!(s.matches(super::FINE_SIZE).count(), 1);
+            let gl = super::shader_for(Cow::Borrowed(s), true);
+            assert!(!gl.contains("textureNumLevels"));
+            assert_eq!(gl.matches(super::FINE_LEVELS_GLES).count(), 1);
+            assert_eq!(gl.matches(super::FINE_SIZE_GLES).count(), 1);
+            let module = wgpu::naga::front::wgsl::parse_str(&gl).expect("valid WGSL");
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+                .validate(&module)
+                .expect("valid module");
+        }
     }
 }
 
