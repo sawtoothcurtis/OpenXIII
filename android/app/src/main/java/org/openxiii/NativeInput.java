@@ -60,6 +60,12 @@ public final class NativeInput {
     public static native void touch(int action, int id, float x, float y);
 
     /**
+     * The phone turned (GyroAim): yaw to the right and pitch downwards, in radians. The game turns
+     * the view by them while playing, and ignores them in the menus.
+     */
+    public static native void gyro(float yaw, float pitch);
+
+    /**
      * Startup: -2 while the game loads, 0 to 100 while it makes the menus' pictures (first launch
      * of a new version), -1 once the game shows its own image.
      */

@@ -29,6 +29,8 @@ public final class TouchLayout {
     public static final float MAX_OPACITY = 1.0f;
     public static final float MIN_LOOK_SPEED = 0.25f;
     public static final float MAX_LOOK_SPEED = 3.0f;
+    public static final float MIN_GYRO_SPEED = 0.25f;
+    public static final float MAX_GYRO_SPEED = 3.0f;
 
     private static final String PREFS = "openxiii_touch";
     private static final String KEY_LAYOUT = "layout";
@@ -120,6 +122,10 @@ public final class TouchLayout {
     public float opacity = MIN_OPACITY;
     /** Camera speed of a finger sliding on the screen (1 = default). */
     public float lookSpeed = 1f;
+    /** Moving the phone aims (GyroAim). Off by default: the gyroscope is not even read. */
+    public boolean gyroAim = false;
+    /** Camera speed of the gyroscope (1 = the view turns by the phone's own angle). */
+    public float gyroSpeed = 1f;
     /** Invincible player (the game's God cheat), for testing levels. */
     public boolean godMode = false;
     /** Move speed multiplier (1, 2 or 3) and infinite ammo, for testing levels. */
@@ -175,6 +181,8 @@ public final class TouchLayout {
             o.put("version", VERSION);
             o.put("opacity", (double) opacity);
             o.put("lookSpeed", (double) lookSpeed);
+            o.put("gyroAim", gyroAim);
+            o.put("gyroSpeed", (double) gyroSpeed);
             o.put("godMode", godMode);
             o.put("moveSpeed", moveSpeed);
             o.put("infiniteAmmo", infiniteAmmo);
@@ -208,6 +216,8 @@ public final class TouchLayout {
             TouchLayout l = new TouchLayout();
             l.opacity = clamp((float) o.optDouble("opacity", l.opacity), MIN_OPACITY, MAX_OPACITY);
             l.lookSpeed = clamp((float) o.optDouble("lookSpeed", l.lookSpeed), MIN_LOOK_SPEED, MAX_LOOK_SPEED);
+            l.gyroAim = o.optBoolean("gyroAim", l.gyroAim);
+            l.gyroSpeed = clamp((float) o.optDouble("gyroSpeed", l.gyroSpeed), MIN_GYRO_SPEED, MAX_GYRO_SPEED);
             l.godMode = o.optBoolean("godMode", l.godMode);
             l.moveSpeed = Math.max(1, Math.min(3, o.optInt("moveSpeed", l.moveSpeed)));
             l.infiniteAmmo = o.optBoolean("infiniteAmmo", l.infiniteAmmo);

@@ -3,14 +3,15 @@
 //!
 //! The Java launcher has already chosen the original game folder on the phone and written it to
 //! <filesDir>/OpenXIII/OpenXIII.ini (GameDir=…), like XIII.exe's launcher in
-//! %APPDATA%\OpenXIII: APPDATA is therefore the app's filesDir, where the player's saves
-//! and ini files also go (launcher.rs).
+//! %APPDATA%\OpenXIII: APPDATA is therefore the app's filesDir (launcher.rs). The player's
+//! saves and ini files are in the OpenXIII folder of shared storage (shared_saves.rs).
 
 use winit::event_loop::EventLoop;
 use winit::platform::android::activity::AndroidApp;
 use winit::platform::android::EventLoopBuilderExtAndroid;
 
-/// The OpenXIII folder of shared storage, where the Mods folder is (LauncherActivity).
+/// The OpenXIII folder of shared storage, where the Mods folder (LauncherActivity) and the
+/// player's saves are.
 const SHARED_FOLDER: &str = "/storage/emulated/0/OpenXIII";
 
 #[no_mangle]
@@ -31,6 +32,10 @@ fn android_main(app: AndroidApp) {
     });
     super::android_log::redirect(&log_dir.join("OpenXIII.log"), mirror.as_deref(), timed);
     std::env::set_var("APPDATA", &data_value);
+    let private = data_value.join("OpenXIII");
+    let saves = super::shared_saves::choose(&private, shared, &private.join("saves-in-shared-folder"));
+    println!("OpenXIII: saves in {}", saves.join("save").display());
+    super::launcher::set_folder_saves(saves);
     ffmpeg_from_apk();
     #[cfg(feature = "mods")]
     mods_folder_from_launcher(&data_value);

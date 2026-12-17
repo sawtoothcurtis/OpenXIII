@@ -49,8 +49,9 @@ compatibility settings. The first time, select your original game's folder.
 their own copy of the game, on the same network or VPN. One player picks Co-op > Host LAN game, the other
 Co-op > Join LAN game.
 
-Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or the app's storage (Android). The game checks for
-updates at startup; on Windows, "Download and install" installs the new release and restarts the game.
+Settings and saves are in `%APPDATA%\OpenXIII` (Windows) or in `OpenXIII/save` on the phone's internal storage
+(Android). The game checks for updates at startup; on Windows, "Download and install" installs the new release
+and restarts the game. On Android, install a new version over the old one, without uninstalling it first.
 
 ## Modding tools
 

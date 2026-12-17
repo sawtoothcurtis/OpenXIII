@@ -22,6 +22,8 @@ enum Input {
     Wheel(i32),
     Stick(usize, f32, f32),
     Finger(i32, i32, f32, f32),
+    /// The phone turned (GyroAim.java): yaw to the right and pitch downwards, in radians.
+    Gyro(f32, f32),
     /// Aim assist (iAutoAimMode) turned on or off from the controls panel.
     Aim(bool),
     /// Invincibility (the player's bGodMode, like the God cheat) from the controls panel.
@@ -78,6 +80,13 @@ pub extern "system" fn Java_org_openxiii_NativeInput_stick(_env: *mut c_void, _c
 #[no_mangle]
 pub extern "system" fn Java_org_openxiii_NativeInput_touch(_env: *mut c_void, _cls: *mut c_void, action: i32, id: i32, x: f32, y: f32) {
     push_value(Input::Finger(action, id, x, y));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_openxiii_NativeInput_gyro(_env: *mut c_void, _cls: *mut c_void, yaw: f32, pitch: f32) {
+    if yaw.is_finite() && pitch.is_finite() {
+        push_value(Input::Gyro(yaw, pitch));
+    }
 }
 
 #[no_mangle]
@@ -436,6 +445,8 @@ pub struct TouchControls {
     /// The Edit panel's aim assist switch changed: the profile's configuration is to be written
     /// (USaveGameDevice RequestWriteUserConfig) once the save device is free.
     aim_save: bool,
+    /// When the inputs were last applied (gyro_aim.rs: the phone's turns during a load are dropped).
+    applied: Option<std::time::Instant>,
     /// Testing (variables read by android.rs): start time and last time seen.
     test_start: Option<std::time::Instant>,
     test_before: f32,
@@ -543,7 +554,8 @@ impl super::App {
         self.touch_controls.menu = menu.map(|m| m.0);
         let capture = self.game.as_ref().is_some_and(|g| g.vm.win_input.capture != 0);
         // Nor are there game controls over the co-op lobby, which is no page of the game.
-        CAPTURE.store(capture && menu.is_none() && !self.lobby_open(), Ordering::Relaxed);
+        let playing = capture && menu.is_none() && !self.lobby_open();
+        CAPTURE.store(playing, Ordering::Relaxed);
         let field = menu.and_then(|m| self.game.as_ref().and_then(|g| g.vm.menu_text_field(m.0)));
         if let Ok(mut f) = TEXT_FIELD.lock() {
             *f = field;
@@ -608,8 +620,11 @@ impl super::App {
             }
         }
         self.follow_image_resize();
+        let gap = self.touch_controls.applied.replace(std::time::Instant::now()).map(|t| t.elapsed()).unwrap_or_default();
+        let mut turns: Vec<(f32, f32)> = Vec::new();
         for e in inputs {
             match e {
+                Input::Gyro(yaw, pitch) => turns.push((yaw, pitch)),
                 // Android Back over an open "Select level": back in the menu, not in the game below.
                 // Android Back over the open Mods page (improved build): closes it.
                 Input::Key(0x1B, down) if self.mods_touch_back(down) => {}
@@ -677,6 +692,9 @@ impl super::App {
                     self.finger(action, id, x, y, menu.is_some(), capture);
                 }
             }
+        }
+        if let Some((dx, dy)) = super::gyro_aim::mouse_counts(&turns, playing, gap) {
+            self.mouse_relative(dx, dy);
         }
         if let Some((_, mx, my, sens)) = menu {
             self.cursor_to_finger(mx, my, sens);

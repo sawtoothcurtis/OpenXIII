@@ -60,6 +60,9 @@ public final class TouchControls extends FrameLayout {
     }
 
     private TouchLayout layout;
+    private final GyroAim gyro;
+    /** The game is on the screen (GameActivityXiii): the gyroscope may be read. */
+    private boolean gyroAllowed;
     private final float density;
     private boolean shown = true;
     private boolean editing;
@@ -91,9 +94,9 @@ public final class TouchControls extends FrameLayout {
     private final ScrollView panelScroll;
     private final TextView handleLabel;
     private final Button collapseButton;
-    private final SeekBar sizeBar, opacityBar, lookBar;
-    private final TextView sizeLabel, opacityLabel, lookLabel;
-    private final CheckBox floatingBox, aimBox, tapFireBox, autoAimBox, godBox, ammoBox;
+    private final SeekBar sizeBar, opacityBar, lookBar, gyroBar;
+    private final TextView sizeLabel, opacityLabel, lookLabel, gyroLabel;
+    private final CheckBox floatingBox, aimBox, tapFireBox, gyroBox, autoAimBox, godBox, ammoBox;
     private final Button speedButton;
     private static final float HANDLE_DP = 32f, PANEL_WIDTH_DP = 380f, PANEL_MARGIN_DP = 8f;
     /** Panel place and folded state, kept for the whole session (also across activities). */
@@ -119,6 +122,7 @@ public final class TouchControls extends FrameLayout {
         super(context);
         density = context.getResources().getDisplayMetrics().density;
         layout = TouchLayout.load(context);
+        gyro = new GyroAim(this);
         NativeInput.lookSpeed(layout.lookSpeed);
         NativeInput.setTapFire(layout.tapFire);
         // Without tap fire, the Fire button is the only way to fire: put back if it was hidden.
@@ -217,6 +221,33 @@ public final class TouchControls extends FrameLayout {
             }
         });
         panel.addView(lookBar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)));
+        gyroBox = checkBox("Gyroscope (aim by moving the phone)");
+        gyroBox.setOnCheckedChangeListener((b, on) -> {
+            layout.gyroAim = on;
+            updateGyro();
+        });
+        panel.addView(gyroBox);
+        gyroLabel = label();
+        panel.addView(gyroLabel);
+        gyroBar = new SeekBar(context);
+        gyroBar.setMax(Math.round((TouchLayout.MAX_GYRO_SPEED - TouchLayout.MIN_GYRO_SPEED) * 100));
+        gyroBar.setOnSeekBarChangeListener(new SeekListener() {
+            @Override
+            public void onProgressChanged(SeekBar s, int p, boolean user) {
+                if (user) {
+                    layout.gyroSpeed = TouchLayout.MIN_GYRO_SPEED + p / 100f;
+                    refreshPanel();
+                }
+            }
+        });
+        panel.addView(gyroBar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)));
+        // Greyed on a phone without a gyroscope.
+        if (!gyro.available()) {
+            gyroBox.setEnabled(false);
+            gyroBox.setAlpha(0.5f);
+            gyroLabel.setAlpha(0.5f);
+            gyroBar.setEnabled(false);
+        }
 
         floatingBox = checkBox("Floating move stick (lower left)");
         floatingBox.setOnCheckedChangeListener((b, on) -> {
@@ -1029,6 +1060,17 @@ public final class TouchControls extends FrameLayout {
         });
     }
 
+    /** The game comes to the screen or leaves it: the gyroscope is read only while it is there. */
+    void setGyroAllowed(boolean allowed) {
+        gyroAllowed = allowed;
+        updateGyro();
+    }
+
+    private void updateGyro() {
+        gyro.setSpeed(layout.gyroSpeed);
+        gyro.run(layout.gyroAim && gyroAllowed);
+    }
+
     private void refreshPanel() {
         if (selected != null) {
             sizeLabel.setText("Size of " + selected.kind.label + ": " + Math.round(selected.scale * 100) + "%  (or pinch)");
@@ -1046,6 +1088,10 @@ public final class TouchControls extends FrameLayout {
         floatingBox.setChecked(layout.floatingStick);
         aimBox.setChecked(layout.buttonsAim);
         tapFireBox.setChecked(layout.tapFire);
+        gyroBox.setChecked(layout.gyroAim);
+        gyroLabel.setText("Gyroscope speed: " + Math.round(layout.gyroSpeed * 100) + "%");
+        gyroBar.setProgress(Math.round((layout.gyroSpeed - TouchLayout.MIN_GYRO_SPEED) * 100));
+        updateGyro();
         godBox.setChecked(layout.godMode);
         ammoBox.setChecked(layout.infiniteAmmo);
         speedButton.setText("Move speed: x" + layout.moveSpeed + "  (tap to change)");

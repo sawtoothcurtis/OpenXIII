@@ -65,6 +65,10 @@ mod touch_controls;
 mod console_recall;
 #[cfg(any(target_os = "android", test))]
 mod chat_line;
+#[cfg(any(target_os = "android", test))]
+mod shared_saves;
+#[cfg(any(target_os = "android", test))]
+mod gyro_aim;
 mod aim_assist;
 mod cheats;
 #[cfg(target_os = "android")]
@@ -165,7 +169,7 @@ fn parse_args() -> Result<Options, String> {
             // OXIII_WINDOW=1: windowed (testing, LAN launchers); otherwise like StartupFullscreen.
             fullscreen: openxiii_package::env::var_os("OXIII_WINDOW").is_none(),
             standalone: true,
-            save_root: Some(launcher::folder_data()),
+            save_root: Some(launcher::folder_saves()),
         });
     }
     // "Play level" of the original editor (XIIIEd, Editor.dll PLAYMAP): it saves the level as

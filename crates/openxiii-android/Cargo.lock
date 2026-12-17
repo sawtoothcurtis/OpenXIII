@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-assets"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "openxiii-math",
  "openxiii-package",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "openxiii-hx"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "openxiii-assets",
  "openxiii-math",
@@ -1841,14 +1841,14 @@ dependencies = [
 
 [[package]]
 name = "openxiii-math"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "openxiii-mods"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "crc32fast",
  "gltf",
@@ -1863,18 +1863,18 @@ dependencies = [
 
 [[package]]
 name = "openxiii-package"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "openxiii-script"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "openxiii-package",
 ]
 
 [[package]]
 name = "openxiii-vm"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "chrono",
  "flate2",

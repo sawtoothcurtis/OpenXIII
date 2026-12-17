@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// Mark of the playable version (window title, dialog boxes).
 pub const MARK: &str = concat!("OpenXIII ", env!("CARGO_PKG_VERSION"));
 
-/// Folder of OpenXIII's settings and saves.
+/// Folder of OpenXIII's settings and saves (Android: the saves are in [`folder_saves`]).
 pub fn folder_data() -> PathBuf {
     // Linux: ~/.local/share/OpenXIII (XDG_DATA_HOME), unless APPDATA is set.
     #[cfg(target_os = "linux")]
@@ -19,6 +19,24 @@ pub fn folder_data() -> PathBuf {
         }
     }
     openxiii_package::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir()).join("OpenXIII")
+}
+
+/// The folder of shared storage that holds "save" (shared_saves.rs), set at startup.
+#[cfg(target_os = "android")]
+static SAVES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_folder_saves(dir: PathBuf) {
+    let _ = SAVES.set(dir);
+}
+
+/// Folder that holds the player's "save" folder: [`folder_data`], except on Android.
+pub fn folder_saves() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(dir) = SAVES.get() {
+        return dir.clone();
+    }
+    folder_data()
 }
 
 /// Linux: original game folder given as the only argument (game folder, its System or its

@@ -524,6 +524,14 @@ public class GameActivityXiii extends GameActivity {
     protected void onResume() {
         super.onResume();
         stopKeepAlive();
+        if (controls != null) controls.setGyroAllowed(true);
+    }
+
+    /** The gyroscope (Edit panel's option) is read only while the game is on the screen. */
+    @Override
+    protected void onPause() {
+        if (controls != null) controls.setGyroAllowed(false);
+        super.onPause();
     }
 
     private void stopKeepAlive() {
