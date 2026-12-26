@@ -573,15 +573,26 @@ impl Vm {
     /// gamepad's duration (pad_delta). Nothing is added to the key bindings nor written to User.ini;
     /// the joystick path of PlayerInput then applies (look slowed down on a held target, as on
     /// the consoles), where the mouse path does not.
+    ///
+    /// Without the aim acceleration (gamepad_config.rs, `LookTune`): the stick past its round dead
+    /// zone goes through the same bindings, and the controller is noted in `look_direct` for
+    /// DealWithPlayerInputEvent to leave out the acceleration.
     pub(crate) fn look_stick_axes(&mut self, pc: ObjId) {
+        self.look_direct.retain(|&o| o != pc);
         const LOOK: [&str; 2] = ["Axis aTurn SpeedBase=1.0 DeadZone=0.4", "Axis aLookup SpeedBase=1.0 DeadZone=0.4 INVERT=-1"];
         let Some((x, y)) = self.look_stick else { return };
         let Some(sys) = self.input_sys.as_ref().filter(|s| s.pc == pc) else { return };
         let delta = crate::pad::pad_look_delta();
         // Gamepad settings (gamepad_config.rs): look speed as the bindings' SpeedBase, inversion
-        // of the vertical axis. The default (1.0, false) leaves the bindings as they are.
-        let (speed_factor, invert_y) = self.look_stick_tune;
-        let y = if invert_y { -y } else { y };
+        // of the vertical axis, dead zone. The default leaves the bindings as they are.
+        let tune = self.look_stick_tune;
+        let speed_factor = tune.speed;
+        let y = if tune.invert_y { -y } else { y };
+        let (x, y) = if tune.acceleration { (x, y) } else { tune.direct_stick(x, y) };
+        let own_dead_zone = match tune.acceleration {
+            true => (tune.dead_zone != crate::gamepad_config::DEAD_ZONE_GAME).then(|| tune.dead_zone_fraction()),
+            false => Some(0.0),
+        };
         // The console's V axis is up positive: with bInverseLook False (DefUser.ini, the consoles'
         // invert option XIIIMenuAdvancedControlsWindow.InvPadChanged), INVERT=-1 then looks up
         // when the stick is pushed up (measured: fed down positive, the view went the wrong way).
@@ -591,10 +602,13 @@ impl Vm {
             .map(|(text, value)| {
                 let (mut cmds, _) = sys.compile(text, &[], false);
                 for c in cmds.iter_mut() {
-                    if let Cmd::Axis { speed, speed_base, .. } = c {
+                    if let Cmd::Axis { speed, speed_base, dead_zone, .. } = c {
                         *speed = value;
                         if speed_factor != 1.0 {
                             *speed_base *= speed_factor;
+                        }
+                        if let Some(own) = own_dead_zone {
+                            *dead_zone = own;
                         }
                     }
                 }
@@ -604,6 +618,30 @@ impl Vm {
         for cmds in all {
             self.input_run(pc, &cmds, IST_HOLD, delta, 0);
         }
+        if !tune.acceleration && (x != 0.0 || y != 0.0) {
+            self.look_direct.push(pc);
+        }
+    }
+
+    /// How much a held target slows the look down (sideways, up and down), 1 with none: the limits
+    /// XIIIPlayerController.UpdateRotation puts on ViewTurnAcc and ViewUpAcc, for a look stick that
+    /// does not go through them (no aim acceleration).
+    fn held_target_slowdown(&self, pc: ObjId) -> (f32, f32) {
+        let pawn = self.propr(pc, "Pawn").as_object();
+        let Some(pawn) = pawn.filter(|_| self.propr(pc, "bLocked").as_bool()) else { return (1.0, 1.0) };
+        if !self.propr(pc, "bFixedCrosshair").as_bool() {
+            // The script reads its LocalAim before setting it: the lowest limit.
+            return (0.5, 0.5);
+        }
+        let right = crate::ai_natives::axes(self.propr(pc, "Rotation").as_rotator())[1];
+        let aim = self.pv3(pc, "OldAdjustAim");
+        let aside = (aim[0] * right[0] + aim[1] * right[1] + aim[2] * right[2]).abs();
+        let distance = self.propr(pc, "BestTarget").as_object().map_or(0.0, |t| {
+            let (a, b) = (self.pv3(t, "Location"), self.pv3(pawn, "Location"));
+            let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        });
+        ((aside / 0.7 / (distance / 3000.0).clamp(0.1, 1.0)).clamp(0.4, 1.0), 0.5)
     }
 
     fn input_pre_process(&mut self, key: u8, action: u8) -> bool {
@@ -968,6 +1006,14 @@ impl Vm {
         let f = |vm: &Vm, n: &str| vm.propr(pc, n).as_float();
         let fi = |vm: &Vm, n: &str| vm.propr(input, n).as_float();
         let set = |vm: &mut Vm, o: ObjId, n: &str, v: f32| vm.set_prop(o, n, Value::Float(v));
+        // Not in the original PC version: the look axes are a gamepad stick's without the aim
+        // acceleration (`look_stick_axes`). The acceleration's state still advances, for the keys
+        // that turn the view and the weapon sway.
+        let direct = self.look_direct.contains(&pc);
+        if direct {
+            self.look_direct.retain(|&o| o != pc);
+        }
+        let held = if direct { self.held_target_slowdown(pc) } else { (1.0, 1.0) };
         let k = dt * 59.999_996;
         let look_speed = f(self, "fLookSpeed");
         set(self, pc, "aBaseY", k * f(self, "aBaseY"));
@@ -1026,7 +1072,7 @@ impl Vm {
                 }
             }
         }
-        if config == 1 && f(self, "aTurn") != 0.0 && f(self, "aLookUp") != 0.0 {
+        if !direct && config == 1 && f(self, "aTurn") != 0.0 && f(self, "aLookUp") != 0.0 {
             let (turn, up) = (f(self, "aTurn"), f(self, "aLookUp"));
             // appSqrt and the division rounded to 24 bits; power 3 through fyl2x/f2xm1/fscale (in
             // 80 bits) with the intermediate products and addition rounded to 24 bits.
@@ -1080,7 +1126,7 @@ impl Vm {
         set(self, input, "ViewTurnAcc", acc);
         set(self, input, "ViewTurnBoost", boost);
         set(self, input, "WeaponViewTurnAcc", weapon);
-        set(self, pc, "aTurn", (boost + acc) * turn);
+        set(self, pc, "aTurn", if direct { held.0 * turn } else { (boost + acc) * turn });
         // Acceleration of the vertical view (ViewUpAcc).
         let up = f(self, "aLookUp");
         let mut up_acc = fi(self, "ViewUpAcc");
@@ -1106,7 +1152,7 @@ impl Vm {
         }
         set(self, input, "ViewUpAcc", up_acc);
         self.set_prop(input, "iMemaLookUpSign", Value::Int(new_sign));
-        set(self, pc, "aLookUp", up_acc * up);
+        set(self, pc, "aLookUp", if direct { held.1 * up } else { up_acc * up });
         // FMUL qword: exact product by the double constant, rounded once to 24 bits.
         set(self, pc, "aTurn", crate::ai_move::fmul_d(f(self, "aTurn"), 2.42));
         set(self, pc, "aLookUp", crate::ai_move::fmul_d(f(self, "aLookUp"), -2.42));

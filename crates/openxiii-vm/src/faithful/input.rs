@@ -7,6 +7,11 @@ pub(crate) fn console_cheats_allowed(level_allows: bool, _game_on_this_machine: 
     level_allows
 }
 
+/// No aim settings here (the page that sets them is the improved build's): the game's own response.
+pub(crate) fn gamepad_look_tune(tune: crate::gamepad_config::LookTune) -> crate::gamepad_config::LookTune {
+    tune.game_response()
+}
+
 pub(crate) fn movement_keys(x: i32, y: i32) -> [bool; 4] {
     const THRESHOLD: i32 = 11469;
     [y < -THRESHOLD, y > THRESHOLD, x < -THRESHOLD, x > THRESHOLD]

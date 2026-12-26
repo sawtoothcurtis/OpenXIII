@@ -28,6 +28,9 @@ const PICTURE_MIN_SCALE: f32 = 0.85;
 /// Smallest height of the console font's letters, in pixels (below it: the list, then a
 /// smaller list).
 const MIN_LETTERS: f32 = 10.0;
+/// Settings of the "Aiming and vibration" page: vibration, aim assist, inverted look, look speed,
+/// aim acceleration, dead zone.
+pub const ADVANCED_ROWS: usize = 6;
 /// Text scales tried for the list, largest first.
 const LIST_SCALES: [f32; 9] = [1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6];
 
@@ -89,7 +92,7 @@ pub struct Texts {
     pub back: String,
     pub help: String,
     pub advanced_title: String,
-    /// Vibration, aim assist, inverted look, look speed.
+    /// Names of the [`ADVANCED_ROWS`] settings.
     pub advanced_rows: Vec<String>,
     /// Yes / no, the widest values of the advanced rows.
     pub values: Vec<String>,
@@ -130,13 +133,17 @@ pub struct Layout {
     pub back: Rect,
     pub help: Rect,
     pub help_shown: String,
-    /// Advanced page: its box, title tab, the four rows, label x, value centre x, slider ends.
+    /// "Aiming and vibration" page: its box, title tab, the rows, label x and where the longest
+    /// one ends, value centre x, slider ends.
     pub adv_box: Rect,
     pub adv_title: Rect,
     pub adv_rows: Vec<Rect>,
     pub adv_label_x: f32,
+    pub adv_label_end: f32,
     pub adv_value_x: f32,
     pub slider: [f32; 2],
+    /// That page leaves the help line its room (in flat areas its rows take it).
+    pub adv_help: bool,
 }
 
 fn width(r: Rect) -> f32 {
@@ -229,6 +236,16 @@ impl Layout {
                 }
             }
         }
+        if self.adv_help && !self.help_shown.is_empty() {
+            for (name, r) in [("advanced box".to_string(), self.adv_box)].into_iter().chain(self.advanced_boxes()) {
+                if overlap(r, self.help) {
+                    out.push(format!("{name} {r:?} crosses help {:?}", self.help));
+                }
+            }
+        }
+        if self.adv_label_end > self.slider[0] {
+            out.push(format!("advanced labels end at {}, over the values from {}", self.adv_label_end, self.slider[0]));
+        }
         // The title tab of the advanced page sits on its box's top edge, by design.
         for (i, r) in self.adv_rows.iter().enumerate() {
             if !inside(*r, self.adv_box) {
@@ -297,20 +314,22 @@ impl Layout {
             title,
             player,
             rows,
-            advanced: r(150.0, 440.0, 310.0, 468.0),
+            advanced: r(80.0, 440.0, 310.0, 468.0),
             defaults: r(320.0, 440.0, 480.0, 468.0),
             back: r(490.0, 440.0, 616.0, 468.0),
             help,
             help_shown,
-            adv_box: r(140.0, 110.0, 500.0, 330.0),
+            adv_box: r(80.0, 106.0, 560.0, 352.0),
             adv_title: [0.0; 4],
-            adv_rows: (0..4).map(|i| r(160.0, 135.0 + 40.0 * i as f32, 480.0, 165.0 + 40.0 * i as f32)).collect(),
-            adv_label_x: ox + 170.0 * k,
-            adv_value_x: ox + 410.0 * k,
-            slider: [ox + 350.0 * k, ox + 470.0 * k],
+            adv_rows: (0..ADVANCED_ROWS).map(|i| r(96.0, 126.0 + 36.0 * i as f32, 544.0, 156.0 + 36.0 * i as f32)).collect(),
+            adv_label_x: ox + 106.0 * k,
+            adv_label_end: ox + 106.0 * k + t.advanced_rows.iter().map(|x| m(false, x).0 * s).fold(0.0, f32::max),
+            adv_value_x: ox + 445.0 * k,
+            slider: [ox + 385.0 * k, ox + 500.0 * k],
+            adv_help: true,
         };
         let (aw, _) = m(false, &t.advanced_title);
-        l.adv_title = [ox + 110.0 * k, oy + 90.0 * k, ox + 110.0 * k + aw * s + 30.0 * k, oy + 122.0 * k];
+        l.adv_title = [ox + 60.0 * k, oy + 86.0 * k, ox + 60.0 * k + aw * s + 30.0 * k, oy + 118.0 * k];
         Some(l)
     }
 
@@ -327,7 +346,9 @@ impl Layout {
                 }
             }
         }
-        last.unwrap_or_else(|| Layout::list_at(w, h, t, m, LIST_SCALES[LIST_SCALES.len() - 1], false).expect("list layout"))
+        // An area too small for any list (a view of the split screen opening or closing): the
+        // console page, however small.
+        last.or_else(|| Layout::picture(w.max(1.0), h.max(1.0), t, m)).expect("the console page fits any area")
     }
 
     fn list_at(w: f32, h: f32, t: &Texts, m: Measure, s: f32, with_picture: bool) -> Option<Layout> {
@@ -413,24 +434,30 @@ impl Layout {
             let shown = fit(m, true, s, label, width(value) - 8.0 * s);
             rows.push(Row { index: i, name: Some(name), value, shown });
         }
-        // Advanced page: its title tab on the top edge of a box over the middle, four rows.
+        // "Aiming and vibration" page: its title tab on the top edge of a box over the middle, and
+        // its rows. Where they would not have a text line each, they take the help line's room.
         let (aw, _) = m(false, &t.advanced_title);
         let adv_title = [gap * 2.0, top, (gap * 2.0 + aw * s + 24.0 * s).min(player[0] - gap), top + bar];
-        let adv_box = [gap, top + bar / 2.0, w - gap, bot];
         let rows_top = adv_title[3] + gap / 2.0;
-        let adv_pitch = ((bot - gap / 2.0 - rows_top) / 4.0).min(bar + 12.0 * s);
+        let pitch_to = |bot: f32| ((bot - gap / 2.0 - rows_top) / ADVANCED_ROWS as f32).min(bar + 12.0 * s);
+        let adv_help = pitch_to(bot) - 1.0 >= fh * s;
+        let adv_bot = if adv_help { bot } else { bottom[0] - gap };
+        let adv_box = [gap, top + bar / 2.0, w - gap, adv_bot];
+        let adv_pitch = pitch_to(adv_bot);
         let adv_h = (fh * s + 6.0 * s).min(adv_pitch - 1.0);
-        let adv_rows: Vec<Rect> = (0..4).map(|i| [gap * 2.0, rows_top + adv_pitch * i as f32, w - gap * 2.0, rows_top + adv_pitch * i as f32 + adv_h]).collect();
+        let adv_rows: Vec<Rect> = (0..ADVANCED_ROWS).map(|i| [gap * 2.0, rows_top + adv_pitch * i as f32, w - gap * 2.0, rows_top + adv_pitch * i as f32 + adv_h]).collect();
         let longest = t.advanced_rows.iter().map(|x| m(false, x).0 * s).fold(0.0, f32::max);
         let value_w = t.values.iter().map(|x| m(false, x).0 * s).fold(60.0 * s, f32::max) + 60.0 * s;
         let adv_label_x = gap * 3.0;
         let adv_value_x = w - gap * 3.0 - value_w / 2.0;
-        let slider = [adv_value_x - value_w / 2.0, adv_value_x + value_w / 2.0 - 20.0 * s];
-        if adv_h < fh * s || adv_label_x + longest > slider[0] - gap {
+        // Room for "40%" after the slider.
+        let slider = [adv_value_x - value_w / 2.0, adv_value_x + value_w / 2.0 - 34.0 * s];
+        let adv_label_end = adv_label_x + longest;
+        if adv_h < fh * s || adv_label_end > slider[0] - gap {
             return None;
         }
         let page = [0.0, 0.0, w, h];
-        Some(Layout { list: true, small_letters: sh, s, label_s: s, page, picture, title, player, rows, advanced, defaults, back, help, help_shown, adv_box, adv_title, adv_rows, adv_label_x, adv_value_x, slider })
+        Some(Layout { list: true, small_letters: sh, s, label_s: s, page, picture, title, player, rows, advanced, defaults, back, help, help_shown, adv_box, adv_title, adv_rows, adv_label_x, adv_label_end, adv_value_x, slider, adv_help })
     }
 
     /// Height of a box of the advanced page's rows, for the drawing.
@@ -686,13 +713,13 @@ pub(crate) mod tests {
             title: game("XIIIMenuControlsWindow", "TitleText", "Controls"),
             player: format!("{} 4", game("XIIIMenuPlayersSetupClient", "PlayerText", "Player")),
             labels,
-            advanced: game("XIIIMenuControlsWindow", "AdvancedText", "Advanced"),
+            advanced: crate::gamepad_page::aiming_text(lang).to_string(),
             defaults: crate::gamepad_page::defaults_text(lang).to_string(),
             back: format!("{} (B)", game("XIIIWindow", "BackText", "Back").to_uppercase()),
             // The longest help line the page shows (while a button is edited).
             help: crate::gamepad_page::edit_help_text(lang, true).to_string(),
-            advanced_title: game("XIIIMenuAdvancedControlsWindow", "TitleText", "Advanced"),
-            advanced_rows: ["RumbleText", "AutoAimText", "InvPadText"].iter().map(|k| game("XIIIMenuAdvancedControlsWindow", k, k)).chain(std::iter::once(crate::gamepad_page::sensitivity_text(lang).to_string())).collect(),
+            advanced_title: crate::gamepad_page::aiming_text(lang).to_string(),
+            advanced_rows: ["RumbleText", "AutoAimText", "InvPadText"].iter().map(|k| game("XIIIMenuAdvancedControlsWindow", k, k)).chain(crate::gamepad_page::added_rows(lang).map(str::to_string)).collect(),
             values: vec![game("XIIICheckBoxControl", "sYes", "Yes"), game("XIIICheckBoxControl", "sNo", "No")],
         }
     }
@@ -727,6 +754,21 @@ pub(crate) mod tests {
         assert!(!Layout::new(1920.0, 1080.0, &t, &m).list);
         assert!(Layout::new(1024.0, 288.0, &t, &m).list);
         assert!(Layout::new(800.0, 225.0, &t, &m).list);
+    }
+
+    /// Any area has a layout, down to nothing (a view of the split screen opening or closing).
+    #[test]
+    fn tiny_areas_have_a_layout() {
+        let fonts = Fonts::load();
+        let m = |small: bool, s: &str| fonts.measure(small, s);
+        for lang in LANGS {
+            let t = texts(lang);
+            for w in [0.0, 1.0, 40.0, 200.0, 640.0, 1280.0] {
+                for h in [0.0, 1.0, 40.0, 100.0, 160.0, 220.0] {
+                    assert_eq!(Layout::new(w, h, &t, &m).adv_rows.len(), ADVANCED_ROWS, "{w}x{h}");
+                }
+            }
+        }
     }
 
     #[test]

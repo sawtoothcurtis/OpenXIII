@@ -139,6 +139,10 @@ impl Pads {
         merged_where(keep)
     }
 
+    /// As the PC's pad.rs; nothing to do here, where the combined gamepad has no dead zone of its
+    /// own.
+    pub fn set_look_dead_zone(&mut self, _dead_zone: f32) {}
+
     fn state_value() -> [Option<Gamepad>; 4] {
         GAMEPADS.lock().map(|m| *m).unwrap_or_default()
     }

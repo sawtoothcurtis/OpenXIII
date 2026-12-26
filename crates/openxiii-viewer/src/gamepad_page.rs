@@ -2,8 +2,9 @@
 //! (XIIIMenuControlsWindow: XIIIMenuStart.controlsPS2_1…4, four 320 × 240 quarters of the 640 ×
 //! 480 menu) with, at the end of each line of the picture, the action of that button for the
 //! chosen player; and the console's advanced page (XIIIMenuAdvancedControlsWindow: vibration, aim
-//! assist, inverted look, look speed 0…10). The settings are the VM's gamepad_config.rs, saved in
-//! their own file at each change.
+//! assist, inverted look, look speed 0…10), named "Aiming and vibration" here, with two settings
+//! more: the aim acceleration and the dead zone of the look stick. The settings are the VM's
+//! gamepad_config.rs, saved in their own file at each change.
 //!
 //! Remapping: choose a button and press the gamepad button that should do its action (the two
 //! actions are exchanged; Start cancels), or choose its action with left / right. Keyboard,
@@ -19,7 +20,7 @@
 //! their gamepad only (`App::open_gamepad_settings_slot`).
 
 use openxiii_vm::canvas::HudDraw;
-use openxiii_vm::gamepad_config::{Action, Button, GamepadConfig, PlayerPad, LOOK_SPEED_MAX, PLAYERS};
+use openxiii_vm::gamepad_config::{Action, Button, GamepadConfig, PlayerPad, DEAD_ZONE_GAME, DEAD_ZONE_MIN, DEAD_ZONE_STEP, LOOK_SPEED_MAX, PLAYERS};
 use openxiii_vm::Vm;
 
 const FONT: &str = "XIIIFonts.PoliceF16";
@@ -99,6 +100,8 @@ fn item_rect(l: &Layout, item: Item) -> Option<Rect> {
         Item::AimAssist => l.adv_rows.get(1).copied(),
         Item::InvertLook => l.adv_rows.get(2).copied(),
         Item::LookSpeed => l.adv_rows.get(3).copied(),
+        Item::AimAcceleration => l.adv_rows.get(4).copied(),
+        Item::DeadZone => l.adv_rows.get(5).copied(),
     }
 }
 
@@ -110,12 +113,12 @@ fn stand_in_layout() -> Layout {
         title: "Controls".into(),
         player: "Player 1".into(),
         labels: LABELS.iter().map(|(b, ..)| pad.action(*b).english().to_string()).collect(),
-        advanced: "Advanced".into(),
+        advanced: aiming_text("int").into(),
         defaults: "Default values".into(),
         back: "BACK (B)".into(),
         help: String::new(),
-        advanced_title: "Advanced".into(),
-        advanced_rows: ["Vibration", "Aim assist", "Invert look", "Look speed"].iter().map(|s| s.to_string()).collect(),
+        advanced_title: aiming_text("int").into(),
+        advanced_rows: ["Vibration", "Aim assist", "Invert look"].into_iter().chain(added_rows("int")).map(str::to_string).collect(),
         values: vec!["Yes".into(), "No".into()],
     };
     let measure = |small: bool, s: &str| {
@@ -141,6 +144,8 @@ pub enum Item {
     AimAssist,
     InvertLook,
     LookSpeed,
+    AimAcceleration,
+    DeadZone,
 }
 
 /// Focus order of the buttons page: the picture's labels from top left to bottom right (Start,
@@ -151,7 +156,26 @@ fn main_items() -> Vec<Item> {
     v
 }
 
-const ADVANCED_ITEMS: [Item; 5] = [Item::Vibration, Item::AimAssist, Item::InvertLook, Item::LookSpeed, Item::Back];
+const ADVANCED_ITEMS: [Item; 7] = [Item::Vibration, Item::AimAssist, Item::InvertLook, Item::LookSpeed, Item::AimAcceleration, Item::DeadZone, Item::Back];
+
+/// The setting of a slider row: its notch and the last one (from 0), and its value as text.
+fn slider_value(pad: &PlayerPad, item: Item) -> (u8, u8, String) {
+    if item == Item::DeadZone {
+        let v = pad.dead_zone_percent();
+        ((v - DEAD_ZONE_MIN) / DEAD_ZONE_STEP, (DEAD_ZONE_GAME - DEAD_ZONE_MIN) / DEAD_ZONE_STEP, format!("{v}%"))
+    } else {
+        (pad.look_speed, LOOK_SPEED_MAX, pad.look_speed.to_string())
+    }
+}
+
+/// Puts the slider of `item` on `notch`: true when the setting changed.
+fn set_slider(pad: &mut PlayerPad, item: Item, notch: u8) -> bool {
+    if item == Item::DeadZone {
+        pad.set_dead_zone(DEAD_ZONE_MIN + notch * DEAD_ZONE_STEP)
+    } else {
+        std::mem::replace(&mut pad.look_speed, notch) != notch
+    }
+}
 
 /// Keys of the page (keyboard, gamepad or test scripts).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -201,6 +225,9 @@ pub struct GamepadPage {
     /// The page of one player in split screen: the player cannot be changed.
     locked: bool,
     advanced: bool,
+    /// Opened on the "Aiming and vibration" page itself (the Look options page's button): Back
+    /// closes it there.
+    aiming_only: bool,
     focus: usize,
     /// Button being edited (its action chosen, or a gamepad press awaited).
     editing: Option<Edit>,
@@ -224,7 +251,7 @@ pub struct GamepadPage {
     last_bar: Option<Item>,
     /// What had the focus before Down went to the bottom row: Up comes back to it.
     last_above: Option<Item>,
-    /// Slider of the look speed: left, right (pixels).
+    /// The sliders (look speed, dead zone): left, right (pixels).
     slider: [f32; 2],
     mouse: (f32, f32),
     click_taken: bool,
@@ -240,7 +267,12 @@ fn inside(r: [f32; 4], (x, y): (f32, f32)) -> bool {
 #[derive(Clone, Copy)]
 enum Txt {
     Defaults,
+    Aiming,
     Sensitivity,
+    AimAcceleration,
+    DeadZone,
+    HelpAcceleration,
+    HelpDeadZone,
     EditKeys,
     EditPad,
     HelpKeys,
@@ -256,6 +288,23 @@ fn txt(lang: &str, t: Txt) -> &'static str {
     let row: [&str; 5] = match t {
         Txt::Defaults => ["Default values", "Valeurs par défaut", "Standardwerte", "Valori predefiniti", "Valores por defecto"],
         Txt::Sensitivity => ["Sensitivity", "Sensibilité", "Empfindlichkeit", "Sensibilità", "Sensibilidad"],
+        Txt::Aiming => ["Aiming and vibration", "Visée et vibration", "Zielen und Vibration", "Mira e vibrazione", "Puntería y vibración"],
+        Txt::AimAcceleration => ["Aim acceleration", "Accélération de la visée", "Zielbeschleunigung", "Accelerazione mira", "Aceleración de puntería"],
+        Txt::DeadZone => ["Stick dead zone", "Zone morte du stick", "Totzone des Sticks", "Zona morta levetta", "Zona muerta del stick"],
+        Txt::HelpAcceleration => [
+            "No: the view follows the stick at once, at a steady speed",
+            "Non : la vue suit le stick tout de suite, à vitesse régulière",
+            "Nein: Die Sicht folgt dem Stick sofort und gleichmäßig",
+            "No: la visuale segue subito la levetta, a velocità costante",
+            "No: la vista sigue el stick al instante, a velocidad constante",
+        ],
+        Txt::HelpDeadZone => [
+            "How far the stick moves before the view turns",
+            "Course du stick avant que la vue ne tourne",
+            "Weg des Sticks, bevor sich die Sicht dreht",
+            "Corsa della levetta prima che la visuale giri",
+            "Recorrido del stick antes de que gire la vista",
+        ],
         Txt::EditKeys => [
             "Left / Right: choose the action   Enter: confirm   Esc: cancel",
             "Gauche / Droite : choisir l'action   Entrée : valider   Échap : annuler",
@@ -317,10 +366,14 @@ pub(crate) fn help_text(lang: &str, gamepad: bool) -> &'static str {
     txt(lang, if gamepad { Txt::HelpPad } else { Txt::HelpKeys })
 }
 
-/// Name of the look speed row of the advanced page.
-#[cfg(test)]
-pub(crate) fn sensitivity_text(lang: &str) -> &'static str {
-    txt(lang, Txt::Sensitivity)
+/// The "Aiming and vibration" page: its title and the box that opens it.
+pub(crate) fn aiming_text(lang: &str) -> &'static str {
+    txt(lang, Txt::Aiming)
+}
+
+/// Names of that page's rows after the game's own three.
+pub(crate) fn added_rows(lang: &str) -> impl Iterator<Item = &'static str> + '_ {
+    [Txt::Sensitivity, Txt::AimAcceleration, Txt::DeadZone].into_iter().map(move |t| txt(lang, t))
 }
 
 /// The help line while a button is edited.
@@ -377,6 +430,16 @@ impl GamepadPage {
         self.open(player, held);
         self.slot = slot;
         self.locked = true;
+    }
+
+    /// Goes to the aiming settings of the page just opened: only them, Back closes the page.
+    #[allow(dead_code)]
+    pub fn show_aiming(&mut self) {
+        if self.open {
+            self.advanced = true;
+            self.aiming_only = true;
+            self.focus_on(Item::AimAcceleration);
+        }
     }
 
     pub fn close(&mut self) {
@@ -526,7 +589,7 @@ impl GamepadPage {
             return changed;
         }
         match (k, self.focused()) {
-            (Key::Back, _) if self.advanced => {
+            (Key::Back, _) if self.advanced && !self.aiming_only => {
                 self.advanced = false;
                 self.focus_on(Item::Advanced);
             }
@@ -558,13 +621,14 @@ impl GamepadPage {
                 pad.invert_look = !pad.invert_look;
                 changed.settings = true;
             }
-            (Key::Left, Item::LookSpeed) if pad.look_speed > 0 => {
-                pad.look_speed -= 1;
+            (Key::Left | Key::Right | Key::Enter, Item::AimAcceleration) => {
+                pad.aim_acceleration = !pad.aim_acceleration;
                 changed.settings = true;
             }
-            (Key::Right | Key::Enter, Item::LookSpeed) if pad.look_speed < LOOK_SPEED_MAX => {
-                pad.look_speed += 1;
-                changed.settings = true;
+            (Key::Left | Key::Right | Key::Enter, item @ (Item::LookSpeed | Item::DeadZone)) => {
+                let (notch, last, _) = slider_value(pad, item);
+                let to = if k == Key::Left { notch.saturating_sub(1) } else { (notch + 1).min(last) };
+                changed.settings = to != notch && set_slider(pad, item, to);
             }
             _ => {}
         }
@@ -674,11 +738,12 @@ impl GamepadPage {
             return (true, self.act(k, config, lang, labels));
         }
         self.focus_on(item);
-        if item == Item::LookSpeed && self.slider[1] > self.slider[0] && self.mouse.0 >= self.slider[0] - 8.0 {
+        if matches!(item, Item::LookSpeed | Item::DeadZone) && self.slider[1] > self.slider[0] && self.mouse.0 >= self.slider[0] - 8.0 {
             let pad = &mut config.players[self.player];
             let f = ((self.mouse.0 - self.slider[0]) / (self.slider[1] - self.slider[0])).clamp(0.0, 1.0);
-            pad.look_speed = (f * f32::from(LOOK_SPEED_MAX)).round() as u8;
-            return (true, Changed { settings: true, ..Default::default() });
+            let (_, last, _) = slider_value(pad, item);
+            let settings = set_slider(pad, item, (f * f32::from(last)).round() as u8);
+            return (true, Changed { settings, ..Default::default() });
         }
         // The player box: its left half goes back one player.
         let k = if item == Item::Player && self.mouse.0 < (r[0] + r[2]) / 2.0 { Key::Left } else { Key::Enter };
@@ -789,20 +854,24 @@ impl GamepadPage {
         } else if !self.advanced {
             help_text(&lang, gamepad).to_string()
         } else {
-            String::new()
+            match self.focused() {
+                Item::AimAcceleration => txt(&lang, Txt::HelpAcceleration).to_string(),
+                Item::DeadZone => txt(&lang, Txt::HelpDeadZone).to_string(),
+                _ => String::new(),
+            }
         };
         let adv = |vm: &mut Vm, key: &str| vm.game_text("XIIIMenuAdvancedControlsWindow", key, "XIDInterf").unwrap_or_else(|| key.trim_end_matches("Text").to_string()).trim().to_string();
         Texts {
             title: vm.game_text("XIIIMenuControlsWindow", "TitleText", "XIDInterf").unwrap_or_else(|| "Controls".into()),
             player: format!("{word} {}", self.player + 1),
             labels,
-            advanced: vm.game_text("XIIIMenuControlsWindow", "AdvancedText", "XIDInterf").unwrap_or_else(|| "Advanced".into()),
+            advanced: aiming_text(&lang).to_string(),
             defaults: defaults_text(&lang).to_string(),
             back: if gamepad { format!("{back} (B)") } else { format!("{back} [Esc]") },
             help,
-            advanced_title: adv(vm, "TitleText"),
+            advanced_title: aiming_text(&lang).to_string(),
             // The look speed row is named "Sensitivity", clearer than the game's own label.
-            advanced_rows: ["RumbleText", "AutoAimText", "InvPadText"].iter().map(|k| adv(vm, k)).chain(std::iter::once(txt(&lang, Txt::Sensitivity).to_string())).collect(),
+            advanced_rows: ["RumbleText", "AutoAimText", "InvPadText"].iter().map(|k| adv(vm, k)).chain(added_rows(&lang).map(str::to_string)).collect(),
             values: vec![
                 vm.game_text("XIIICheckBoxControl", "sYes", "XIDInterf").unwrap_or_else(|| "Yes".into()),
                 vm.game_text("XIIICheckBoxControl", "sNo", "XIDInterf").unwrap_or_else(|| "No".into()),
@@ -926,7 +995,7 @@ impl GamepadPage {
         self.item_box(vm, quads, Item::Back, l.back, &t.back, focus == Item::Back, s, false);
 
         // Help line (or the remap in progress, a change, an error).
-        if !l.help_shown.is_empty() {
+        if !l.help_shown.is_empty() && (!self.advanced || l.adv_help || self.error.is_some()) {
             let colour = if self.error.is_some() || self.editing.is_some() {
                 RED
             } else if self.note.is_some() {
@@ -963,7 +1032,17 @@ impl GamepadPage {
         let (yes, no) = (t.values[0].clone(), t.values[1].clone());
         let focus = self.focused();
         let ah = 20.0 * l.adv_row_height() / 30.0;
-        for (k, (item, on)) in [(Item::Vibration, Some(pad.vibration)), (Item::AimAssist, Some(pad.aim_assist)), (Item::InvertLook, Some(pad.invert_look)), (Item::LookSpeed, None)].into_iter().enumerate() {
+        for (k, (item, on)) in [
+            (Item::Vibration, Some(pad.vibration)),
+            (Item::AimAssist, Some(pad.aim_assist)),
+            (Item::InvertLook, Some(pad.invert_look)),
+            (Item::LookSpeed, None),
+            (Item::AimAcceleration, Some(pad.aim_acceleration)),
+            (Item::DeadZone, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let row = l.adv_rows[k];
             let yc = (row[1] + row[3]) / 2.0;
             let focused = focus == item;
@@ -984,18 +1063,18 @@ impl GamepadPage {
                     text(vm, FONT, x - vw / 2.0, yc - lh / 2.0, s, value, BLACK, quads);
                 }
                 None => {
-                    // Slider: 11 notches.
+                    // Slider, one mark a notch.
+                    let (notch, last, n) = slider_value(pad, item);
                     let [x0, x1] = l.slider;
                     self.slider = [x0, x1];
                     let u = ah / 20.0;
                     quads.push(Vm::rectangle_free(x0, yc - u, x1, yc + u, BLACK));
-                    for i in 0..=LOOK_SPEED_MAX {
-                        let x = x0 + (x1 - x0) * f32::from(i) / f32::from(LOOK_SPEED_MAX);
+                    for i in 0..=last {
+                        let x = x0 + (x1 - x0) * f32::from(i) / f32::from(last);
                         quads.push(Vm::rectangle_free(x - 0.5 * u, yc - 4.0 * u, x + 0.5 * u, yc + 4.0 * u, BLACK));
                     }
-                    let x = x0 + (x1 - x0) * f32::from(pad.look_speed) / f32::from(LOOK_SPEED_MAX);
+                    let x = x0 + (x1 - x0) * f32::from(notch) / f32::from(last);
                     quads.push(Vm::rectangle_free(x - 4.0 * u, yc - 8.0 * u, x + 4.0 * u, yc + 8.0 * u, if focused { RED } else { BLACK }));
-                    let n = pad.look_speed.to_string();
                     let (_, nh) = text(vm, SMALL_FONT, 0.0, 0.0, s, &n, BLACK, &mut Vec::new());
                     text(vm, SMALL_FONT, x1 + 6.0 * u, yc - nh / 2.0, s, &n, BLACK, quads);
                 }
@@ -1176,6 +1255,88 @@ mod tests {
         let ch = p.key(Key::Enter, &mut c, "int", &labels);
         assert!(ch.settings && ch.aim_assist);
         assert_eq!(c, GamepadConfig::default());
+    }
+
+    /// The aim acceleration and the dead zone on the aiming page: the acceleration switches with
+    /// Left, Right and Enter; the default dead zone follows it (40 %, 15 % without); Left / Right
+    /// change it by 5 %, from 5 to 40, and a chosen one stays through a change of the acceleration;
+    /// Defaults brings the game's own back. Every row is reached by Down alone.
+    #[test]
+    fn aim_acceleration_and_dead_zone_rows() {
+        let (mut p, mut c) = page();
+        p.focus_on(Item::Advanced);
+        p.key(Key::Enter, &mut c, "int", &labels);
+        let mut seen = vec![p.focused()];
+        for _ in 0..12 {
+            p.key(Key::Down, &mut c, "int", &labels);
+            if !seen.contains(&p.focused()) {
+                seen.push(p.focused());
+            }
+        }
+        for row in [Item::Vibration, Item::AimAssist, Item::InvertLook, Item::LookSpeed, Item::AimAcceleration, Item::DeadZone] {
+            assert!(seen.contains(&row), "{row:?} not reached: {seen:?}");
+        }
+        assert_eq!(c, GamepadConfig::default(), "walking the rows changes nothing");
+        p.focus_on(Item::AimAcceleration);
+        for k in [Key::Left, Key::Right, Key::Enter] {
+            let was = c.players[0].aim_acceleration;
+            assert!(p.key(k, &mut c, "int", &labels).settings);
+            assert_eq!(c.players[0].aim_acceleration, !was);
+        }
+        assert_eq!((c.players[0].aim_acceleration, c.players[0].dead_zone_percent()), (false, 15));
+        p.focus_on(Item::DeadZone);
+        p.key(Key::Left, &mut c, "int", &labels);
+        assert_eq!(c.players[0].dead_zone_percent(), 10);
+        for _ in 0..12 {
+            p.key(Key::Left, &mut c, "int", &labels);
+        }
+        assert_eq!(c.players[0].dead_zone_percent(), 5);
+        assert!(!p.key(Key::Left, &mut c, "int", &labels).settings, "already the smallest");
+        for _ in 0..12 {
+            p.key(Key::Right, &mut c, "int", &labels);
+        }
+        assert_eq!(c.players[0].dead_zone_percent(), 40);
+        p.focus_on(Item::AimAcceleration);
+        p.key(Key::Enter, &mut c, "int", &labels);
+        p.key(Key::Enter, &mut c, "int", &labels);
+        assert_eq!(c.players[0].dead_zone_percent(), 40, "chosen without the acceleration: it stays");
+        p.focus_on(Item::DeadZone);
+        p.key(Key::Left, &mut c, "int", &labels);
+        p.focus_on(Item::AimAcceleration);
+        p.key(Key::Enter, &mut c, "int", &labels);
+        assert_eq!(c.players[0].dead_zone_percent(), 35, "a chosen one stays");
+        assert_eq!(c.players[1..], GamepadConfig::default().players[1..], "the other players' settings");
+        p.key(Key::Back, &mut c, "int", &labels);
+        p.focus_on(Item::Defaults);
+        p.key(Key::Enter, &mut c, "int", &labels);
+        assert_eq!(c, GamepadConfig::default());
+    }
+
+    /// Opened on the aiming settings alone (the Look options page's box): the acceleration has the
+    /// focus, and Back closes the page. Negative control: from the whole page, Back goes back to the
+    /// buttons.
+    #[test]
+    fn aiming_alone_goes_back_to_the_menu() {
+        for back in [Key::Back, Key::Enter] {
+            let (mut p, mut c) = page();
+            p.show_aiming();
+            assert_eq!(p.focused(), Item::AimAcceleration);
+            p.key(Key::Enter, &mut c, "int", &labels);
+            assert!(!c.players[0].aim_acceleration);
+            p.focus_on(Item::Back);
+            p.key(back, &mut c, "int", &labels);
+            assert!(!p.open);
+            // Opened again from the Controls page: the whole page.
+            p.open(0, 0);
+            p.focus_on(Item::Advanced);
+            p.key(Key::Enter, &mut c, "int", &labels);
+            p.key(Key::Back, &mut c, "int", &labels);
+            assert!(p.open && !p.advanced, "negative control");
+        }
+        // Closed, nothing opens it.
+        let mut p = GamepadPage::default();
+        p.show_aiming();
+        assert!(!p.open && !p.advanced);
     }
 
     /// The focus tick (MnCurseur, once per frame drawn): the page opening ticks nothing; a move
@@ -1703,6 +1864,20 @@ impl super::App {
         }
     }
 
+    /// The page just opened for view `slot` goes to its aiming settings (the Look options page's
+    /// button).
+    #[allow(dead_code)]
+    pub(crate) fn gamepad_page_aiming(&mut self, slot: usize) {
+        match slot {
+            0 => self.gamepad_page.show_aiming(),
+            n => {
+                if let Some(p) = self.other_gamepad_pages.get_mut(n - 1) {
+                    p.show_aiming();
+                }
+            }
+        }
+    }
+
     /// Gamepads of the first player: all of them, except in split screen those of the other
     /// players on this machine (the VM's split_versus.rs attribution).
     pub(crate) fn first_player_pads(&self) -> Option<([f32; 6], u32)> {
@@ -1853,10 +2028,25 @@ impl super::App {
         taken
     }
 
-    /// The gamepad settings for the game this frame: player 1's look stick (look speed,
-    /// inversion), and every player's settings for local multiplayer.
-    pub(crate) fn gamepad_look_tune(&mut self) {
+    /// Player 1's settings for the look stick now given to the game: the gamepad's, or for the
+    /// touch controls' stick its speed and inversion only.
+    pub(crate) fn first_look_tune(&self) -> openxiii_vm::gamepad_config::LookTune {
         let tune = self.gamepad_config.players[0].look_tune();
+        if self.pad_keys.look_from_touch {
+            tune.game_response()
+        } else {
+            tune
+        }
+    }
+
+    /// The gamepad settings for the game this frame: player 1's look stick (look speed,
+    /// inversion, acceleration, dead zone), and every player's settings for local multiplayer.
+    pub(crate) fn gamepad_look_tune(&mut self) {
+        let tune = self.first_look_tune();
+        let dead_zone = self.gamepad_config.players[0].look_tune().dead_zone_fraction();
+        if let Some(p) = &mut self.pads {
+            p.set_look_dead_zone(dead_zone);
+        }
         // The game saved the aim assist of a player after the first (the VM's console.rs
         // SaveConfig): it goes to that player's settings.
         let saved = self.game.as_mut().map(|g| g.vm.take_other_aim_saved()).unwrap_or_default();

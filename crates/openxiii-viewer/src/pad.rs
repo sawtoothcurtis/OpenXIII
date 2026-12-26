@@ -28,6 +28,15 @@ const TRIGGER_DEAD_ZONE: f32 = 0.1;
 /// Seconds between two attempts when gilrs could not start.
 const RETRY_SECONDS: u64 = 2;
 
+/// A stick inside a round dead zone is at rest; past it, as it is.
+fn stick(x: f32, y: f32, dead_zone: f32) -> (f32, f32) {
+    if x.hypot(y) < dead_zone {
+        (0.0, 0.0)
+    } else {
+        (x, y)
+    }
+}
+
 pub struct Pads {
     gilrs: Option<Gilrs>,
     /// PlayStation gamepads read from their HID reports (Windows).
@@ -41,6 +50,9 @@ pub struct Pads {
     /// Local co-op: the d-pad is added to the buttons given to the game (11 to 14), for the
     /// players whose gamepad the game reads itself. Otherwise the buttons are the original ten.
     pub dpad_buttons: bool,
+    /// Dead zone of the right stick of the combined gamepad: [`DEAD_ZONE`], or the first player's
+    /// own when it is smaller (`set_look_dead_zone`).
+    look_dead_zone: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,7 +167,7 @@ impl Pads {
     /// attempt is made every 2 seconds.
     pub fn new() -> Option<Self> {
         let mut pads =
-            Pads { gilrs: None, sony: SonyPads::start(), sony_read: Vec::new(), last_try: std::time::Instant::now(), list: Vec::new(), dpad_buttons: false };
+            Pads { gilrs: None, sony: SonyPads::start(), sony_read: Vec::new(), last_try: std::time::Instant::now(), list: Vec::new(), dpad_buttons: false, look_dead_zone: DEAD_ZONE };
         match Gilrs::new() {
             Ok(mut gilrs) => {
                 // Windows.Gaming.Input (gilrs) sees no gamepad right after launch: they
@@ -336,14 +348,19 @@ impl Pads {
         self.merged_where(|_| true)
     }
 
+    /// The first player's dead zone of the look stick (0…1, gamepad_config.rs): one smaller than
+    /// the combined gamepad's own must not be cut here. The game applies the dead zone itself.
+    pub fn set_look_dead_zone(&mut self, dead_zone: f32) {
+        self.look_dead_zone = DEAD_ZONE.min(dead_zone);
+    }
+
     /// `merged` of the gamepads whose number (handle) `keep` accepts.
     pub fn merged_where(&self, keep: impl Fn(usize) -> bool) -> Option<([f32; 6], u32)> {
         let mut out: Option<([f32; 6], u32)> = None;
         let kept = self.list.iter().enumerate().filter(|(i, _)| keep(*i)).filter_map(|(_, p)| self.reading(p.id));
         for Reading { axes: a, buttons: bits } in kept {
-            let stick = |x: f32, y: f32| if x.hypot(y) < DEAD_ZONE { (0.0, 0.0) } else { (x, y) };
-            let (lx, ly) = stick(a[0].clamp(-1.0, 1.0), a[1].clamp(-1.0, 1.0));
-            let (rx, ry) = stick(a[2].clamp(-1.0, 1.0), a[3].clamp(-1.0, 1.0));
+            let (lx, ly) = stick(a[0].clamp(-1.0, 1.0), a[1].clamp(-1.0, 1.0), DEAD_ZONE);
+            let (rx, ry) = stick(a[2].clamp(-1.0, 1.0), a[3].clamp(-1.0, 1.0), self.look_dead_zone);
             let t = |v: f32| if v < TRIGGER_DEAD_ZONE { 0.0 } else { v.min(1.0) };
             let pad_axes = [lx, ly, rx, ry, t(a[4]), t(a[5])];
             let (axes, buttons_list) = out.get_or_insert(([0.0; 6], 0));
@@ -379,7 +396,22 @@ impl Pads {
 
 #[cfg(test)]
 mod tests {
-    use super::{pad_order, GILRS_BUTTONS};
+    use super::{pad_order, stick, DEAD_ZONE, GILRS_BUTTONS};
+
+    /// The combined gamepad's right stick: a dead zone smaller than 0.25 lets the small pushes
+    /// through; the default one (40 %) and every larger one cut what they always did.
+    #[test]
+    fn small_look_dead_zone_is_not_cut_here() {
+        let mut pads = super::Pads { gilrs: None, sony: None, sony_read: Vec::new(), last_try: std::time::Instant::now(), list: Vec::new(), dpad_buttons: false, look_dead_zone: DEAD_ZONE };
+        for (own, cut) in [(0.05, 0.05), (0.15, 0.15), (0.25, DEAD_ZONE), (0.4, DEAD_ZONE)] {
+            pads.set_look_dead_zone(own);
+            assert_eq!(pads.look_dead_zone, cut);
+            assert_eq!(stick(cut - 0.01, 0.0, pads.look_dead_zone), (0.0, 0.0));
+            assert_eq!(stick(0.0, cut + 0.01, pads.look_dead_zone), (0.0, cut + 0.01));
+        }
+        // Negative control: a push of 0.2 is lost with the default dead zone.
+        assert_eq!(stick(0.2, 0.0, DEAD_ZONE), (0.0, 0.0));
+    }
 
     /// `poll` numbers the game's buttons by place in this table, `merged` and the PlayStation
     /// gamepads by bit: both say the same button.

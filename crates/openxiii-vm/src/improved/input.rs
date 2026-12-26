@@ -8,6 +8,11 @@ pub(crate) fn console_cheats_allowed(level_allows: bool, game_on_this_machine: b
     level_allows || game_on_this_machine
 }
 
+/// The look stick follows its player's aim settings.
+pub(crate) fn gamepad_look_tune(tune: crate::gamepad_config::LookTune) -> crate::gamepad_config::LookTune {
+    tune
+}
+
 pub(crate) fn movement_keys(_: i32, _: i32) -> [bool; 4] {
     // The native input receives these axes through analog_player_movement.
     [false; 4]

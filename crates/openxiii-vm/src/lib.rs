@@ -1213,8 +1213,12 @@ pub struct Vm {
     /// The other local players' move sticks (coop.rs, coop_pad_input), by controller.
     pub move_sticks: Vec<(ObjId, (f32, f32))>,
     /// Gamepad settings applied to `look_stick` (gamepad_config.rs): look speed factor (SpeedBase
-    /// of the console bindings) and vertical inversion. (1.0, false), the default, changes nothing.
-    pub look_stick_tune: (f32, bool),
+    /// of the console bindings), vertical inversion, acceleration, dead zone. The default changes
+    /// nothing.
+    pub look_stick_tune: gamepad_config::LookTune,
+    /// Controllers whose look axes were just written by a stick without the game's acceleration
+    /// (`look_stick_axes`), read and cleared by their DealWithPlayerInputEvent of the same frame.
+    pub(crate) look_direct: Vec<ObjId>,
     /// Network co-op in lockstep (lockstep.rs): the simulation's side of the session.
     pub lockstep: Option<Box<lockstep::SimSide>>,
     /// Lockstep co-op: a prediction of this machine's player is running (lockstep_predict.rs):
@@ -1544,7 +1548,8 @@ impl Vm {
             look_stick: None,
             move_stick: None,
             move_sticks: Vec::new(),
-            look_stick_tune: (1.0, false),
+            look_stick_tune: Default::default(),
+            look_direct: Vec::new(),
             lockstep: None,
             predict: None,
             session: Default::default(),

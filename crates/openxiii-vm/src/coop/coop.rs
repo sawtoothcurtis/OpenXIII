@@ -707,12 +707,13 @@ impl Vm {
                 self.input_process(pc, key, IST_RELEASE, 0.0);
             }
         }
-        // Right stick: look, through the game's joystick path (look_stick_axes).
-        let dead = |v: i32| if v.abs() < 6554 { 0.0 } else { v as f32 / 32768.0 };
+        // Right stick: look, through the game's joystick path (look_stick_axes, which applies the
+        // player's dead zone).
+        let axis = |v: i32| v as f32 / 32768.0;
         // Lockstep co-op: a stick its player's machine already turned the view with (frame by
         // frame, in the command's turn) is not read for the view again.
         if !self.lockstep_sticks_turned(pc) {
-            let own = std::mem::replace(&mut self.look_stick, Some((dead(rx), dead(ry))));
+            let own = std::mem::replace(&mut self.look_stick, Some((axis(rx), axis(ry))));
             let own_tune = std::mem::replace(&mut self.look_stick_tune, settings.look_tune());
             self.look_stick_axes(pc);
             self.look_stick = own;

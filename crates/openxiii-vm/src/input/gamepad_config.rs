@@ -12,6 +12,11 @@
 //! XIIIMenuStart.controlsPS2_1…4), so the buttons are also named after the PlayStation 2 gamepad.
 //! The look speed is the console slider of XIIIMenuAdvancedControlsWindow (0…10, fLookSpeed =
 //! 0.7 + value / 10, 3 = 1.0), applied to the look stick alone.
+//!
+//! The aim acceleration and the dead zone of the look stick (not in the original game either):
+//! with the acceleration, the default, the stick is read exactly as the game reads it (dead zone
+//! of 0.4 on each axis, a ramp at each press, a boost at full sideways, diagonals slowed down).
+//! Without it the view follows the stick at once, the same in every direction ([`LookTune`]).
 
 use std::path::Path;
 
@@ -23,6 +28,15 @@ pub const FILE_NAME: &str = "Gamepad.ini";
 pub const LOOK_SPEED_DEFAULT: u8 = 3;
 /// Highest value of the console slider (XIIIMenuAdvancedControlsWindow: SetRange(0, 10, 1)).
 pub const LOOK_SPEED_MAX: u8 = 10;
+/// Dead zone of the look stick (percent) of the console bindings ("DeadZone=0.4"): the default
+/// with the aim acceleration, and the largest one.
+pub const DEAD_ZONE_GAME: u8 = 40;
+/// Default dead zone (percent) without the aim acceleration: past the rest position of a worn
+/// stick, small enough for fine aiming.
+pub const DEAD_ZONE_DIRECT: u8 = 15;
+/// Smallest dead zone offered, and the step between two values (percent).
+pub const DEAD_ZONE_MIN: u8 = 5;
+pub const DEAD_ZONE_STEP: u8 = 5;
 /// A trigger pressed further than this is a pressed button (pad_keys.rs's fire threshold).
 pub const TRIGGER_PRESSED: f32 = 0.5;
 
@@ -262,6 +276,53 @@ pub struct Outputs {
     pub wheel: Vec<i32>,
 }
 
+/// How the look stick turns the view, from a player's gamepad settings.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LookTune {
+    /// Look speed factor (the bindings' SpeedBase).
+    pub speed: f32,
+    /// Vertical inversion.
+    pub invert_y: bool,
+    /// The game's own response: ViewTurnAcc, ViewTurnBoost, ViewUpAcc and the ConfigType 1 curve.
+    pub acceleration: bool,
+    /// Dead zone, percent: of each axis with the acceleration, round without it.
+    pub dead_zone: u8,
+}
+
+impl Default for LookTune {
+    /// The console bindings as they are.
+    fn default() -> Self {
+        LookTune { speed: 1.0, invert_y: false, acceleration: true, dead_zone: DEAD_ZONE_GAME }
+    }
+}
+
+impl LookTune {
+    /// The same speed and inversion with the game's own response (the touch controls' stick, which
+    /// has no aim settings).
+    pub fn game_response(self) -> LookTune {
+        LookTune { acceleration: true, dead_zone: DEAD_ZONE_GAME, ..self }
+    }
+
+    /// Dead zone, 0…1.
+    pub fn dead_zone_fraction(&self) -> f32 {
+        f32::from(self.dead_zone.min(DEAD_ZONE_GAME)) / 100.0
+    }
+
+    /// Without the acceleration: the stick past its round dead zone, 0…1 from the edge of the dead
+    /// zone to the full push, in the direction it is pushed. Square roots only: every machine of a
+    /// network game gets the same bits.
+    pub fn direct_stick(&self, x: f32, y: f32) -> (f32, f32) {
+        let dead = self.dead_zone_fraction();
+        let length = (x * x + y * y).sqrt();
+        // (Not `<=`: an axis that is not a number turns nothing either.)
+        if !(length > dead) {
+            return (0.0, 0.0);
+        }
+        let amount = (length.min(1.0) - dead) / (1.0 - dead) / length;
+        (x * amount, y * amount)
+    }
+}
+
 /// Gamepad settings of one player.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PlayerPad {
@@ -274,6 +335,11 @@ pub struct PlayerPad {
     pub invert_look: bool,
     /// Console slider value, 0…[`LOOK_SPEED_MAX`].
     pub look_speed: u8,
+    /// The game's own acceleration of the look stick (on: as the original game).
+    pub aim_acceleration: bool,
+    /// Dead zone of the look stick chosen by the player, percent; None: the default one, which
+    /// depends on `aim_acceleration` ([`PlayerPad::dead_zone_percent`]).
+    pub dead_zone: Option<u8>,
 }
 
 impl Default for PlayerPad {
@@ -300,7 +366,7 @@ impl Default for PlayerPad {
         ] {
             actions[b.index()] = a;
         }
-        PlayerPad { actions, vibration: true, aim_assist: true, invert_look: false, look_speed: LOOK_SPEED_DEFAULT }
+        PlayerPad { actions, vibration: true, aim_assist: true, invert_look: false, look_speed: LOOK_SPEED_DEFAULT, aim_acceleration: true, dead_zone: None }
     }
 }
 
@@ -343,9 +409,37 @@ impl PlayerPad {
     }
 
     /// Settings of the look stick for the VM (`look_stick_tune`): look speed factor (fLookSpeed
-    /// of the console slider, exactly 1.0 at the default) and vertical inversion.
-    pub fn look_tune(&self) -> (f32, bool) {
-        (f32::from(7 + self.look_speed.min(LOOK_SPEED_MAX)) / 10.0, self.invert_look)
+    /// of the console slider, exactly 1.0 at the default), vertical inversion, acceleration and
+    /// dead zone. The faithful build, which has no page for the last two, keeps the game's.
+    pub fn look_tune(&self) -> LookTune {
+        crate::improved::input::gamepad_look_tune(LookTune {
+            speed: f32::from(7 + self.look_speed.min(LOOK_SPEED_MAX)) / 10.0,
+            invert_y: self.invert_look,
+            acceleration: self.aim_acceleration,
+            dead_zone: self.dead_zone_percent(),
+        })
+    }
+
+    fn default_dead_zone(&self) -> u8 {
+        if self.aim_acceleration {
+            DEAD_ZONE_GAME
+        } else {
+            DEAD_ZONE_DIRECT
+        }
+    }
+
+    /// Dead zone of the look stick now, percent.
+    pub fn dead_zone_percent(&self) -> u8 {
+        self.dead_zone.unwrap_or(self.default_dead_zone()).clamp(DEAD_ZONE_MIN, DEAD_ZONE_GAME)
+    }
+
+    /// Chooses the dead zone (percent). The default value of the current acceleration is kept as
+    /// "default", so that it follows a later change of the acceleration. False: nothing changed.
+    pub fn set_dead_zone(&mut self, percent: u8) -> bool {
+        let percent = percent.clamp(DEAD_ZONE_MIN, DEAD_ZONE_GAME);
+        let changed = percent != self.dead_zone_percent();
+        self.dead_zone = (percent != self.default_dead_zone()).then_some(percent);
+        changed
     }
 
     /// Inputs of a frame: `now` and `before` are this frame's and the previous frame's button
@@ -437,6 +531,11 @@ impl GamepadConfig {
                 if let Ok(n) = v.trim().parse::<u8>() {
                     pad.look_speed = n.min(LOOK_SPEED_MAX);
                 }
+            } else if k.eq_ignore_ascii_case("AimAcceleration") {
+                pad.aim_acceleration = parse_bool(v).unwrap_or(pad.aim_acceleration);
+            } else if k.eq_ignore_ascii_case("DeadZone") {
+                // A percentage; anything else ("Default") is the default one.
+                pad.dead_zone = v.trim().parse::<u8>().ok().map(|n| n.clamp(DEAD_ZONE_MIN, DEAD_ZONE_GAME));
             }
         }
         c
@@ -455,7 +554,9 @@ impl GamepadConfig {
             if i > 0 {
                 s.push_str(&format!("AimAssist={}\r\n", yes(p.aim_assist)));
             }
-            s.push_str(&format!("InvertLook={}\r\nLookSpeed={}\r\n\r\n", yes(p.invert_look), p.look_speed));
+            s.push_str(&format!("InvertLook={}\r\nLookSpeed={}\r\n", yes(p.invert_look), p.look_speed));
+            let dead_zone = p.dead_zone.map_or_else(|| "Default".to_string(), |n| n.to_string());
+            s.push_str(&format!("AimAcceleration={}\r\nDeadZone={dead_zone}\r\n\r\n", yes(p.aim_acceleration)));
         }
         s
     }
@@ -751,13 +852,37 @@ mod tests {
         assert_eq!(back, PlayerPad::default());
     }
 
+    /// A Gamepad.ini written before the aim settings existed: the game's own response; what it says
+    /// is kept, and written back with the two new lines. Values out of range or unreadable are
+    /// brought back in range or ignored.
+    #[test]
+    fn older_file_keeps_the_game_s_aiming() {
+        let mut p = PlayerPad { look_speed: 7, invert_look: true, vibration: false, ..Default::default() };
+        let mut c = GamepadConfig::default();
+        c.players[0] = p;
+        let new = c.to_text();
+        let old: String = new.lines().filter(|l| !l.starts_with("AimAcceleration") && !l.starts_with("DeadZone")).map(|l| format!("{l}\r\n")).collect();
+        assert_eq!(new.lines().count(), old.lines().count() + 2 * PLAYERS, "negative control: the lines were there");
+        let read = GamepadConfig::parse(&old);
+        assert_eq!(read, c);
+        assert_eq!(read.players[0].look_tune(), LookTune { speed: 1.4, invert_y: true, ..Default::default() });
+        for (text, want) in [("0", Some(5)), ("90", Some(40)), ("20", Some(20)), ("Default", None), ("-3", None), ("", None)] {
+            let read = GamepadConfig::parse(&new.replacen("DeadZone=Default", &format!("DeadZone={text}"), 1));
+            assert_eq!(read.players[0].dead_zone, want, "{text}");
+        }
+        let read = GamepadConfig::parse(&new.replacen("AimAcceleration=True", "AimAcceleration=False", 1));
+        p.aim_acceleration = false;
+        assert_eq!(read.players[0], p);
+        assert_eq!(p.dead_zone_percent(), DEAD_ZONE_DIRECT);
+    }
+
     #[test]
     fn look_tune_default_is_neutral() {
-        assert_eq!(PlayerPad::default().look_tune(), (1.0, false));
+        assert_eq!(PlayerPad::default().look_tune(), LookTune::default());
         let mut p = PlayerPad::default();
         for v in 0..=LOOK_SPEED_MAX {
             p.look_speed = v;
-            assert!((p.look_tune().0 - (0.7 + f32::from(v) / 10.0)).abs() < 1e-6);
+            assert!((p.look_tune().speed - (0.7 + f32::from(v) / 10.0)).abs() < 1e-6);
         }
     }
 
@@ -793,6 +918,8 @@ mod tests {
                 p.aim_assist = if i == 0 { true } else { r.next() & 1 == 0 };
                 p.invert_look = r.next() & 1 == 0;
                 p.look_speed = (r.next() % 11) as u8;
+                p.aim_acceleration = r.next() & 1 == 0;
+                p.dead_zone = [None, Some(5 + (r.next() % 36) as u8)][(r.next() & 1) as usize];
             }
             assert_eq!(GamepadConfig::parse(&c.to_text()), c);
         }

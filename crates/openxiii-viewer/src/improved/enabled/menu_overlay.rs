@@ -67,8 +67,11 @@ impl App {
     }
 
     fn open_requested_gamepad_page(&mut self) {
-        if let Some(slot) = self.game.as_mut().and_then(|g| g.vm.take_gamepad_settings_request()) {
-            self.open_gamepad_settings_slot(slot);
+        if let Some(asked) = self.game.as_mut().and_then(|g| g.vm.take_gamepad_settings_request()) {
+            self.open_gamepad_settings_slot(asked.slot);
+            if asked.aiming {
+                self.gamepad_page_aiming(asked.slot);
+            }
         }
     }
 

@@ -21,6 +21,12 @@
 //! key is the page's own. Enter or a click on it hands the request to the game window
 //! (`take_gamepad_settings_request`) with the viewport of the page's player: in split screen each
 //! player has their own menu and pages, and the settings page opens in that player's view.
+//!
+//! The Look options page (XIIIMenuInputLookClient), whose only inversion is the mouse's, gets the
+//! same box in the same free part of its left column, titled "Gamepad aiming": it opens the
+//! gamepad's aiming settings directly. Up / down reach it after the page's last control, left from
+//! any of the key rows goes to it and right comes back to the first row. Enter, which keeps the
+//! page's changes and closes it, opens the settings while the box has the focus.
 
 use crate::added_text::Text;
 use crate::value::{ObjId, Value};
@@ -102,6 +108,9 @@ impl Spot {
     }
 }
 
+const KEY_CLICK: u8 = 1;
+const KEY_ENTER: u8 = 13;
+const KEY_SPACE: u8 = 32;
 const KEY_LEFT: u8 = 37;
 const KEY_UP: u8 = 38;
 const KEY_RIGHT: u8 = 39;
@@ -142,18 +151,53 @@ pub fn entry_available(split: bool, own_gamepad: bool, any_gamepad: bool) -> boo
     }
 }
 
+/// The key rows of the Look options page (AliasNames), its first controls.
+pub const LOOK_ROWS: usize = 6;
+
+/// What a key press does on the Look options page, when it is not the page's own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LookKey {
+    /// Focus the control of this index.
+    Focus(usize),
+    /// Open the gamepad's aiming settings.
+    Open,
+}
+
+/// The Look options page's keys around the box, appended at index `entry`: `None` leaves the key to
+/// the page. Up / down are always the page's own (it walks its Controls, the box included). While
+/// the page waits for a key to bind (`polling`), every key is the page's.
+pub fn look_nav(focused: usize, entry: usize, key: u8, available: bool, polling: bool) -> Option<LookKey> {
+    if polling || !available {
+        return None;
+    }
+    match key {
+        KEY_LEFT if focused < LOOK_ROWS => Some(LookKey::Focus(entry)),
+        KEY_LEFT | KEY_RIGHT if focused == entry => Some(LookKey::Focus(0)),
+        KEY_ENTER | KEY_SPACE | KEY_CLICK if focused == entry => Some(LookKey::Open),
+        _ => None,
+    }
+}
+
+/// A request to open the gamepad settings page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GamepadRequest {
+    /// Viewport of the player whose menu it is (0 = the first player's).
+    pub slot: usize,
+    /// The aiming settings directly (the Look options page's box).
+    pub aiming: bool,
+}
+
 #[derive(Default)]
 pub struct ControlsEntry {
-    /// Each open Controls page (one per player's menu) and its entry.
+    /// Each open Controls or Look options page (one per player's menu) and its entry.
     pages: Vec<(ObjId, ObjId)>,
-    /// Viewport (0 = the first player's) of the menu whose entry was chosen.
-    requested: Option<usize>,
+    /// The entry chosen, not taken yet.
+    requested: Option<GamepadRequest>,
 }
 
 impl Vm {
-    /// The Gamepad entry was chosen since the last call (taken): the viewport of the player whose
-    /// menu it is (0 = the first player's).
-    pub fn take_gamepad_settings_request(&mut self) -> Option<usize> {
+    /// The Gamepad or Gamepad aiming entry was chosen since the last call (taken).
+    pub fn take_gamepad_settings_request(&mut self) -> Option<GamepadRequest> {
         self.improved.controls_entry.requested.take()
     }
 
@@ -220,15 +264,19 @@ impl Vm {
                 _ => Err(args),
             };
         }
-        if !owner.eq_ignore_ascii_case("XIIIMenuInputPC") {
+        let look = owner.eq_ignore_ascii_case("XIIIMenuInputLookClient");
+        if !look && !owner.eq_ignore_ascii_case("XIIIMenuInputPC") {
             return Err(args);
         }
         let name = d.name.clone();
+        if look {
+            return self.look_page_call(f, &name, this, args);
+        }
         match name.as_str() {
             "Created" => {
                 let r = self.call_inner(f, this, args);
                 if r.is_ok() {
-                    self.controls_entry_created(this);
+                    self.controls_entry_created(this, Text::Gamepad);
                 }
                 Ok(r)
             }
@@ -241,7 +289,7 @@ impl Vm {
                 if sender.is_some() && sender == self.controls_entry_of(this) {
                     if self.controls_entry_update(this) {
                         let slot = self.controls_entry_slot(this).map_or(0, usize::from);
-                        self.improved.controls_entry.requested = Some(slot);
+                        self.improved.controls_entry.requested = Some(GamepadRequest { slot, aiming: false });
                     }
                     return Ok(Ok((Value::Bool(true), Vec::new())));
                 }
@@ -267,6 +315,65 @@ impl Vm {
                     return Ok(Ok((Value::Bool(true), outs)));
                 }
                 Ok(self.call_inner(f, this, args))
+            }
+            _ => Err(args),
+        }
+    }
+
+    /// The Look options page's Created, Paint and InternalOnKeyEvent.
+    #[allow(clippy::type_complexity)]
+    fn look_page_call(&mut self, f: usize, name: &str, this: ObjId, args: Vec<Option<Value>>) -> std::result::Result<Result<(Value, Vec<Option<Value>>)>, Vec<Option<Value>>> {
+        if name == "Created" {
+            let r = self.call_inner(f, this, args);
+            if r.is_ok() {
+                self.controls_entry_created(this, Text::GamepadAiming);
+            }
+            return Ok(r);
+        }
+        let Some(entry) = self.controls_entry_of(this) else { return Err(args) };
+        match name {
+            "Paint" => {
+                self.controls_entry_update(this);
+                // The page draws its highlight strip at the row of the focused control, counted from
+                // the first setting under the key rows: the box has no such row.
+                let focused = self.prop(this, "FocusedControl");
+                if focused.as_object() != Some(entry) {
+                    return Ok(self.call_inner(f, this, args));
+                }
+                self.set_prop(this, "FocusedControl", Value::Object(None));
+                let r = self.call_inner(f, this, args);
+                self.set_prop(this, "FocusedControl", focused);
+                Ok(r)
+            }
+            "InternalOnKeyEvent" => {
+                let byte = |i: usize| args.get(i).cloned().flatten().map_or(0, |v| v.as_int());
+                let (key, state) = (byte(0), byte(1));
+                let shown = self.controls_entry_update(this);
+                let focused = self.propr(this, "FocusedControl").as_object();
+                let controls: Vec<Option<ObjId>> = match self.prop(this, "Controls") {
+                    Value::Array(c) => c.iter().map(|v| v.as_object()).collect(),
+                    _ => Vec::new(),
+                };
+                let at = |o: ObjId| controls.iter().position(|&c| c == Some(o));
+                let polling = self.propr(this, "bPolling").as_bool();
+                let act = match (state, focused.and_then(at), at(entry), u8::try_from(key)) {
+                    (1, Some(focused), Some(entry), Ok(key)) => look_nav(focused, entry, key, shown, polling),
+                    _ => None,
+                };
+                match act {
+                    Some(LookKey::Focus(i)) => {
+                        if let Some(t) = controls.get(i).copied().flatten() {
+                            let _ = self.call_named(t, "SetFocus", vec![Value::Object(None)]);
+                        }
+                    }
+                    Some(LookKey::Open) => {
+                        let slot = self.controls_entry_slot(this).map_or(0, usize::from);
+                        self.improved.controls_entry.requested = Some(GamepadRequest { slot, aiming: true });
+                    }
+                    None => return Ok(self.call_inner(f, this, args)),
+                }
+                let outs = self.functions[f].params.iter().enumerate().map(|(i, p)| if p.out { Some(args.get(i).cloned().flatten().unwrap_or(Value::Byte(0))) } else { None }).collect();
+                Ok(Ok((Value::Bool(true), outs)))
             }
             _ => Err(args),
         }
@@ -375,8 +482,8 @@ impl Vm {
         self.set_prop(c, "OrgY", org_y);
     }
 
-    /// After XIIIMenuInputPC.Created: the entry, an XIIIButton framed like Reset.
-    fn controls_entry_created(&mut self, page: ObjId) {
+    /// After the page's Created: the entry, an XIIIButton framed like Reset, titled `title`.
+    fn controls_entry_created(&mut self, page: ObjId, title: Text) {
         // Pages of menus since closed are forgotten.
         let live = |vm: &Vm, o: ObjId| vm.objects.get(o).is_some_and(|x| x.is_some());
         let kept: Vec<(ObjId, ObjId)> = self.improved.controls_entry.pages.iter().copied().filter(|&(p, _)| p != page && live(self, p)).collect();
@@ -385,7 +492,7 @@ impl Vm {
         let [x, y, w, h] = ENTRY;
         let args = vec![Value::Class(Some(class)), Value::Float(x), Value::Float(y), Value::Float(w), Value::Float(h)];
         let Some(entry) = self.call_named(page, "CreateControl", args).ok().and_then(|v| v.as_object()) else { return };
-        self.set_prop(entry, "Text", Value::Str(self.added_text(Text::Gamepad).to_string()));
+        self.set_prop(entry, "Text", Value::Str(self.added_text(title).to_string()));
         self.set_prop(entry, "bUseBorder", Value::Bool(true));
         if let Value::Array(mut controls) = self.prop(page, "Controls") {
             controls.push(Value::Object(Some(entry)));
@@ -513,6 +620,55 @@ mod tests {
         }
         // Negative control: with a gamepad it is reached.
         assert!(reachable(true, &entry_nav).contains(&Spot::Entry));
+    }
+
+    /// The Look options page: the box is reached from the key rows (left) and past the last control
+    /// (down, the page's own walk), left again both ways, and opened by a click, Space or Enter.
+    /// Negative controls: without a gamepad, or while the page waits for a key to bind, every key is
+    /// the page's own; so are all the keys of its other controls.
+    #[test]
+    fn look_page_reaches_and_opens_the_box() {
+        const ENTRY_AT: usize = LOOK_ROWS + 3;
+        const ALL: [u8; 9] = [KEY_CLICK, 8, KEY_ENTER, 27, KEY_SPACE, KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN];
+        for row in 0..LOOK_ROWS {
+            assert_eq!(look_nav(row, ENTRY_AT, KEY_LEFT, true, false), Some(LookKey::Focus(ENTRY_AT)));
+            for key in ALL.into_iter().filter(|&k| k != KEY_LEFT) {
+                assert_eq!(look_nav(row, ENTRY_AT, key, true, false), None, "row {row} key {key}");
+            }
+        }
+        // The slider and the two boxes keep left / right for their value, and Enter to accept.
+        for row in LOOK_ROWS..ENTRY_AT {
+            for key in ALL {
+                assert_eq!(look_nav(row, ENTRY_AT, key, true, false), None, "row {row} key {key}");
+            }
+        }
+        for key in [KEY_LEFT, KEY_RIGHT] {
+            assert_eq!(look_nav(ENTRY_AT, ENTRY_AT, key, true, false), Some(LookKey::Focus(0)));
+        }
+        for key in [KEY_CLICK, KEY_ENTER, KEY_SPACE] {
+            assert_eq!(look_nav(ENTRY_AT, ENTRY_AT, key, true, false), Some(LookKey::Open));
+        }
+        for key in [8, 27, KEY_UP, KEY_DOWN] {
+            assert_eq!(look_nav(ENTRY_AT, ENTRY_AT, key, true, false), None);
+        }
+        for focused in 0..=ENTRY_AT {
+            for key in ALL {
+                assert_eq!(look_nav(focused, ENTRY_AT, key, false, false), None);
+                assert_eq!(look_nav(focused, ENTRY_AT, key, true, true), None);
+            }
+        }
+    }
+
+    /// The Look options page's own drawings leave the box's place free.
+    #[test]
+    fn box_fits_the_look_page() {
+        let overlaps = |a: [f32; 4], b: [f32; 4]| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+        // Its panel, the logo, the onomatopoeia, the title (page units).
+        let taken = [[150.0, 40.0, 470.0, 384.0], [16.0, 318.0, 122.0, 106.0], [32.0, 292.0, 149.0, 69.0], [0.0, 30.0, 148.0, 50.0]];
+        for t in taken {
+            assert!(!overlaps(ENTRY, t), "over {t:?}");
+        }
+        assert!(overlaps([4.0, 200.0, 138.0, 116.0], taken[2]), "negative control");
     }
 
     #[test]

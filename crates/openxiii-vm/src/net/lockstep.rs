@@ -25,6 +25,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::gamepad_config::LookTune;
 use crate::pad::PadState;
 use crate::value::{ObjId, Value};
 use crate::Vm;
@@ -348,9 +349,9 @@ pub struct PlayerCmd {
     /// Raw gamepad state, read like a split-screen player's gamepad (coop.rs, `coop_pad_input`).
     pub pad: Option<PadState>,
     /// Look stick of the touch controls or of a gamepad read by the display layer, and its tune
-    /// (speed, vertical inversion).
+    /// (speed, vertical inversion, acceleration, dead zone).
     pub look: Option<(f32, f32)>,
-    pub look_tune: (f32, bool),
+    pub look_tune: LookTune,
     /// Move stick (analog walking).
     pub mv: Option<(f32, f32)>,
     /// Aim assist values of the device just taken (iAutoAimMode, bRotationAssist).
@@ -473,8 +474,9 @@ impl PlayerCmd {
             out.extend_from_slice(&x.to_bits().to_le_bytes());
             out.extend_from_slice(&y.to_bits().to_le_bytes());
         }
-        out.extend_from_slice(&self.look_tune.0.to_bits().to_le_bytes());
-        out.push(u8::from(self.look_tune.1));
+        out.extend_from_slice(&self.look_tune.speed.to_bits().to_le_bytes());
+        out.push(u8::from(self.look_tune.invert_y) | u8::from(self.look_tune.acceleration) << 1);
+        out.push(self.look_tune.dead_zone);
         if let Some((x, y)) = self.mv {
             out.extend_from_slice(&x.to_bits().to_le_bytes());
             out.extend_from_slice(&y.to_bits().to_le_bytes());
@@ -546,7 +548,9 @@ impl PlayerCmd {
         if flags & F_LOOK != 0 {
             c.look = Some((f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)));
         }
-        c.look_tune = (f32::from_bits(r.u32()?), r.u8()? != 0);
+        let speed = f32::from_bits(r.u32()?);
+        let bits = r.u8()?;
+        c.look_tune = LookTune { speed, invert_y: bits & 1 != 0, acceleration: bits & 2 != 0, dead_zone: r.u8()? };
         if flags & F_MOVE != 0 {
             c.mv = Some((f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)));
         }
@@ -1590,24 +1594,35 @@ impl Vm {
     /// and ViewUpAcc, × 2.42), the field of view (DesiredFOV × 0.01111), × 0.24, and
     /// UpdateRotation's 43 (21.5 zoomed) × dt. The step then gives it to the game as the mouse's
     /// turn and does not read the stick for the view again (`PlayerCmd::stick_turned`).
-    fn lockstep_stick_turn(&mut self, rank: usize, pc: ObjId, input: ObjId, dt: f32) -> (f32, f32) {
+    /// Without the aim acceleration (gamepad_config.rs, `LookTune`): the round dead zone, and
+    /// neither the curve nor ViewTurnAcc, ViewTurnBoost and ViewUpAcc, as in `look_stick_axes`.
+    pub(crate) fn lockstep_stick_turn(&mut self, rank: usize, pc: ObjId, input: ObjId, dt: f32) -> (f32, f32) {
         let dt = dt;
-        let dead = |v: i32| if v.abs() < 6554 { 0.0 } else { v as f32 / 32768.0 };
+        let stick = |v: i32| v as f32 / 32768.0;
+        let settings = |vm: &Vm| vm.lockstep_pad_settings(rank).map_or_else(LookTune::default, |s| s.look_tune());
         // This machine's gamepad, while its player plays with it (as `cmd_pad`).
         let active = self.aim_device.pad_active;
         let real = self.pads.states.iter().flatten().next().copied().filter(|p| active || pad_state_used(p));
         let (x, y, tune) = match real {
             // The right stick is lRx / lRy (axes 3 and 4, as coop_pad_input reads it); lZ (axis 2)
             // is the combined triggers.
-            Some(p) => (dead(p.axes[3]), dead(p.axes[4]), self.lockstep_pad_settings(rank).map_or((1.0, false), |s| s.look_tune())),
+            Some(p) => (stick(p.axes[3]), stick(p.axes[4]), settings(self)),
             None => match self.look_stick {
                 Some((x, y)) => (x, y, self.look_stick_tune),
-                None => (0.0, 0.0, (1.0, false)),
+                None => (0.0, 0.0, LookTune::default()),
             },
         };
-        let (speed, invert_y) = tune;
-        let y = if invert_y { -y } else { y };
-        let axis = |v: f32| if v.abs() > 0.4 { v.signum() * (v.abs() - 0.4) / 0.6 * speed } else { 0.0 };
+        let speed = tune.speed;
+        let y = if tune.invert_y { -y } else { y };
+        let direct = !tune.acceleration;
+        let (x, y) = if direct { tune.direct_stick(x, y) } else { (x, y) };
+        // The dead zone of each axis and what is left of it (none left to take off a direct stick).
+        let (dead, left) = match tune.dead_zone {
+            _ if direct => (0.0, 1.0),
+            crate::gamepad_config::DEAD_ZONE_GAME => (0.4, 0.6),
+            _ => (tune.dead_zone_fraction(), 1.0 - tune.dead_zone_fraction()),
+        };
+        let axis = |v: f32| if v.abs() > dead { v.signum() * (v.abs() - dead) / left * speed } else { 0.0 };
         let f = |n: &str| self.propr(pc, n).as_float();
         // The axis as DirectAxis leaves it (× the gamepad's duration), × 20 / DeltaTime
         // (UInput::ReadInput), × 60 × DeltaTime (DealWithPlayerInputEvent): DeltaTime cancels.
@@ -1619,7 +1634,7 @@ impl Vm {
             up = -up;
         }
         let range = self.propr(input, "fInputRange").as_float();
-        if self.propr(pc, "ConfigType").as_byte() == 1 && turn != 0.0 && up != 0.0 && range != 0.0 {
+        if !direct && self.propr(pc, "ConfigType").as_byte() == 1 && turn != 0.0 && up != 0.0 && range != 0.0 {
             let r = ((turn * turn + up * up).sqrt() / range).min(1.0);
             let curve = r * r * r * r;
             turn *= curve;
@@ -1656,7 +1671,7 @@ impl Vm {
             s.stick_boost = if s.stick_acc != 1.0 || turn <= range * 0.9 { 0.0 } else { (dt + s.stick_boost).min(1.0) };
             s.stick_sign = 1;
         }
-        let turn = (s.stick_boost + s.stick_acc) * turn;
+        let turn = if direct { turn } else { (s.stick_boost + s.stick_acc) * turn };
         if up <= 0.0 {
             if 0.0 <= up {
                 s.stick_up_acc = (s.stick_up_acc - dt * 6.0).max(0.0);
@@ -1674,7 +1689,7 @@ impl Vm {
             s.stick_up_acc = (dt * 3.0 + s.stick_up_acc).min(1.0);
             s.stick_up_sign = 1;
         }
-        let up = s.stick_up_acc * up;
+        let up = if direct { up } else { s.stick_up_acc * up };
         // × 2.42 (the look up × −2.42: aLookUp's sign, the view's pitch up positive), the field of
         // view, × 0.24, UpdateRotation's 43 × DeltaTime.
         let k = if zoomed { 21.5 } else { 43.0 } * dt * dilation * 0.24 * fov;
@@ -3203,7 +3218,7 @@ mod tests {
         p.axes = [1, -30000, 7, 0, 32767, -32768];
         p.buttons[3] = true;
         p.buttons[15] = true;
-        let c = PlayerCmd { events: vec![(0x57, 1, 0.0), (0xe4, 4, -12.5)], pad: Some(p), look: Some((0.25, -1.0)), look_tune: (1.5, true), mv: Some((0.0, 0.5)), aim: Some((2, true)), reset: true, size: Some((1920, 1080)), dev: Some("endlevel Banque01".into()), turn: Some((12.5, -3.0)), wmouse: Some((Some((3.0, 4.5)), Some(true))), stick_turned: true, say: Some("Say hello".into()), machine: Some(crate::lockstep_machine::MachineSettings { graphics: 2, custom: Some(0x0123_4567_89ab_cdef), vsync: [1, 0], fullscreen: true, borderless: true, window: (1920, 1080), display_modes: vec![(640, 480, 32), (3840, 2160, 32)], native: Some((3840, 2160)), color: [0.5, 0.7, 1.9] }), menu: Some(true), menu_acts: vec!["travel 0 0 MapMenu".into(), "exec SET Input W MoveForward".into()] };
+        let c = PlayerCmd { events: vec![(0x57, 1, 0.0), (0xe4, 4, -12.5)], pad: Some(p), look: Some((0.25, -1.0)), look_tune: LookTune { speed: 1.5, invert_y: true, acceleration: false, dead_zone: 25 }, mv: Some((0.0, 0.5)), aim: Some((2, true)), reset: true, size: Some((1920, 1080)), dev: Some("endlevel Banque01".into()), turn: Some((12.5, -3.0)), wmouse: Some((Some((3.0, 4.5)), Some(true))), stick_turned: true, say: Some("Say hello".into()), machine: Some(crate::lockstep_machine::MachineSettings { graphics: 2, custom: Some(0x0123_4567_89ab_cdef), vsync: [1, 0], fullscreen: true, borderless: true, window: (1920, 1080), display_modes: vec![(640, 480, 32), (3840, 2160, 32)], native: Some((3840, 2160)), color: [0.5, 0.7, 1.9] }), menu: Some(true), menu_acts: vec!["travel 0 0 MapMenu".into(), "exec SET Input W MoveForward".into()] };
         let mut b = Vec::new();
         c.encode(&mut b);
         assert_eq!(PlayerCmd::decode(&mut Reader::new(&b)), Some(c));

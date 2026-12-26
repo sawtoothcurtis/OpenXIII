@@ -174,6 +174,8 @@ pub enum Text {
     CoopEntryAbout,
     /// Controls page (XIIIMenuInputPC): entry of the gamepad settings page.
     Gamepad,
+    /// Look options page (XIIIMenuInputLookClient): entry of the gamepad's aiming settings.
+    GamepadAiming,
     /// Co-op page, hosting a LAN game: this computer's address (others), how to join, the hint
     /// at the bottom, its rows; joining: the line on top, the hint, the address box's example;
     /// in the game: the hosted game's address, a remote player who joined or left, the name of
@@ -805,6 +807,7 @@ pub const TABLE: &[(Text, [&str; 5])] = &[
         ],
     ),
     (Text::Gamepad, ["Gamepad", "Manette", "Gamepad", "Controller", "Mando"]),
+    (Text::GamepadAiming, ["Gamepad aiming", "Visée manette", "Gamepad-Zielen", "Mira controller", "Puntería mando"]),
     (Text::LanHostAddress, ["You are hosting the game. Your address: {0}", "Tu héberges la partie. Ton adresse : {0}", "Du bist der Host. Deine Adresse: {0}", "Stai ospitando la partita. Il tuo indirizzo: {0}", "Eres el anfitrión. Tu dirección: {0}"]),
     (Text::LanHostOtherAddresses, ["(other network: {0})", "(autre réseau : {0})", "(anderes Netzwerk: {0})", "(altra rete: {0})", "(otra red: {0})"]),
     (Text::LanHostNoAddress, ["You are hosting the game. No network found on this PC.", "Tu héberges la partie. Aucun réseau trouvé sur ce PC.", "Du bist der Host. Kein Netzwerk auf diesem PC gefunden.", "Stai ospitando la partita. Nessuna rete trovata su questo PC.", "Eres el anfitrión. No se encontró ninguna red en este PC."]),
@@ -1047,6 +1050,7 @@ mod tests {
             Text::RestartNeededAbout,
             Text::CoopEntryAbout,
             Text::Gamepad,
+            Text::GamepadAiming,
             Text::VideoDisplayMode,
             Text::VideoWindowed,
             Text::VideoBorderless,

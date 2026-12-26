@@ -56,6 +56,9 @@ pub struct PadKeys {
     pub(crate) menu: Option<usize>,
     /// Right stick in game this frame (x right, y down), for the game's joystick path.
     look: (f32, f32),
+    /// The look stick given to the game this frame is the touch controls' one: the gamepad's aim
+    /// settings (acceleration, dead zone) are not for it.
+    pub(crate) look_from_touch: bool,
     /// Improved build: menu directions held by the stick, and their repeats (the VM's
     /// menu_repeat.rs, shared with the other players' gamepads).
     menu_navigation: crate::MenuNavigation,
@@ -273,8 +276,12 @@ impl super::App {
     /// menus and with keyboard and mouse (`active` false), where nothing is read.
     pub(crate) fn look_stick_frame(&mut self, active: bool, menu: bool, touch: (f32, f32)) {
         let pad = self.pad_keys.look;
-        let stick = if touch.0.hypot(touch.1) > pad.0.hypot(pad.1) { touch } else { pad };
+        let from_touch = touch.0.hypot(touch.1) > pad.0.hypot(pad.1);
+        let stick = if from_touch { touch } else { pad };
+        self.pad_keys.look_from_touch = from_touch;
+        let tune = self.first_look_tune();
         if let Some(g) = &mut self.game {
+            g.vm.look_stick_tune = tune;
             g.vm.look_stick = (active && !menu).then_some(stick);
         }
     }
